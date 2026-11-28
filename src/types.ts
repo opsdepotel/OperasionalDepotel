@@ -123,6 +123,8 @@ export interface UserActivity {
   platNomor?: string;
   // Jenis Kegiatan MBP (Google Sheet Activity column V: IsBackup)
   isBackup?: boolean;
+  // Verifikasi Backup Genset oleh Administrator (Google Sheet Activity column W: BackupVerified)
+  backupVerified?: boolean;
 }
 
 export interface ResetDeviceLog {

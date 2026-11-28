@@ -116,6 +116,7 @@ const DevicePermissionsModal = lazy(() => import('./components/DevicePermissions
 const AdminResponseTimeModal = lazy(() => import('./components/AdminResponseTimeModal').then(m => ({ default: m.AdminResponseTimeModal })));
 const UserUidMonitoringModal = lazy(() => import('./components/UserUidMonitoringModal').then(m => ({ default: m.UserUidMonitoringModal })));
 const AdminVehicleFuelAnalysisModal = lazy(() => import('./components/AdminVehicleFuelAnalysisModal').then(m => ({ default: m.AdminVehicleFuelAnalysisModal })));
+const AdminBackupVerificationModal = lazy(() => import('./components/AdminBackupVerificationModal').then(m => ({ default: m.AdminBackupVerificationModal })));
 
 const ViewSuspenseFallback = (
   <div className="bg-white border border-slate-200 rounded-2xl p-8 text-center text-xs text-slate-400 animate-pulse">
@@ -730,8 +731,12 @@ export default function App() {
   const [isBbmModalOpen, setIsBbmModalOpen] = useState(false);
   const [isBbmListModalOpen, setIsBbmListModalOpen] = useState(false);
   const [isVehicleFuelAnalysisModalOpen, setIsVehicleFuelAnalysisModalOpen] = useState(false);
+  const [isBackupVerificationModalOpen, setIsBackupVerificationModalOpen] = useState(false);
   const handleCloseVehicleFuelAnalysis = useCallback(() => {
     setIsVehicleFuelAnalysisModalOpen(false);
+  }, []);
+  const handleCloseBackupVerification = useCallback(() => {
+    setIsBackupVerificationModalOpen(false);
   }, []);
   const handlePreviewVehicleFuelDoc = useCallback((doc: { url: string; fileId?: string; title: string }) => {
     setPreviewDocument({
@@ -756,6 +761,7 @@ export default function App() {
   useBackHandler(isBbmModalOpen, () => setIsBbmModalOpen(false), 'isBbmModalOpen');
   useBackHandler(isBbmListModalOpen, () => setIsBbmListModalOpen(false), 'isBbmListModalOpen');
   useBackHandler(isVehicleFuelAnalysisModalOpen, () => setIsVehicleFuelAnalysisModalOpen(false), 'isVehicleFuelAnalysisModalOpen');
+  useBackHandler(isBackupVerificationModalOpen, () => setIsBackupVerificationModalOpen(false), 'isBackupVerificationModalOpen');
   useBackHandler(isFinancialReportsModalOpen, () => setIsFinancialReportsModalOpen(false), 'isFinancialReportsModalOpen');
   useBackHandler(isUserDashboardPreviewModalOpen, () => setIsUserDashboardPreviewModalOpen(false), 'isUserDashboardPreviewModalOpen');
   useBackHandler(isDiomsLogoModalOpen, () => setIsDiomsLogoModalOpen(false), 'isDiomsLogoModalOpen');
@@ -1656,6 +1662,14 @@ export default function App() {
       setLoadingStep('');
     }
   };
+
+  const handleManualRefreshRef = useRef<(() => Promise<void>) | null>(null);
+  handleManualRefreshRef.current = handleManualRefresh;
+  const handleSyncFuelAnalysisDatabase = useCallback(async () => {
+    if (handleManualRefreshRef.current) {
+      await handleManualRefreshRef.current();
+    }
+  }, []);
 
   const handleGoogleAuthError = async () => {
     console.warn('Google API returned 401 Unauthorized. Mengambil token Service Account baru...');
@@ -4231,6 +4245,49 @@ export default function App() {
     }
   };
 
+  // Administrator-only Backup Genset verification handler (writes Column W BackupVerified = TRUE)
+  const handleVerifyBackupActivity = async (activity: UserActivity) => {
+    if (activeRole !== Role.ADMINISTRATOR) {
+      throw new Error('Hanya Administrator yang memiliki izin memverifikasi Backup Genset.');
+    }
+    const currentToken = token || 'mock_demo_token';
+    const currentSheetId = spreadsheetId || 'mock_sheet_id';
+    const updatedActivity: UserActivity = { ...activity, backupVerified: true };
+
+    try {
+      await updateUserActivity(currentToken, currentSheetId, updatedActivity);
+      setActivities(prev =>
+        prev.map(a =>
+          a.id.toUpperCase() === updatedActivity.id.toUpperCase()
+            ? { ...a, backupVerified: true }
+            : a
+        )
+      );
+      try {
+        const allActs = await fetchUserActivities(currentToken, currentSheetId);
+        setActivities(allActs);
+        safeSetJson('op_app_cached_activities', allActs, 30);
+      } catch (refreshErr) {
+        console.warn('Backup verified, but refresh activities failed:', refreshErr);
+      }
+    } catch (err: any) {
+      const msg = String(err?.message || '');
+      if (msg.includes('401') || msg.toLowerCase().includes('authentication credentials') || msg.toLowerCase().includes('unauthorized')) {
+        await handleGoogleAuthError();
+        throw new Error('Sesi Google kedaluwarsa. Silakan ulangi verifikasi setelah sesi diperbarui.');
+      }
+      throw err;
+    }
+  };
+
+  const handleRefreshBackupActivities = async () => {
+    const currentToken = token || 'mock_demo_token';
+    const currentSheetId = spreadsheetId || 'mock_sheet_id';
+    const allActs = await fetchUserActivities(currentToken, currentSheetId);
+    setActivities(allActs);
+    safeSetJson('op_app_cached_activities', allActs, 30);
+  };
+
   // Workflow Action 5: Review Usage Items (Manager/Admin Action)
   const handleReviewUsageItems = async (
     itemDecisions: { itemId: string; status: ItemStatus; comment: string }[],
@@ -5640,6 +5697,11 @@ export default function App() {
                     activeRole === Role.FINANCE ||
                     activeRole === Role.MANAGER
                       ? () => setIsVehicleFuelAnalysisModalOpen(true)
+                      : undefined
+                  }
+                  onOpenBackupVerification={
+                    activeRole === Role.ADMINISTRATOR
+                      ? () => setIsBackupVerificationModalOpen(true)
                       : undefined
                   }
                   histories={itemReviewHistories}
@@ -7080,6 +7142,22 @@ export default function App() {
             activities={activities}
             profiles={profiles}
             spreadsheetId={spreadsheetId}
+            onSyncDatabase={handleSyncFuelAnalysisDatabase}
+            onPreviewDocument={handlePreviewVehicleFuelDoc}
+          />
+        </Suspense>
+      )}
+
+      {/* Modal Verifikasi Backup Genset (Khusus Role Administrator) */}
+      {activeRole === Role.ADMINISTRATOR && isBackupVerificationModalOpen && (
+        <Suspense fallback={null}>
+          <AdminBackupVerificationModal
+            isOpen={isBackupVerificationModalOpen}
+            onClose={handleCloseBackupVerification}
+            activities={activities}
+            profiles={profiles}
+            onVerifyActivity={handleVerifyBackupActivity}
+            onRefresh={handleRefreshBackupActivities}
             onPreviewDocument={handlePreviewVehicleFuelDoc}
           />
         </Suspense>

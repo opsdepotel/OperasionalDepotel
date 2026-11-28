@@ -21,7 +21,8 @@ import { detectFakeGps, recordGpsFixSample, PreviousActivityReference } from '..
 import { isMobileDevice } from '../lib/deviceUtils';
 import { validateCapturedActivityPhoto, ActivityPhotoCaptureSource } from '../lib/activityPhotoValidator';
 import { formatDivisiSubDivisi } from '../lib/googleApi';
-import { sanitizePlatNomor, isStandardPlatNomor } from '../lib/platNomorUtils';
+import { sanitizePlatNomor } from '../lib/platNomorUtils';
+import { PlatNomorSmartInput } from './PlatNomorSmartInput';
 import { AiScreenRecaptureModal, AiRecaptureResult } from './AiScreenRecaptureModal';
 import { requestAiScreenRecapture, isTransientFailedAiResult } from '../lib/aiRecapture';
 import { ActivityLogMapContainer } from './ActivityLogMapContainer';
@@ -560,8 +561,6 @@ export const ActivityLogView: React.FC<ActivityLogViewProps> = ({
   const [jenisKegiatanMbp, setJenisKegiatanMbp] = useState<'' | 'Backup Power' | 'Non Backup Power'>('');
   const isPlatNomorRequired = jenisKendaraan === 'Mobil' || jenisKendaraan === 'Sepeda Motor';
   const cleanedPlatNomor = sanitizePlatNomor(platNomor);
-  const isPlatFormatInvalidForUser = isUserRole && cleanedPlatNomor.length > 0 && !isStandardPlatNomor(cleanedPlatNomor);
-  const isPlatFormatValidForUser = isUserRole && cleanedPlatNomor.length > 0 && isStandardPlatNomor(cleanedPlatNomor);
   const isVehicleValid = Boolean(jenisKendaraan) && (!isPlatNomorRequired || cleanedPlatNomor.length > 0);
   const showJenisKegiatanMbp = isMbpUser && jenisKendaraan === 'Mobil';
   const isJenisKegiatanMbpValid = !showJenisKegiatanMbp || jenisKegiatanMbp === 'Backup Power' || jenisKegiatanMbp === 'Non Backup Power';
@@ -2175,97 +2174,39 @@ export const ActivityLogView: React.FC<ActivityLogViewProps> = ({
                   </select>
                 </div>
 
-                {/* Plat Nomor Kendaraan (Selalu Huruf Besar) */}
-                <div className="space-y-1.5">
-                  <div className="flex items-center justify-between gap-2">
-                    <label
-                      htmlFor="activity-plat-nomor-input"
-                      className="text-[10px] font-bold text-slate-500 uppercase tracking-wider block"
-                    >
-                      PLAT NOMOR KENDARAAN {isPlatNomorRequired && <span className="text-red-500">*</span>}
-                    </label>
-                    {jenisKendaraan && (
-                      <span
-                        className={`text-[9px] font-bold px-1.5 py-0.5 rounded ${
-                          isPlatNomorRequired
-                            ? 'bg-amber-50 text-amber-700 border border-amber-200'
-                            : 'bg-slate-100 text-slate-500 border border-slate-200'
-                        }`}
-                      >
-                        {isPlatNomorRequired ? 'Wajib diisi' : 'Opsional'}
-                      </span>
-                    )}
-                  </div>
-                  <input
-                    id="activity-plat-nomor-input"
-                    type="text"
-                    value={platNomor}
-                    onChange={(e) => {
-                      setPlatNomor(sanitizePlatNomor(e.target.value));
-                      if (errorMsg) setErrorMsg(null);
-                    }}
-                    onBeforeInput={(e: React.FormEvent<HTMLInputElement>) => {
-                      const nativeEvent = e.nativeEvent as InputEvent;
-                      if (nativeEvent?.data && /[^a-zA-Z0-9]/.test(nativeEvent.data)) {
-                        e.preventDefault();
-                      }
-                    }}
-                    disabled={!isGpsReady}
-                    required={isPlatNomorRequired}
-                    pattern={isPlatNomorRequired ? '[A-Z0-9]+' : '[A-Z0-9]*'}
-                    title={
-                      isUserRole
-                        ? 'Format baku: ANNNNAA atau ANNNNAAA (A = huruf, N = angka) tanpa spasi atau simbol'
-                        : 'Hanya huruf A-Z dan angka 0-9 tanpa spasi atau simbol'
+                {/* Plat Nomor Kendaraan (Selalu Huruf Besar + Pencarian Otomatis & Validasi Jenis Kendaraan) */}
+                <PlatNomorSmartInput
+                  id="activity-plat-nomor-input"
+                  label="PLAT NOMOR KENDARAAN"
+                  value={platNomor}
+                  onChange={(nextVal) => setPlatNomor(nextVal)}
+                  activities={activities}
+                  currentUserEmail={userEmail}
+                  selectedVehicleType={jenisKendaraan}
+                  onSelectVehicleType={(nextVehicle) => {
+                    setJenisKendaraan(nextVehicle);
+                    if (nextVehicle !== 'Mobil') {
+                      setJenisKegiatanMbp('');
                     }
-                    autoCapitalize="characters"
-                    autoCorrect="off"
-                    spellCheck={false}
-                    placeholder={
-                      !isGpsReady
-                        ? 'Form terkunci: Tunggu GPS aktif...'
-                        : !isPlatNomorRequired && jenisKendaraan
-                          ? 'Opsional (boleh dikosongkan)'
-                          : isUserRole
-                            ? 'Contoh: B1234XY atau B1234XYZ'
-                            : 'Contoh: B1234XYZ'
-                    }
-                    className={`w-full px-3 py-2 border rounded-xl text-xs font-mono font-bold uppercase tracking-wider focus:outline-none transition-all ${
-                      !isGpsReady
-                        ? 'bg-slate-100/70 border-slate-200 text-slate-400 cursor-not-allowed'
-                        : isPlatFormatInvalidForUser
-                          ? 'bg-amber-50/40 border-amber-400 text-slate-800 focus:ring-1 focus:ring-amber-500'
-                          : isPlatFormatValidForUser
-                            ? 'bg-white border-emerald-400 text-slate-800 focus:ring-1 focus:ring-emerald-500'
-                            : 'bg-white border-slate-200 text-slate-800 focus:ring-1 focus:ring-indigo-500'
-                    }`}
-                  />
-                  {isUserRole ? (
-                    <>
-                      <p className="text-[10px] text-slate-400 font-medium">
-                        Format baku: <strong className="text-slate-600 font-mono">ANNNNAA</strong> atau <strong className="text-slate-600 font-mono">ANNNNAAA</strong> (A = huruf, N = angka) tanpa spasi atau simbol. Contoh: <span className="font-mono font-semibold text-slate-500">B1234XY</span> / <span className="font-mono font-semibold text-slate-500">B1234XYZ</span>.
-                      </p>
-                      {isPlatFormatInvalidForUser && (
-                        <div className="mt-1.5 text-[10px] font-semibold text-amber-800 bg-amber-50/90 border border-amber-300 rounded-lg px-2.5 py-1.5 flex items-start gap-1.5">
-                          <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0 mt-0.5" />
-                          <span>
-                            <strong>Peringatan:</strong> Format plat nomor belum sesuai format baku <strong className="font-mono">ANNNNAA</strong> atau <strong className="font-mono">ANNNNAAA</strong> (A = huruf, N = angka, contoh: <span className="font-mono font-bold">B1234XY</span> atau <span className="font-mono font-bold">B1234XYZ</span>). Mohon sesuaikan dengan format baku.
-                          </span>
-                        </div>
-                      )}
-                      {isPlatFormatValidForUser && (
-                        <div className="mt-1 text-[10px] font-semibold text-emerald-700 bg-emerald-50/80 border border-emerald-200/70 rounded-lg px-2.5 py-1 flex items-center gap-1.5">
-                          <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
-                          <span>Format plat nomor sudah sesuai format baku.</span>
-                        </div>
-                      )}
-                    </>
-                  ) : (
-                    <p className="text-[10px] text-slate-400 font-medium">
-                      Hanya huruf <strong className="text-slate-500">A–Z</strong> dan angka <strong className="text-slate-500">0–9</strong> tanpa spasi atau simbol.
-                    </p>
-                  )}
-                </div>
+                    if (errorMsg) setErrorMsg(null);
+                  }}
+                  disabled={!isGpsReady}
+                  required={isPlatNomorRequired}
+                  showRequirementBadge={Boolean(jenisKendaraan)}
+                  requirementBadgeText={isPlatNomorRequired ? 'Wajib diisi' : 'Opsional'}
+                  placeholder={
+                    !isGpsReady
+                      ? 'Form terkunci: Tunggu GPS aktif...'
+                      : !isPlatNomorRequired && jenisKendaraan
+                        ? 'Opsional (boleh dikosongkan)'
+                        : 'Contoh: B1234XYZ atau ketik 4 angka'
+                  }
+                  showFormatHint={false}
+                  shortFormatWarning={true}
+                  onClearParentError={() => {
+                    if (errorMsg) setErrorMsg(null);
+                  }}
+                />
               </div>
 
               {/* Jenis Kegiatan - Khusus ROLE USER SubDivisi MBP saat Kendaraan Operasional = Mobil */}

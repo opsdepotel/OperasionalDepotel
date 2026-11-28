@@ -185,7 +185,7 @@ const ACTIVITY_HEADERS = [
   'AiRecaptureVerdict', 'AiRecaptureConfidence', 'AiRecaptureSummary', 'AiRecaptureIndicators', 'AiRecaptureCheckedAt',
   'Timestamp',
   'JenisKendaraan', 'PlatNomor',
-  'IsBackup'
+  'IsBackup', 'BackupVerified'
 ];
 
 const RESET_DEVICE_LOG_HEADERS = [
@@ -366,9 +366,9 @@ function mapToUsageItem(row: Record<string, any>): UsageReportItem {
         : undefined;
 
   return {
-    id: String(row.ItemUID || row.itemUid || row.ItemID || row.id || ''),
-    requestId: String(row.UID || row.uid || row.requestId || ''),
-    tanggalPenggunaan: String(row.TanggalPenggunaan || row.tanggalPenggunaan || row.Tanggal || ''),
+    id: String(row.ItemUID || row.itemUid || row.ItemID || row.id || '').trim(),
+    requestId: String(row.UID || row.uid || row.requestId || '').trim(),
+    tanggalPenggunaan: String(row.TanggalPenggunaan || row.tanggalPenggunaan || row.Tanggal || '').trim(),
     nominal: parseNumericValue(rawNominal),
     keterangan: String(row.Keterangan || row.keterangan || ''),
     buktiUrl: sanitizeBuktiUrlFromSheets(String(row.BuktiUrl || row.buktiUrl || '')),
@@ -573,6 +573,16 @@ function mapToUserActivity(row: Record<string, any>): UserActivity {
         ? false
         : undefined;
 
+  const rawBackupVerified =
+    getVal('BackupVerified', 'backupVerified', 'Backup Verified') ||
+    (rawRow.length >= 23 && rawRow[22] !== undefined && rawRow[22] !== null ? String(rawRow[22]).trim() : '');
+  const backupVerifiedVal: boolean | undefined =
+    rawBackupVerified.toUpperCase() === 'TRUE'
+      ? true
+      : rawBackupVerified.toUpperCase() === 'FALSE'
+        ? false
+        : undefined;
+
   return {
     id: getVal('ActivityID', 'activityId', 'id', 'Activity ID'),
     userEmail: getVal('UserEmail', 'userEmail', 'Email', 'User Email'),
@@ -602,7 +612,8 @@ function mapToUserActivity(row: Record<string, any>): UserActivity {
         getVal('PlatNomor', 'platNomor', 'Plat Nomor') ||
         (rawRow.length >= 21 && rawRow[20] ? String(rawRow[20]).trim() : '')
       ).toUpperCase() || undefined,
-    isBackup: isBackupVal
+    isBackup: isBackupVal,
+    backupVerified: backupVerifiedVal
   };
 }
 
@@ -901,7 +912,7 @@ export async function ensureSheetsAndHeaders(token: string, sheetId: string): Pr
       Pengajuan: { range: 'Pengajuan!A1:Q1', values: [PENGAJUAN_HEADERS] },
       Laporan: { range: 'Laporan!A1:P1', values: [LAPORAN_HEADERS] },
       Users: { range: 'Users!A1:N1', values: [USERS_HEADERS] },
-      Activity: { range: 'Activity!A1:V1', values: [ACTIVITY_HEADERS] },
+      Activity: { range: 'Activity!A1:W1', values: [ACTIVITY_HEADERS] },
       ResetDeviceLog: { range: 'ResetDeviceLog!A1:H1', values: [RESET_DEVICE_LOG_HEADERS] },
       ItemReviewHistory: { range: 'ItemReviewHistory!A1:O1', values: [ITEM_REVIEW_HISTORY_HEADERS] },
       [DEVICE_PERMISSIONS_LOG_SHEET]: {
@@ -1409,7 +1420,7 @@ export async function fetchBudgetRequests(token: string, spreadsheetId: string):
   if (token === 'mock_demo_token') {
     return getMockData<BudgetRequest[]>('mock_db_pengajuan', defaultRequests);
   }
-  const res = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/Pengajuan!A1:Z`, {
+  const res = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/Pengajuan`, {
     headers: { Authorization: `Bearer ${token}` }
   });
   if (res.status === 401) {
@@ -1467,7 +1478,7 @@ export async function fetchBudgetRequestById(
   if (rowIdx === -1) return null;
 
   const sheetRowIdx = rowIdx + 1; // 1-indexed
-  const batchUrl = `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values:batchGet?ranges=${encodeURIComponent('Pengajuan!A1:Z1')}&ranges=${encodeURIComponent(`Pengajuan!A${sheetRowIdx}:Z${sheetRowIdx}`)}`;
+  const batchUrl = `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values:batchGet?ranges=${encodeURIComponent('Pengajuan!1:1')}&ranges=${encodeURIComponent(`Pengajuan!${sheetRowIdx}:${sheetRowIdx}`)}`;
   const res = await fetch(batchUrl, {
     headers: { Authorization: `Bearer ${token}` },
     cache: 'no-store'
@@ -1496,7 +1507,7 @@ export async function fetchUsageItems(token: string, spreadsheetId: string): Pro
   if (token === 'mock_demo_token') {
     return getMockData<UsageReportItem[]>('mock_db_laporan', defaultUsageItems);
   }
-  const res = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/Laporan!A1:Z`, {
+  const res = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/Laporan`, {
     headers: { Authorization: `Bearer ${token}` }
   });
   if (res.status === 401) {
@@ -1514,7 +1525,7 @@ export async function fetchProfiles(token: string, spreadsheetId: string): Promi
   if (token === 'mock_demo_token') {
     return getMockData<UserProfile[]>('mock_db_users', []);
   }
-  const res = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/Users!A1:Z`, {
+  const res = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/Users`, {
     cache: 'no-store',
     headers: { Authorization: `Bearer ${token}` }
   });
@@ -1540,7 +1551,7 @@ export async function fetchUserActivities(token: string, spreadsheetId: string):
   if (token === 'mock_demo_token') {
     return getMockData<UserActivity[]>('mock_db_kegiatan', []);
   }
-  const res = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/Activity!A1:Z`, {
+  const res = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/Activity`, {
     headers: { Authorization: `Bearer ${token}` }
   });
   if (res.status === 401) {
@@ -1556,7 +1567,7 @@ export async function fetchResetDeviceLogs(token: string, spreadsheetId: string)
   if (token === 'mock_demo_token') {
     return getMockData<ResetDeviceLog[]>('mock_db_reset_device_log', []);
   }
-  const res = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/ResetDeviceLog!A1:Z`, {
+  const res = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/ResetDeviceLog`, {
     headers: { Authorization: `Bearer ${token}` }
   });
   if (res.status === 401) {
@@ -1572,7 +1583,7 @@ export async function fetchItemReviewHistories(token: string, spreadsheetId: str
   if (token === 'mock_demo_token') {
     return getMockData<ItemReviewHistory[]>('mock_db_item_review_history', []);
   }
-  let res = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/ItemReviewHistory!A1:Z`, {
+  let res = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/ItemReviewHistory`, {
     headers: { Authorization: `Bearer ${token}` }
   });
   if (res.status === 401) {
@@ -1580,7 +1591,7 @@ export async function fetchItemReviewHistories(token: string, spreadsheetId: str
   }
   if (!res.ok) {
     // Try ApprovalHistory as sheet name fallback
-    res = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/ApprovalHistory!A1:Z`, {
+    res = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/ApprovalHistory`, {
       headers: { Authorization: `Bearer ${token}` }
     });
     if (!res.ok) return [];
@@ -1928,15 +1939,20 @@ export async function fetchAllBbmUsageItems(
     }
   }
 
+  if (forceRefresh) {
+    allBbmUsageMemoryCache.delete(cacheKey);
+  }
+
   const requestPromise = (async (): Promise<UsageReportItem[]> => {
     try {
-      const refreshParam = forceRefresh ? '&forceRefresh=true' : '';
+      const refreshParam = forceRefresh ? `&forceRefresh=true&_t=${Date.now()}` : '';
       const res = await fetch(
         `/api/laporan?allBbm=true&spreadsheetId=${encodeURIComponent(cacheKey)}${refreshParam}`,
         {
+          cache: forceRefresh ? 'no-store' : 'default',
           headers: {
             Authorization: `Bearer ${sessionToken}`,
-            ...(forceRefresh ? { 'Cache-Control': 'no-cache' } : {})
+            ...(forceRefresh ? { 'Cache-Control': 'no-cache', Pragma: 'no-cache' } : {})
           }
         }
       );
@@ -1947,9 +1963,22 @@ export async function fetchAllBbmUsageItems(
           allBbmUsageMemoryCache.set(cacheKey, { data: items, timestamp: Date.now() });
           return items;
         }
+        if (forceRefresh) {
+          throw new Error(json.error || 'Respons server tidak valid saat menyinkronkan data BBM.');
+        }
+      } else if (forceRefresh) {
+        let errDetail = `HTTP ${res.status}`;
+        try {
+          const errJson = await res.json();
+          if (errJson?.error) errDetail = errJson.error;
+        } catch {}
+        throw new Error(`Gagal menyinkronkan tabel Laporan (${errDetail}).`);
       }
     } catch (err) {
       console.warn('[fetchAllBbmUsageItems] /api/laporan?allBbm=true failed:', err);
+      if (forceRefresh) {
+        throw err;
+      }
     }
 
     return allBbmUsageMemoryCache.get(cacheKey)?.data || [];
@@ -2031,7 +2060,7 @@ export async function fetchUsageItemsForUid(
 
   // 3. Fallback: Query Google Sheets directly
   try {
-    const url = `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/Laporan!A1:Z`;
+    const url = `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/Laporan`;
     const res = await fetch(url, {
       headers: { Authorization: `Bearer ${token}` }
     });
@@ -2385,105 +2414,15 @@ function objectToRow(headers: string[], obj: Record<string, any>): any[] {
   });
 }
 
-// Acquire distributed lock helper on Google Sheets to avoid race conditions under concurrency
-async function acquireLock(token: string, spreadsheetId: string, lockId: string): Promise<void> {
-  const maxRetries = 5; // 5 retries is enough
-  const retryInterval = 300; // ms
-  
-  for (let i = 0; i < maxRetries; i++) {
-    try {
-      const res = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/Pengajuan!Z1`, {
-        headers: { Authorization: `Bearer ${token}` }
-      });
-      
-      let currentLockValue = '';
-      if (res.ok) {
-        const data = await res.json();
-        if (data.values && data.values[0] && data.values[0][0]) {
-          currentLockValue = String(data.values[0][0]);
-        }
-      }
-      
-      const now = Date.now();
-      let isExpired = false;
-      let isFree = currentLockValue === '';
-      
-      if (currentLockValue) {
-        const parts = currentLockValue.split(':');
-        if (parts.length === 2) {
-          const ts = parseInt(parts[1], 10);
-          if (!isNaN(ts) && now - ts > 10000) { // Lock expires after 10 seconds
-            isExpired = true;
-          }
-        } else {
-          isExpired = true;
-        }
-      }
-      
-      if (isFree || isExpired) {
-        const myLockVal = `${lockId}:${now}`;
-        const writeRes = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/Pengajuan!Z1?valueInputOption=USER_ENTERED`, {
-          method: 'PUT',
-          headers: {
-            Authorization: `Bearer ${token}`,
-            'Content-Type': 'application/json'
-          },
-          body: JSON.stringify({ values: [[myLockVal]] })
-        });
-        
-        if (writeRes.ok) {
-          // Read back to verify we won the race
-          const verifyRes = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/Pengajuan!Z1`, {
-            headers: { Authorization: `Bearer ${token}` }
-          });
-          if (verifyRes.ok) {
-            const verifyData = await verifyRes.json();
-            if (verifyData.values && verifyData.values[0] && verifyData.values[0][0]) {
-              const confirmedVal = String(verifyData.values[0][0]);
-              if (confirmedVal === myLockVal) {
-                return; // Successfully acquired lock!
-              }
-            }
-          }
-        }
-      }
-    } catch (e) {
-      console.warn('Error during lock acquisition, retrying...', e);
-    }
-    
-    await new Promise(resolve => setTimeout(resolve, retryInterval));
-  }
-  
-  // Fallback: If lock acquisition fails due to Sheet API latency/issues, we log and proceed to prevent blocking the user
-  console.warn('Lock timeout or latency detected. Proceeding with fallback safe UID generation.');
-}
-
-// Release lock helper
-async function releaseLock(token: string, spreadsheetId: string): Promise<void> {
-  try {
-    await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/Pengajuan!Z1?valueInputOption=USER_ENTERED`, {
-      method: 'PUT',
-      headers: {
-        Authorization: `Bearer ${token}`,
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify({ values: [['']] })
-    });
-  } catch (err) {
-    console.error('Error releasing lock:', err);
-  }
-}
-
 // Create Budget Request
 export async function createBudgetRequest(
   token: string,
   spreadsheetId: string,
   req: BudgetRequest,
-  options?: { skipLock?: boolean }
+  _options?: { skipLock?: boolean }
 ): Promise<void> {
   if (token === 'mock_demo_token') {
     const list = getMockData<BudgetRequest[]>('mock_db_pengajuan', []);
-    const todayStr = req.tanggalPemakaian.replace(/-/g, '');
     const prefix = req.id.startsWith('BBMDS') ? 'BBMDS' : req.id.startsWith('BBM_DurenSawit') ? 'BBM_DurenSawit' : req.id.startsWith('OPT') ? 'OPT' : req.id.startsWith('ADJ') ? 'ADJ' : 'OP';
     if (list.some(r => r.id.toUpperCase() === req.id.toUpperCase())) {
       req.id = generateUniqueUID(prefix, req.tanggalPemakaian, list);
@@ -2493,17 +2432,9 @@ export async function createBudgetRequest(
     return;
   }
 
-  const shouldLock = !options?.skipLock;
-  const tempLockId = Math.random().toString(36).substring(2, 9);
-  
-  if (shouldLock) {
-    // Acquire transactional lock
-    await acquireLock(token, spreadsheetId, tempLockId);
-  }
-  
-  try {
-    // 1. Fetch all existing UIDs to ensure absolute uniqueness under lock (unbounded column A)
-    const checkRes = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/Pengajuan!A:A`, {
+  // Note: Pengajuan!A1:append is atomic in Google Sheets API v4 and UIDs include timestamp+random suffix.
+  // Checking Pengajuan!A:A guarantees uniqueness without touching out-of-bounds Pengajuan!Z1 (HTTP 400).
+  const checkRes = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/Pengajuan!A:A`, {
       headers: { Authorization: `Bearer ${token}` }
     });
     
@@ -2582,12 +2513,6 @@ export async function createBudgetRequest(
       const txt = await appendRes.text();
       throw new Error(`Gagal menyimpan pengajuan: ${txt}`);
     }
-  } finally {
-    if (shouldLock) {
-      // Always release lock if locked
-      await releaseLock(token, spreadsheetId);
-    }
-  }
 }
 
 // Helper to find 0-indexed row position in a 2D sheet array by header name and target value
@@ -2677,7 +2602,7 @@ async function findRowIndexFast(
 
   // Fallback to full-sheet scan only if column A does not hold the ID header
   const res = await fetch(
-    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${sheetName}!A1:Z`,
+    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${sheetName}`,
     { headers: { Authorization: `Bearer ${token}` } }
   );
   if (!res.ok) throw new Error(readErrorMessage);
@@ -3038,7 +2963,7 @@ export async function deleteUsageItem(token: string, spreadsheetId: string, item
   const sheetRowIdx = rowIdx + 1;
 
   // Since Google Sheets values API doesn't support deleting row cleanly without shifting, we clear the values of this row
-  const clearRes = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/Laporan!A${sheetRowIdx}:Z${sheetRowIdx}:clear`, {
+  const clearRes = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/Laporan!${sheetRowIdx}:${sheetRowIdx}:clear`, {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${token}`
@@ -3077,7 +3002,7 @@ export async function deleteBudgetRequest(token: string, spreadsheetId: string, 
   const sheetRowIdx = rowIdx + 1;
 
   // Clear the row in Pengajuan sheet
-  const clearRes = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/Pengajuan!A${sheetRowIdx}:Z${sheetRowIdx}:clear`, {
+  const clearRes = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/Pengajuan!${sheetRowIdx}:${sheetRowIdx}:clear`, {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${token}`
@@ -3166,7 +3091,8 @@ export async function createUserActivity(token: string, spreadsheetId: string, a
     Timestamp: nowTimestamp,
     JenisKendaraan: activity.jenisKendaraan || '',
     PlatNomor: (activity.platNomor || '').toUpperCase().replace(/[^A-Z0-9]/g, ''),
-    IsBackup: activity.isBackup === true ? 'TRUE' : activity.isBackup === false ? 'FALSE' : ''
+    IsBackup: activity.isBackup === true ? 'TRUE' : activity.isBackup === false ? 'FALSE' : '',
+    BackupVerified: activity.backupVerified === true ? 'TRUE' : activity.backupVerified === false ? 'FALSE' : ''
   });
 
   const appendRes = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/Activity!A1:append?valueInputOption=USER_ENTERED`, {
@@ -3198,8 +3124,8 @@ export async function updateUserActivity(token: string, spreadsheetId: string, a
     return;
   }
 
-  // Ensure headers once per session if row 1 does not have the 22 columns (A..V)
-  const activityHeaderSessionKey = `op_activity_headers_verified_v2_${spreadsheetId}`;
+  // Ensure headers once per session if row 1 does not have the 23 columns (A..W)
+  const activityHeaderSessionKey = `op_activity_headers_verified_v3_${spreadsheetId}`;
   let activityHeadersAlreadyVerified = false;
   try {
     activityHeadersAlreadyVerified =
@@ -3208,15 +3134,18 @@ export async function updateUserActivity(token: string, spreadsheetId: string, a
 
   if (!activityHeadersAlreadyVerified) {
     try {
-      const headerCheckRes = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/Activity!A1:V1`, {
+      const headerCheckRes = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/Activity!1:1`, {
         headers: { Authorization: `Bearer ${token}` }
       });
       if (headerCheckRes.ok) {
         const headerData = await headerCheckRes.json();
         const existingHeaders = headerData.values?.[0] || [];
         const hasVerdictHeader = existingHeaders.some((h: any) => String(h).toLowerCase().includes('recapture') || String(h).toLowerCase().includes('verdict'));
-        if (!hasVerdictHeader || existingHeaders.length < ACTIVITY_HEADERS.length) {
-          await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/Activity!A1:V1?valueInputOption=USER_ENTERED`, {
+        const hasBackupVerifiedHeader = existingHeaders.some(
+          (h: any) => String(h).trim().toLowerCase().replace(/\s+/g, '') === 'backupverified'
+        );
+        if (!hasVerdictHeader || !hasBackupVerifiedHeader || existingHeaders.length < ACTIVITY_HEADERS.length) {
+          await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/Activity!A1:W1?valueInputOption=USER_ENTERED`, {
             method: 'PUT',
             headers: {
               Authorization: `Bearer ${token}`,
@@ -3274,10 +3203,11 @@ export async function updateUserActivity(token: string, spreadsheetId: string, a
     Timestamp: nowTimestamp,
     JenisKendaraan: activity.jenisKendaraan || '',
     PlatNomor: (activity.platNomor || '').toUpperCase().replace(/[^A-Z0-9]/g, ''),
-    IsBackup: activity.isBackup === true ? 'TRUE' : activity.isBackup === false ? 'FALSE' : ''
+    IsBackup: activity.isBackup === true ? 'TRUE' : activity.isBackup === false ? 'FALSE' : '',
+    BackupVerified: activity.backupVerified === true ? 'TRUE' : activity.backupVerified === false ? 'FALSE' : ''
   });
 
-  const updateRes = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/Activity!A${sheetRowIdx}:V${sheetRowIdx}?valueInputOption=USER_ENTERED`, {
+  const updateRes = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/Activity!A${sheetRowIdx}:W${sheetRowIdx}?valueInputOption=USER_ENTERED`, {
     method: 'PUT',
     headers: {
       Authorization: `Bearer ${token}`,
@@ -3288,9 +3218,13 @@ export async function updateUserActivity(token: string, spreadsheetId: string, a
     })
   });
 
+  if (updateRes.status === 401) {
+    throw new Error('[HTTP 401] Request had invalid authentication credentials.');
+  }
+
   if (!updateRes.ok) {
     const txt = await updateRes.text();
-    throw new Error(`Gagal mengupdate hasil analisis kegiatan di database: ${txt}`);
+    throw new Error(`Gagal mengupdate data kegiatan di database: ${txt}`);
   }
 }
 
@@ -3449,8 +3383,8 @@ export async function purgeOrphanItemReviewHistories(
     return { purgedCount: 0, remainingCount: currentHistories.length };
   }
 
-  // Clear range ItemReviewHistory!A2:Z
-  const clearRes = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/ItemReviewHistory!A2:Z:clear`, {
+  // Clear range ItemReviewHistory!A2:O (matches exact 15 columns without exceeding grid limits)
+  const clearRes = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/ItemReviewHistory!A2:O:clear`, {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${token}`,

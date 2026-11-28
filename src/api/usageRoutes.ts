@@ -176,7 +176,7 @@ async function getOrRefreshUsageCache(spreadsheetId: string, force = false): Pro
     throw new Error('Google Auth token tidak tersedia di server.');
   }
 
-  const url = `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/Laporan!A1:Z`;
+  const url = `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/Laporan`;
   const res = await fetch(url, {
     headers: { Authorization: `Bearer ${token}` }
   });
@@ -195,19 +195,23 @@ async function getOrRefreshUsageCache(spreadsheetId: string, force = false): Pro
   const data = await res.json();
   const rows: any[][] = data.values || [];
   const colMap = buildColumnIndexMap(rows[0]);
-  const items: UsageReportItem[] = [];
-  const byUid = new Map<string, UsageReportItem[]>();
+  const itemsById = new Map<string, UsageReportItem>();
 
-  // Skip header row
+  // Skip header row; deduplicate by normalized ItemUID (latest row wins if Sheet has duplicate ItemUID)
   for (let i = 1; i < rows.length; i++) {
     const item = mapRowToUsageItem(rows[i], colMap);
     if (item) {
-      items.push(item);
-      const uidKey = item.requestId.toUpperCase().trim();
-      const list = byUid.get(uidKey) || [];
-      list.push(item);
-      byUid.set(uidKey, list);
+      itemsById.set(item.id.toUpperCase(), item);
     }
+  }
+
+  const items: UsageReportItem[] = Array.from(itemsById.values());
+  const byUid = new Map<string, UsageReportItem[]>();
+  for (const item of items) {
+    const uidKey = item.requestId.toUpperCase().trim();
+    const list = byUid.get(uidKey) || [];
+    list.push(item);
+    byUid.set(uidKey, list);
   }
 
   cache = {

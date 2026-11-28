@@ -117,6 +117,7 @@ interface DashboardStatsProps {
   onOpenBbmModal?: () => void;
   onOpenBbmListModal?: () => void;
   onOpenVehicleFuelAnalysis?: () => void;
+  onOpenBackupVerification?: () => void;
   histories?: ItemReviewHistory[];
   activeTab?: 'APPROVAL' | 'SUBMISSION';
   onSelectTab?: (tab: 'APPROVAL' | 'SUBMISSION') => void;
@@ -160,6 +161,7 @@ export const DashboardStats: React.FC<DashboardStatsProps> = ({
   onOpenBbmModal,
   onOpenBbmListModal,
   onOpenVehicleFuelAnalysis,
+  onOpenBackupVerification,
   histories = [],
   activeTab,
   onSelectTab,
@@ -3492,6 +3494,52 @@ export const DashboardStats: React.FC<DashboardStatsProps> = ({
 
         {/* Kartu Analisis Pemakaian BBM Kendaraan & Backup Genset (Administrator) */}
         {renderVehicleFuelAnalysisCard('administrator-vehicle-fuel-analysis-card')}
+
+        {/* Kartu Verifikasi Backup Genset (Khusus Administrator) */}
+        {onOpenBackupVerification && (() => {
+          const pendingBackupCount = activities.filter(
+            act => act.isBackup === true && act.backupVerified !== true
+          ).length;
+          return (
+            <div
+              onClick={onOpenBackupVerification}
+              className="bg-white border border-slate-200 rounded-2xl p-4 shadow-sm hover:border-emerald-400 hover:shadow-md transition-all cursor-pointer flex items-center justify-between gap-3 group"
+              id="administrator-backup-verification-card"
+            >
+              <div className="flex items-center gap-3.5 min-w-0">
+                <div className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 shadow-sm group-hover:scale-105 transition-transform ${
+                  pendingBackupCount > 0
+                    ? 'bg-emerald-600 text-white'
+                    : 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                }`}>
+                  <ShieldCheck className="w-5 h-5" />
+                </div>
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <h4 className="font-display font-bold text-xs text-slate-900 group-hover:text-emerald-800 transition-colors">
+                      Verifikasi Backup Genset
+                    </h4>
+                    <span className={`text-[10px] font-bold px-2 py-0.5 rounded-md tabular-nums ${
+                      pendingBackupCount > 0
+                        ? 'bg-amber-100 text-amber-800'
+                        : 'bg-emerald-100 text-emerald-800'
+                    }`}>
+                      {pendingBackupCount > 0
+                        ? `${pendingBackupCount} Belum Diverifikasi`
+                        : 'Semua Terverifikasi'}
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-slate-500 mt-0.5">
+                    Tinjau dan verifikasi aktivitas Backup Genset yang belum terverifikasi pada tabel Activity.
+                  </p>
+                </div>
+              </div>
+              <div className="w-8 h-8 rounded-xl bg-slate-100 text-slate-700 flex items-center justify-center shrink-0 group-hover:translate-x-0.5 transition-transform font-bold text-xs">
+                &rarr;
+              </div>
+            </div>
+          );
+        })()}
 
         {/* Kartu Activity User (Log Kegiatan) */}
         {onOpenActivities && (

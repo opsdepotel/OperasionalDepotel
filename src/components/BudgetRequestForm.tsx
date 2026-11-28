@@ -6,7 +6,8 @@
 import React, { useState, useRef, useMemo } from 'react';
 import { BudgetRequest, RequestStatus, SiteInfo, UsageReportItem, UserProfile, UserActivity, ItemStatus, formatTimestamp, Role } from '../types';
 import { parseNumericValue, generateUniqueUID } from '../lib/googleApi';
-import { sanitizePlatNomor, isStandardPlatNomor } from '../lib/platNomorUtils';
+import { sanitizePlatNomor } from '../lib/platNomorUtils';
+import { PlatNomorSmartInput } from './PlatNomorSmartInput';
 import { FormProgressOverlay } from './FormProgressOverlay';
 import { checkUserMurniSubmissionStatus } from './UserUidMonitoringModal';
 import {
@@ -127,11 +128,6 @@ export const BudgetRequestForm: React.FC<BudgetRequestFormProps> = ({
   const [itemIsBBM, setItemIsBBM] = useState<boolean>(false);
   const [itemBbmMbpType, setItemBbmMbpType] = useState<'GENSET' | 'PICKUP' | null>(null);
   const [itemPlatNomorKendaraan, setItemPlatNomorKendaraan] = useState<string>('');
-  const cleanedTalanganPlatNomor = sanitizePlatNomor(itemPlatNomorKendaraan);
-  const isTalanganPlatFormatInvalidForUser =
-    isUserRole && itemIsBBM && cleanedTalanganPlatNomor.length > 0 && !isStandardPlatNomor(cleanedTalanganPlatNomor);
-  const isTalanganPlatFormatValidForUser =
-    isUserRole && itemIsBBM && cleanedTalanganPlatNomor.length > 0 && isStandardPlatNomor(cleanedTalanganPlatNomor);
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
 
@@ -896,76 +892,25 @@ export const BudgetRequestForm: React.FC<BudgetRequestFormProps> = ({
                 )}
 
                 {itemIsBBM && (
-                  <div className="space-y-1.5 pt-1 animate-fade-in">
-                    <div className="flex items-center justify-between gap-2">
-                      <label
-                        htmlFor="talangan-first-item-plat-nomor-input"
-                        className="block text-[10px] font-bold text-slate-500 uppercase tracking-wider"
-                      >
-                        Plat Nomor Kendaraan <span className="text-rose-500">*</span>
-                      </label>
-                      <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-amber-50 text-amber-700 border border-amber-200">
-                        Wajib diisi
-                      </span>
-                    </div>
-                    <input
+                  <div className="pt-1 animate-fade-in">
+                    <PlatNomorSmartInput
                       id="talangan-first-item-plat-nomor-input"
-                      type="text"
+                      label="Plat Nomor Kendaraan"
                       value={itemPlatNomorKendaraan}
-                      onChange={(e) => {
-                        setItemPlatNomorKendaraan(sanitizePlatNomor(e.target.value));
+                      onChange={setItemPlatNomorKendaraan}
+                      activities={activities}
+                      currentUserEmail={userEmail}
+                      selectedVehicleType={isMbpUser && itemBbmMbpType === 'PICKUP' ? 'Mobil' : ''}
+                      expectedVehicleLabel={isMbpUser && itemBbmMbpType === 'PICKUP' ? 'BBM Pickup (Mobil)' : undefined}
+                      required
+                      requiredMarkClassName="text-rose-500"
+                      showRequirementBadge
+                      requirementBadgeText="Wajib diisi"
+                      placeholder="Contoh: B1234XYZ atau ketik 4 angka"
+                      onClearParentError={() => {
                         if (error) setError(null);
                       }}
-                      onBeforeInput={(e: React.FormEvent<HTMLInputElement>) => {
-                        const nativeEvent = e.nativeEvent as InputEvent;
-                        if (nativeEvent?.data && /[^a-zA-Z0-9]/.test(nativeEvent.data)) {
-                          e.preventDefault();
-                        }
-                      }}
-                      placeholder={isUserRole ? 'Contoh: B1234XY atau B1234XYZ' : 'Contoh: B1234XYZ'}
-                      required
-                      pattern="[A-Z0-9]+"
-                      title={
-                        isUserRole
-                          ? 'Format baku: ANNNNAA atau ANNNNAAA (A = huruf, N = angka) tanpa spasi atau simbol'
-                          : 'Hanya huruf A-Z dan angka 0-9 tanpa spasi atau simbol'
-                      }
-                      autoCapitalize="characters"
-                      autoCorrect="off"
-                      spellCheck={false}
-                      className={`w-full px-3 py-2 text-xs font-mono font-bold uppercase tracking-wider border rounded-xl transition-all outline-none ${
-                        isTalanganPlatFormatInvalidForUser
-                          ? 'bg-amber-50/40 border-amber-400 focus:border-amber-500 focus:ring-1 focus:ring-amber-500/30'
-                          : isTalanganPlatFormatValidForUser
-                            ? 'bg-white border-emerald-400 focus:border-emerald-500 focus:ring-1 focus:ring-emerald-500/30'
-                            : 'bg-white border-slate-200 focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500/30'
-                      }`}
                     />
-                    {isUserRole ? (
-                      <>
-                        <p className="text-[10px] text-slate-400 font-medium">
-                          Format baku: <strong className="text-slate-600 font-mono">ANNNNAA</strong> atau <strong className="text-slate-600 font-mono">ANNNNAAA</strong> (A = huruf, N = angka) tanpa spasi atau simbol. Contoh: <span className="font-mono font-semibold text-slate-500">B1234XY</span> / <span className="font-mono font-semibold text-slate-500">B1234XYZ</span>.
-                        </p>
-                        {isTalanganPlatFormatInvalidForUser && (
-                          <div className="mt-1.5 text-[10px] font-semibold text-amber-800 bg-amber-50/90 border border-amber-300 rounded-lg px-2.5 py-1.5 flex items-start gap-1.5">
-                            <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0 mt-0.5" />
-                            <span>
-                              <strong>Peringatan:</strong> Format plat nomor belum sesuai format baku <strong className="font-mono">ANNNNAA</strong> atau <strong className="font-mono">ANNNNAAA</strong> (A = huruf, N = angka, contoh: <span className="font-mono font-bold">B1234XY</span> atau <span className="font-mono font-bold">B1234XYZ</span>). Mohon sesuaikan dengan format baku.
-                            </span>
-                          </div>
-                        )}
-                        {isTalanganPlatFormatValidForUser && (
-                          <div className="mt-1 text-[10px] font-semibold text-emerald-700 bg-emerald-50/80 border border-emerald-200/70 rounded-lg px-2.5 py-1 flex items-center gap-1.5">
-                            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
-                            <span>Format plat nomor sudah sesuai format baku.</span>
-                          </div>
-                        )}
-                      </>
-                    ) : (
-                      <p className="text-[10px] text-slate-400 font-medium">
-                        Hanya huruf <strong className="text-slate-500">A–Z</strong> dan angka <strong className="text-slate-500">0–9</strong> tanpa spasi atau simbol.
-                      </p>
-                    )}
                   </div>
                 )}
               </div>

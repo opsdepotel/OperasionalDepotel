@@ -11,8 +11,6 @@ import { parseNumericValue, generateUniqueUID, getCachedClosedUsageItems, fetchU
 import { Fuel, Calendar, Search, MapPin, FileText, X, Image as ImageIcon, CheckCircle2, ChevronRight, Filter, RefreshCw, Activity, Camera, Clock, User, ExternalLink, AlertOctagon, Sparkles, ShieldCheck, AlertTriangle, Send, Coins, Lock, AlertCircle, UploadCloud, Loader2 } from 'lucide-react';
 import { AiScreenRecaptureModal, AiRecaptureResult } from './AiScreenRecaptureModal';
 import { requestAiScreenRecapture, isTransientFailedAiResult } from '../lib/aiRecapture';
-import { AiBbmReceiptModal } from './AiBbmReceiptModal';
-import { AiBbmReceiptResult, requestAiBbmReceiptCheck } from '../lib/aiBbmReceipt';
 import { ZoomableImage } from './ZoomableImage';
 
 interface BbmListModalProps {
@@ -171,16 +169,6 @@ export const BbmListModal: React.FC<BbmListModalProps> = ({
   const [isAiAnalyzing, setIsAiAnalyzing] = useState(false);
   const [aiAnalysisError, setAiAnalysisError] = useState<string | null>(null);
 
-  // AI BBM Receipt Check State (Role Administrator)
-  const [aiBbmReceiptResults, setAiBbmReceiptResults] = useState<Record<string, AiBbmReceiptResult>>({});
-  const [isAiBbmModalOpen, setIsAiBbmModalOpen] = useState(false);
-  const [selectedBbmRequest, setSelectedBbmRequest] = useState<BudgetRequest | null>(null);
-  const [selectedBbmUsageItem, setSelectedBbmUsageItem] = useState<UsageReportItem | null>(null);
-  const [selectedBbmPhotoUrl, setSelectedBbmPhotoUrl] = useState<string | null>(null);
-  const [selectedBbmPhotoFileId, setSelectedBbmPhotoFileId] = useState<string | null>(null);
-  const [isAiBbmAnalyzing, setIsAiBbmAnalyzing] = useState(false);
-  const [aiBbmAnalysisError, setAiBbmAnalysisError] = useState<string | null>(null);
-
   // Transfer Pengisian BBM Duren Sawit State
   const [isTransferModalOpen, setIsTransferModalOpen] = useState(false);
   const [transferNominalInput, setTransferNominalInput] = useState<string>('');
@@ -314,7 +302,6 @@ export const BbmListModal: React.FC<BbmListModalProps> = ({
   useBackHandler(!!notaBbmModal, () => setNotaBbmModal(null), 'bbmList_notaBbmModal');
   useBackHandler(!!selectedUserActivityModal, () => setSelectedUserActivityModal(null), 'bbmList_userActivity');
   useBackHandler(isAiRecaptureModalOpen, () => setIsAiRecaptureModalOpen(false), 'bbmList_aiRecapture');
-  useBackHandler(isAiBbmModalOpen, () => setIsAiBbmModalOpen(false), 'bbmList_aiBbmReceipt');
 
   // Resolve and open user's Nota BBM receipt preview (supports both active & CLOSED cached/on-demand Laporan items)
   const handleOpenNotaBbm = async (
@@ -405,47 +392,6 @@ export const BbmListModal: React.FC<BbmListModalProps> = ({
         isLoading: false,
         error: err?.message || 'Gagal memuat bukti Nota BBM dari server.'
       });
-    }
-  };
-
-  const handleRunAiBbmReceiptCheck = async (
-    req: BudgetRequest,
-    usageItem?: UsageReportItem,
-    forceReanalyze = false
-  ) => {
-    // Resolve usageItem if not provided
-    const resolvedUsageItem = usageItem || usageItems.find(
-      item => item.requestId === req.id || item.id.startsWith(req.id) || (item.requestId && req.id.includes(item.requestId))
-    );
-
-    const firstBuktiUrl = req.buktiTransferUrl ? req.buktiTransferUrl.split('||')[0].trim() : '';
-    const firstFileId = req.buktiTransferFileId ? req.buktiTransferFileId.split('||')[0].trim() : '';
-    const rawBuktiPhoto = resolvedUsageItem?.buktiUrl || firstBuktiUrl;
-    const rawBuktiFileId = resolvedUsageItem?.buktiFileId || firstFileId;
-
-    setSelectedBbmRequest(req);
-    setSelectedBbmUsageItem(resolvedUsageItem || null);
-    setSelectedBbmPhotoUrl(rawBuktiPhoto || null);
-    setSelectedBbmPhotoFileId(rawBuktiFileId || null);
-    setIsAiBbmModalOpen(true);
-    setAiBbmAnalysisError(null);
-
-    if (aiBbmReceiptResults[req.id] && !forceReanalyze) {
-      return;
-    }
-
-    setIsAiBbmAnalyzing(true);
-    try {
-      const res = await requestAiBbmReceiptCheck(req, resolvedUsageItem || undefined, rawBuktiPhoto, rawBuktiFileId);
-      setAiBbmReceiptResults(prev => ({
-        ...prev,
-        [req.id]: res
-      }));
-    } catch (err: any) {
-      console.error('AI BBM Receipt OCR check failed:', err);
-      setAiBbmAnalysisError(err.message || 'Gagal memeriksa nota BBM Duren Sawit dengan AI.');
-    } finally {
-      setIsAiBbmAnalyzing(false);
     }
   };
 
@@ -1428,24 +1374,6 @@ export const BbmListModal: React.FC<BbmListModalProps> = ({
           }
         }}
         profiles={profiles}
-      />
-
-      {/* AI BBM Receipt OCR Modal (Role Administrator) */}
-      <AiBbmReceiptModal
-        isOpen={isAiBbmModalOpen}
-        onClose={() => setIsAiBbmModalOpen(false)}
-        request={selectedBbmRequest}
-        usageItem={selectedBbmUsageItem}
-        photoUrl={selectedBbmPhotoUrl}
-        fileId={selectedBbmPhotoFileId}
-        result={selectedBbmRequest ? aiBbmReceiptResults[selectedBbmRequest.id] || null : null}
-        isAnalyzing={isAiBbmAnalyzing}
-        error={aiBbmAnalysisError}
-        onReanalyze={() => {
-          if (selectedBbmRequest) {
-            handleRunAiBbmReceiptCheck(selectedBbmRequest, selectedBbmUsageItem || undefined, true);
-          }
-        }}
       />
 
       {/* Modal Form Transfer Pengisian BBM Duren Sawit */}

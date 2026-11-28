@@ -35,7 +35,7 @@ async function getOrRefreshHistoryCache(spreadsheetId: string, force = false): P
     throw new Error('Google Auth token tidak tersedia di server environment variables.');
   }
 
-  const batchUrl = `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values:batchGet?ranges=Pengajuan!A1:Z&ranges=ItemReviewHistory!A1:Z`;
+  const batchUrl = `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values:batchGet?ranges=Pengajuan&ranges=ItemReviewHistory`;
   const res = await fetch(batchUrl, {
     headers: {
       Authorization: `Bearer ${token}`

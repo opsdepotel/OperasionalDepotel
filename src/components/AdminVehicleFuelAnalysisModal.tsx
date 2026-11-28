@@ -29,8 +29,10 @@ import {
   ArrowLeft,
   Calendar,
   Car,
+  CheckCircle2,
   ChevronDown,
   ChevronRight,
+  Clock,
   Download,
   Eye,
   Fuel,
@@ -50,6 +52,7 @@ interface AdminVehicleFuelAnalysisModalProps {
   activities: UserActivity[];
   profiles: UserProfile[];
   spreadsheetId?: string | null;
+  onSyncDatabase?: () => Promise<void>;
   onPreviewDocument?: (doc: { url: string; fileId?: string; title: string }) => void;
 }
 
@@ -72,10 +75,24 @@ interface ExpandedActivityDisplay {
   distanceToSiteMeters: number | null;
 }
 
+interface CycleReceiptEntry {
+  item: UsageReportItem;
+  requesterName: string;
+  requesterEmail: string;
+  requesterDivisi: string;
+  nominal: number;
+  approvalStatusText: string;
+  approvalTone: 'approved' | 'rejected' | 'pending';
+}
+
 interface FuelRefillCycle {
   cycleIndex: number; // 1-based chronological index for the vehicle
   item: UsageReportItem;
+  items: UsageReportItem[]; // All distinct BBM receipts consolidated in this date cycle
+  receiptEntries: CycleReceiptEntry[]; // Pre-resolved per-ItemUID receipt metadata
   request?: BudgetRequest;
+  requestIds: string[];
+  keterangans: string[];
   requesterName: string;
   requesterEmail: string;
   requesterDivisi: string;
@@ -356,6 +373,116 @@ function getApprovalMeta(item: UsageReportItem): { text: string; tone: 'approved
   return { text: 'Menunggu review', tone: 'pending' };
 }
 
+function getCombinedApprovalMeta(items: UsageReportItem[]): { text: string; tone: 'approved' | 'rejected' | 'pending' } {
+  if (items.length <= 1) {
+    return getApprovalMeta(items[0]);
+  }
+  if (items.some(i => i.statusManager === ItemStatus.REJECTED || i.statusAdmin === ItemStatus.REJECTED)) {
+    return { text: 'Perlu revisi', tone: 'rejected' };
+  }
+  if (items.every(i => i.statusManager === ItemStatus.APPROVED && i.statusAdmin === ItemStatus.APPROVED)) {
+    return { text: 'Disetujui penuh', tone: 'approved' };
+  }
+  if (items.every(i => i.statusManager === ItemStatus.APPROVED)) {
+    return { text: 'Menunggu Finance', tone: 'pending' };
+  }
+  return { text: 'Menunggu review', tone: 'pending' };
+}
+
+function extractDriveFileKey(item: UsageReportItem): string {
+  const fileId = String(item.buktiFileId || '').trim();
+  const url = String(item.buktiUrl || '').trim();
+  const extractId = (val: string) => {
+    const m =
+      val.match(/\/file\/d\/([a-zA-Z0-9_-]+)/) ||
+      val.match(/\/d\/([a-zA-Z0-9_-]+)/) ||
+      val.match(/[?&]id=([a-zA-Z0-9_-]+)/);
+    return m && m[1] ? m[1] : '';
+  };
+  if (fileId && !/^https?:\/\//i.test(fileId)) {
+    return fileId;
+  }
+  const fromUrl = extractId(url) || extractId(fileId);
+  if (fromUrl) return fromUrl;
+  return url;
+}
+
+function getUsageItemQualityScore(item: UsageReportItem): number {
+  let score = 0;
+  if (item.statusManager === ItemStatus.APPROVED && item.statusAdmin === ItemStatus.APPROVED) score += 40;
+  else if (item.statusManager === ItemStatus.APPROVED) score += 20;
+  else if (item.statusManager === ItemStatus.REJECTED || item.statusAdmin === ItemStatus.REJECTED) score -= 10;
+  if (extractDriveFileKey(item)) score += 10;
+  if (String(item.platNomorKendaraan || '').trim()) score += 5;
+  return score;
+}
+
+function dedupeExactDuplicateFuelItems(items: UsageReportItem[]): UsageReportItem[] {
+  const groups = new Map<string, UsageReportItem[]>();
+
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    const reqKey = String(item.requestId || '').trim().toUpperCase();
+    const platKey = sanitizePlatNomor(item.platNomorKendaraan || '') || NO_PLAT_KEY;
+    const gensetKey = item.isGenset === true ? '1' : '0';
+    const ymd = extractYmd(item.tanggalPenggunaan) || extractYmd(item.timestamp || item.updatedAt);
+    const nominal = Math.round(parseNumericValue(item.nominal));
+    const normKet = String(item.keterangan || '').trim().toLowerCase().replace(/\s+/g, ' ');
+    const sig = `${reqKey}|${platKey}|${gensetKey}|${ymd}|${nominal}|${normKet}`;
+
+    let bucket = groups.get(sig);
+    if (!bucket) {
+      bucket = [];
+      groups.set(sig, bucket);
+    }
+
+    const candFileKey = extractDriveFileKey(item);
+    const candTsRaw = String(item.timestamp || item.updatedAt || '').trim();
+    const candMs = parseFlexibleMs(candTsRaw);
+    const candScore = getUsageItemQualityScore(item);
+
+    let matchedIdx = -1;
+    for (let j = 0; j < bucket.length; j++) {
+      const existing = bucket[j];
+      const exFileKey = extractDriveFileKey(existing);
+      const exTsRaw = String(existing.timestamp || existing.updatedAt || '').trim();
+      const exMs = parseFlexibleMs(exTsRaw);
+
+      const samePhoto = Boolean(candFileKey && exFileKey && candFileKey === exFileKey);
+      const sameRawTs = Boolean(candTsRaw && exTsRaw && candTsRaw === exTsRaw);
+      const closeTimestamps =
+        !isNaN(candMs) && !isNaN(exMs) && Math.abs(candMs - exMs) <= 2 * 60 * 1000;
+      const bothNoPhotoAndNear =
+        !candFileKey && !exFileKey && (sameRawTs || isNaN(candMs) || isNaN(exMs) || Math.abs(candMs - exMs) <= 5 * 60 * 1000);
+
+      if (samePhoto || sameRawTs || closeTimestamps || bothNoPhotoAndNear) {
+        matchedIdx = j;
+        break;
+      }
+    }
+
+    if (matchedIdx === -1) {
+      bucket.push(item);
+    } else {
+      const existing = bucket[matchedIdx];
+      const exScore = getUsageItemQualityScore(existing);
+      const exMs = parseFlexibleMs(existing.updatedAt || existing.timestamp);
+      const newMs = parseFlexibleMs(item.updatedAt || item.timestamp);
+      if (candScore > exScore || (candScore === exScore && !isNaN(newMs) && (isNaN(exMs) || newMs > exMs))) {
+        bucket[matchedIdx] = item;
+      }
+    }
+  }
+
+  const result: UsageReportItem[] = [];
+  for (const bucket of groups.values()) {
+    for (let i = 0; i < bucket.length; i++) {
+      result.push(bucket[i]);
+    }
+  }
+  return result;
+}
+
 function extractTimeStr(value?: string): string {
   const formatted = formatTimestamp(value);
   if (!formatted) return '-';
@@ -536,7 +663,6 @@ interface CycleCardProps {
 
 const CycleCard = React.memo<CycleCardProps>(
   ({ cycle, platNomor, isMissingPlat, activeTab, isExpanded, onToggle, onOpenPhoto }) => {
-    const hasNotaPhoto = Boolean(cycle.item.buktiUrl || cycle.item.buktiFileId);
     const approvalColor =
       cycle.approvalTone === 'approved'
         ? 'text-emerald-700'
@@ -571,111 +697,201 @@ const CycleCard = React.memo<CycleCardProps>(
       });
     }, [isExpanded, cycle.activities]);
 
+    const isMultiReceipt = cycle.receiptEntries.length > 1;
+    const singleReceipt = cycle.receiptEntries[0];
+    const hasSingleNotaPhoto = Boolean(singleReceipt?.item.buktiUrl || singleReceipt?.item.buktiFileId);
+
+    const getToneColorClass = (tone: 'approved' | 'rejected' | 'pending') =>
+      tone === 'approved'
+        ? 'text-emerald-700'
+        : tone === 'rejected'
+          ? 'text-rose-700'
+          : 'text-amber-700';
+
     return (
       <div className="bg-white border border-slate-200 rounded-xl overflow-hidden [content-visibility:auto] [contain-intrinsic-size:auto_124px]">
         {/* Cycle Header (Clickable Accordion Row) */}
-        <div className="p-4 flex items-start justify-between gap-3">
-          <button
-            type="button"
-            onClick={() => onToggle(cycle.item.id)}
-            className="flex items-start gap-2.5 text-left flex-1 min-w-0 cursor-pointer group"
-          >
-            <span className="mt-0.5 text-slate-400 group-hover:text-slate-700 transition-colors shrink-0">
-              {isExpanded ? <ChevronDown className="w-4 h-4" /> : <ChevronRight className="w-4 h-4" />}
-            </span>
+        <div className="p-4 space-y-3">
+          <div className="flex items-start justify-between gap-3">
+            <button
+              type="button"
+              onClick={() => onToggle(cycle.item.id)}
+              className="flex items-start gap-2.5 text-left flex-1 min-w-0 cursor-pointer group"
+            >
+              <span className="mt-0.5 text-slate-400 group-hover:text-slate-700 transition-colors shrink-0">
+                {isExpanded ? <ChevronDown className="w-4 h-4" /> : <ChevronRight className="w-4 h-4" />}
+              </span>
 
-            <div className="min-w-0 flex-1 space-y-1">
-              <div className="flex items-baseline gap-2 flex-wrap">
-                <span className="text-xs font-mono font-bold text-slate-500">
-                  Siklus #{cycle.cycleIndex}
-                </span>
-                <span className="text-sm font-bold text-slate-900 font-mono tabular-nums">
-                  {formatYmdShort(cycle.startYmd)}
-                </span>
-                <span className="text-slate-300" aria-hidden="true">
-                  →
-                </span>
-                <span className="text-xs text-slate-600 font-mono tabular-nums">
-                  {cycle.nextYmd ? `sebelum ${formatYmdShort(cycle.nextYmd)}` : 'hingga saat ini'}
-                </span>
-                {cycle.intervalDays !== null && (
-                  <span className="text-xs text-slate-500 font-mono tabular-nums">
-                    ({cycle.intervalDays} hari{cycle.isLatestCycle ? ' berjalan' : ''})
+              <div className="min-w-0 flex-1 space-y-1">
+                <div className="flex items-baseline gap-2 flex-wrap">
+                  <span className="text-xs font-mono font-bold text-slate-500">
+                    Siklus #{cycle.cycleIndex}
                   </span>
-                )}
-              </div>
+                  <span className="text-sm font-bold text-slate-900 font-mono tabular-nums">
+                    {formatYmdShort(cycle.startYmd)}
+                  </span>
+                  <span className="text-slate-300" aria-hidden="true">
+                    →
+                  </span>
+                  <span className="text-xs text-slate-600 font-mono tabular-nums">
+                    {cycle.nextYmd ? `sebelum ${formatYmdShort(cycle.nextYmd)}` : 'hingga saat ini'}
+                  </span>
+                  {cycle.intervalDays !== null && (
+                    <span className="text-xs text-slate-500 font-mono tabular-nums">
+                      ({cycle.intervalDays} hari{cycle.isLatestCycle ? ' berjalan' : ''})
+                    </span>
+                  )}
+                  {isMultiReceipt && (
+                    <span className="text-[11px] font-semibold text-amber-700 font-mono tabular-nums">
+                      · {cycle.receiptEntries.length} nota
+                    </span>
+                  )}
+                </div>
 
-              <div className="text-xs text-slate-600 flex items-center gap-1.5 flex-wrap">
-                <span className="font-mono font-semibold text-slate-700">{cycle.item.requestId}</span>
-                <span aria-hidden="true">·</span>
-                <span>{cycle.requesterName}</span>
-                {cycle.requesterDivisi && (
+                {!isMultiReceipt && (
                   <>
-                    <span aria-hidden="true">·</span>
-                    <span className="text-slate-500">{cycle.requesterDivisi}</span>
+                    <div className="text-xs text-slate-600 flex items-center gap-1.5 flex-wrap">
+                      <span className="font-mono font-semibold text-slate-700">{cycle.item.requestId}</span>
+                      <span aria-hidden="true">·</span>
+                      <span>{cycle.requesterName}</span>
+                      {cycle.requesterDivisi && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span className="text-slate-500">{cycle.requesterDivisi}</span>
+                        </>
+                      )}
+                      <span aria-hidden="true">·</span>
+                      <span className={`font-medium ${approvalColor}`}>{cycle.approvalStatusText}</span>
+                    </div>
+
+                    {cycle.item.keterangan && (
+                      <p className="text-xs text-slate-600 line-clamp-2">{cycle.item.keterangan}</p>
+                    )}
                   </>
                 )}
-                <span aria-hidden="true">·</span>
-                <span className={`font-medium ${approvalColor}`}>{cycle.approvalStatusText}</span>
+
+                <div className="text-xs pt-0.5 flex items-center gap-2 flex-wrap font-mono tabular-nums">
+                  <span
+                    className={
+                      cycle.activities.length === 0
+                        ? 'text-amber-700 font-semibold'
+                        : 'text-slate-700 font-semibold'
+                    }
+                  >
+                    {cycle.activities.length} aktivitas setelah pengisian
+                  </span>
+                  {cycle.uniqueSiteCount > 0 && (
+                    <>
+                      <span className="text-slate-300" aria-hidden="true">
+                        ·
+                      </span>
+                      <span className="text-slate-500">{cycle.uniqueSiteCount} site unik</span>
+                    </>
+                  )}
+                  {cycle.fakeGpsCount > 0 && (
+                    <>
+                      <span className="text-slate-300" aria-hidden="true">
+                        ·
+                      </span>
+                      <span className="text-rose-600 font-semibold">
+                        {cycle.fakeGpsCount} indikasi GPS anomali
+                      </span>
+                    </>
+                  )}
+                </div>
               </div>
+            </button>
 
-              {cycle.item.keterangan && (
-                <p className="text-xs text-slate-600 line-clamp-2">{cycle.item.keterangan}</p>
-              )}
-
-              <div className="text-xs pt-0.5 flex items-center gap-2 flex-wrap font-mono tabular-nums">
-                <span
-                  className={
-                    cycle.activities.length === 0
-                      ? 'text-amber-700 font-semibold'
-                      : 'text-slate-700 font-semibold'
+            <div className="text-right shrink-0 flex flex-col items-end gap-2">
+              <span className="text-sm sm:text-base font-display font-bold font-mono tabular-nums text-amber-700">
+                {formatIDR(cycle.nominal)}
+              </span>
+              {!isMultiReceipt && hasSingleNotaPhoto && singleReceipt && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    onOpenPhoto(
+                      singleReceipt.item.buktiUrl,
+                      singleReceipt.item.buktiFileId,
+                      `Nota BBM ${platNomor} — ${formatYmdShort(cycle.startYmd)} (${singleReceipt.item.requestId})`
+                    )
                   }
+                  className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-slate-700 bg-slate-50 hover:bg-slate-100 border border-slate-200 rounded-lg transition-colors cursor-pointer whitespace-nowrap"
                 >
-                  {cycle.activities.length} aktivitas setelah pengisian
-                </span>
-                {cycle.uniqueSiteCount > 0 && (
-                  <>
-                    <span className="text-slate-300" aria-hidden="true">
-                      ·
-                    </span>
-                    <span className="text-slate-500">{cycle.uniqueSiteCount} site unik</span>
-                  </>
-                )}
-                {cycle.fakeGpsCount > 0 && (
-                  <>
-                    <span className="text-slate-300" aria-hidden="true">
-                      ·
-                    </span>
-                    <span className="text-rose-600 font-semibold">
-                      {cycle.fakeGpsCount} indikasi GPS anomali
-                    </span>
-                  </>
-                )}
-              </div>
+                  <ImageIcon className="w-3.5 h-3.5 text-amber-600" />
+                  <span>Nota BBM</span>
+                </button>
+              )}
             </div>
-          </button>
-
-          <div className="text-right shrink-0 flex flex-col items-end gap-2">
-            <span className="text-sm sm:text-base font-display font-bold font-mono tabular-nums text-amber-700">
-              {formatIDR(cycle.nominal)}
-            </span>
-            {hasNotaPhoto && (
-              <button
-                type="button"
-                onClick={() =>
-                  onOpenPhoto(
-                    cycle.item.buktiUrl,
-                    cycle.item.buktiFileId,
-                    `Nota BBM ${platNomor} — ${formatYmdShort(cycle.startYmd)} (${cycle.item.requestId})`
-                  )
-                }
-                className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-slate-700 bg-slate-50 hover:bg-slate-100 border border-slate-200 rounded-lg transition-colors cursor-pointer whitespace-nowrap"
-              >
-                <ImageIcon className="w-3.5 h-3.5 text-amber-600" />
-                <span>Nota BBM</span>
-              </button>
-            )}
           </div>
+
+          {/* Structured Per-ItemUID Receipt List when multiple receipts occur on the same date */}
+          {isMultiReceipt && (
+            <div className="ml-6 border border-slate-200/90 rounded-lg bg-slate-50/70 divide-y divide-slate-200/75 overflow-hidden">
+              {cycle.receiptEntries.map((entry) => {
+                const entryHasPhoto = Boolean(entry.item.buktiUrl || entry.item.buktiFileId);
+                return (
+                  <div
+                    key={entry.item.id}
+                    className="px-3 py-2 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 text-xs"
+                  >
+                    <div className="min-w-0 flex-1 space-y-0.5">
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <span className="font-mono font-bold text-slate-900">
+                          {entry.item.id}
+                        </span>
+                        <span className="text-slate-300" aria-hidden="true">·</span>
+                        <span className="font-mono font-medium text-slate-600">
+                          {entry.item.requestId}
+                        </span>
+                        <span className="text-slate-300" aria-hidden="true">·</span>
+                        <span className="text-slate-700">{entry.requesterName}</span>
+                        {entry.requesterDivisi && (
+                          <>
+                            <span className="text-slate-300" aria-hidden="true">·</span>
+                            <span className="text-slate-500">{entry.requesterDivisi}</span>
+                          </>
+                        )}
+                        <span className="text-slate-300" aria-hidden="true">·</span>
+                        <span className={`font-medium ${getToneColorClass(entry.approvalTone)}`}>
+                          {entry.approvalStatusText}
+                        </span>
+                      </div>
+                      {entry.item.keterangan && (
+                        <p className="text-[11px] text-slate-600 truncate">
+                          {entry.item.keterangan}
+                        </p>
+                      )}
+                    </div>
+
+                    <div className="flex items-center justify-between sm:justify-end gap-2.5 shrink-0">
+                      <span className="font-mono font-semibold tabular-nums text-slate-800">
+                        {formatIDR(entry.nominal)}
+                      </span>
+                      {entryHasPhoto ? (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onOpenPhoto(
+                              entry.item.buktiUrl,
+                              entry.item.buktiFileId,
+                              `Nota BBM ${platNomor} — ${entry.item.id} (${entry.item.requestId})`
+                            )
+                          }
+                          className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold text-slate-700 bg-white hover:bg-slate-100 border border-slate-200 rounded-md transition-colors cursor-pointer whitespace-nowrap"
+                        >
+                          <ImageIcon className="w-3 h-3 text-amber-600" />
+                          <span>Nota</span>
+                        </button>
+                      ) : (
+                        <span className="text-[11px] text-slate-400">Tanpa foto</span>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </div>
 
         {/* Expanded Activities Table / Trace */}
@@ -732,6 +948,21 @@ const CycleCard = React.memo<CycleCardProps>(
                           {step.activity.siteName && (
                             <div className="text-[11px] text-slate-500 truncate max-w-[180px]">
                               {step.activity.siteName}
+                            </div>
+                          )}
+                          {activeTab === 'BACKUP' && (
+                            <div className="mt-1">
+                              {step.activity.backupVerified === true ? (
+                                <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-700">
+                                  <CheckCircle2 className="w-3 h-3 shrink-0" />
+                                  <span>Verified</span>
+                                </span>
+                              ) : (
+                                <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-amber-700">
+                                  <Clock className="w-3 h-3 shrink-0" />
+                                  <span>Unverified</span>
+                                </span>
+                              )}
                             </div>
                           )}
                           {step.activity.indikasiFake && (
@@ -814,6 +1045,7 @@ const AdminVehicleFuelAnalysisModalInner: React.FC<AdminVehicleFuelAnalysisModal
   activities,
   profiles,
   spreadsheetId,
+  onSyncDatabase,
   onPreviewDocument
 }) => {
   const effectiveSpreadsheetId = spreadsheetId || SPREADSHEET_ID;
@@ -822,6 +1054,9 @@ const AdminVehicleFuelAnalysisModalInner: React.FC<AdminVehicleFuelAnalysisModal
   const [serverBbmItems, setServerBbmItems] = useState<UsageReportItem[]>(
     () => getCachedAllBbmUsageItems(effectiveSpreadsheetId) || []
   );
+  // Track whether serverBbmItems holds a fresh authoritative full-table snapshot from explicit Sinkronkan
+  const [useAuthoritativeServerSnapshot, setUseAuthoritativeServerSnapshot] = useState(false);
+  const [syncRevision, setSyncRevision] = useState(0);
   const [isSyncingServer, setIsSyncingServer] = useState(false);
   const [syncError, setSyncError] = useState<string | null>(null);
 
@@ -833,6 +1068,7 @@ const AdminVehicleFuelAnalysisModalInner: React.FC<AdminVehicleFuelAnalysisModal
   const [dateFrom, setDateFrom] = useState('');
   const [dateTo, setDateTo] = useState('');
   const [conditionFilter, setConditionFilter] = useState<ConditionFilter>('ALL');
+  const [vehicleTypeFilter, setVehicleTypeFilter] = useState<string>('ALL');
   const [sortBy, setSortBy] = useState<SortKey>('NOMINAL_DESC');
   const [selectedPlat, setSelectedPlat] = useState<string | null>(null);
   const [mobilePane, setMobilePane] = useState<'LIST' | 'DETAIL'>('LIST');
@@ -870,19 +1106,47 @@ const AdminVehicleFuelAnalysisModalInner: React.FC<AdminVehicleFuelAnalysisModal
       setIsSyncingServer(true);
       setSyncError(null);
       try {
-        const rows = await fetchAllBbmUsageItems(effectiveSpreadsheetId, forceRefresh);
-        setServerBbmItems(rows);
+        if (forceRefresh) {
+          const [dbResult, bbmResult] = await Promise.allSettled([
+            onSyncDatabase ? onSyncDatabase() : Promise.resolve(),
+            fetchAllBbmUsageItems(effectiveSpreadsheetId, true)
+          ]);
+
+          const errors: string[] = [];
+          if (bbmResult.status === 'fulfilled') {
+            setServerBbmItems(bbmResult.value);
+            setUseAuthoritativeServerSnapshot(true);
+          } else {
+            errors.push(bbmResult.reason?.message || 'Gagal menyinkronkan data Laporan BBM dari server.');
+          }
+
+          if (dbResult.status === 'rejected') {
+            errors.push(dbResult.reason?.message || 'Gagal menyinkronkan tabel database utama.');
+          }
+
+          setSyncRevision(prev => prev + 1);
+
+          if (errors.length > 0) {
+            setSyncError(errors.join(' '));
+          }
+        } else {
+          const rows = await fetchAllBbmUsageItems(effectiveSpreadsheetId, false);
+          setServerBbmItems(rows);
+        }
       } catch (err: any) {
         setSyncError(err?.message || 'Gagal menyinkronkan data historis BBM dari server.');
       } finally {
         setIsSyncingServer(false);
       }
     },
-    [effectiveSpreadsheetId]
+    [effectiveSpreadsheetId, onSyncDatabase]
   );
 
   useEffect(() => {
-    if (!isOpen) return;
+    if (!isOpen) {
+      setUseAuthoritativeServerSnapshot(false);
+      return;
+    }
     void loadServerBbmItems(false);
   }, [isOpen, loadServerBbmItems]);
 
@@ -990,26 +1254,38 @@ const AdminVehicleFuelAnalysisModalInner: React.FC<AdminVehicleFuelAnalysisModal
       }
     }
 
-    // Merge all sources (cached closed + server historical + active state) deduplicated by item.id
+    // Merge all sources (cached closed + server historical + active state) deduplicated by normalized item.id
     const combinedById = new Map<string, UsageReportItem>();
     const pushItem = (candidate: UsageReportItem) => {
-      if (!candidate || !candidate.id || candidate.id.startsWith('summary_')) return;
+      if (!candidate || !candidate.id) return;
+      const cleanId = String(candidate.id).trim();
+      if (!cleanId || cleanId.startsWith('summary_')) return;
       if (!candidate.isBBM) return;
       const reqKey = String(candidate.requestId || '').toUpperCase().trim();
       if (reqKey && cancelledReqIds.has(reqKey)) return;
       const linkedReq = reqKey ? requestMap.get(reqKey) : undefined;
       if (isBbmDurenSawitRecord(candidate, linkedReq)) return;
-      combinedById.set(candidate.id, candidate);
+      combinedById.set(cleanId.toUpperCase(), { ...candidate, id: cleanId, requestId: String(candidate.requestId || '').trim() });
     };
 
-    const cachedClosed = getAllCachedClosedUsageItems();
-    for (let i = 0; i < cachedClosed.length; i++) pushItem(cachedClosed[i]);
-    for (let i = 0; i < (serverBbmItems?.length || 0); i++) pushItem(serverBbmItems[i]);
-    for (let i = 0; i < (usageItems?.length || 0); i++) pushItem(usageItems[i]);
+    if (useAuthoritativeServerSnapshot && serverBbmItems.length > 0) {
+      // After an explicit "Sinkronkan", serverBbmItems is a fresh complete snapshot of Laporan!A1:Z.
+      // Use it authoritatively so deleted rows are never resurrected and edited rows are never overwritten by stale caches.
+      for (let i = 0; i < serverBbmItems.length; i++) pushItem(serverBbmItems[i]);
+    } else {
+      const cachedClosed = getAllCachedClosedUsageItems();
+      for (let i = 0; i < cachedClosed.length; i++) pushItem(cachedClosed[i]);
+      for (let i = 0; i < (serverBbmItems?.length || 0); i++) pushItem(serverBbmItems[i]);
+      for (let i = 0; i < (usageItems?.length || 0); i++) pushItem(usageItems[i]);
+    }
+
+    // Also remove exact duplicate rows that may exist in Google Sheets under different ItemUIDs (double-submit/retry)
+    const dedupedItems = dedupeExactDuplicateFuelItems(Array.from(combinedById.values()));
 
     const nonBackupItems: UsageReportItem[] = [];
     const backupItems: UsageReportItem[] = [];
-    for (const item of combinedById.values()) {
+    for (let i = 0; i < dedupedItems.length; i++) {
+      const item = dedupedItems[i];
       if (item.isGenset === true) {
         backupItems.push(item);
       } else {
@@ -1053,6 +1329,19 @@ const AdminVehicleFuelAnalysisModalInner: React.FC<AdminVehicleFuelAnalysisModal
           });
         }
 
+        // Consolidate multiple distinct BBM receipts on the exact same date into 1 cycle per date
+        // so cycles strictly advance by date (no bogus "24 Nov -> sebelum 24 Nov (0 hari)" duplicate cycles)
+        const dayCycles: Array<{ ymd: string; items: UsageReportItem[] }> = [];
+        for (let i = 0; i < entries.length; i++) {
+          const entry = entries[i];
+          const last = dayCycles.length > 0 ? dayCycles[dayCycles.length - 1] : null;
+          if (entry.ymd && last && last.ymd === entry.ymd) {
+            last.items.push(entry.item);
+          } else {
+            dayCycles.push({ ymd: entry.ymd, items: [entry.item] });
+          }
+        }
+
         const platActivities = isMissingPlat ? [] : activityMap.get(platKey) || [];
         const actLen = platActivities.length;
         const allCycles: FuelRefillCycle[] = [];
@@ -1060,19 +1349,13 @@ const AdminVehicleFuelAnalysisModalInner: React.FC<AdminVehicleFuelAnalysisModal
         // Monotonic cursor: skips all activities with ymd < curStartYmd in O(1) amortized time
         let dayCursor = 0;
 
-        for (let i = 0; i < entries.length; i++) {
-          const cur = entries[i];
-          const prev = i > 0 ? entries[i - 1] : null;
-          const next = i + 1 < entries.length ? entries[i + 1] : null;
+        for (let i = 0; i < dayCycles.length; i++) {
+          const curGroup = dayCycles[i];
+          const primaryItem = curGroup.items[0];
+          const nextGroup = i + 1 < dayCycles.length ? dayCycles[i + 1] : null;
 
-          const curStartYmd = cur.ymd;
-          const prevStartYmd = prev ? prev.ymd : '';
-          const nextStartYmd = next ? next.ymd : '';
-
-          const curMs = cur.ms;
-          const nextMs = next ? next.ms : NaN;
-          const sameDayWithPrev = Boolean(prevStartYmd && curStartYmd && prevStartYmd === curStartYmd);
-          const sameDayWithNext = Boolean(nextStartYmd && curStartYmd && nextStartYmd === curStartYmd);
+          const curStartYmd = curGroup.ymd;
+          const nextStartYmd = nextGroup ? nextGroup.ymd : '';
 
           const activitySteps: ActivityStep[] = [];
           let fakeGpsCount = 0;
@@ -1089,21 +1372,9 @@ const AdminVehicleFuelAnalysisModalInner: React.FC<AdminVehicleFuelAnalysisModal
               const actYmd = pAct.ymd;
               if (!actYmd) continue;
 
-              // End boundary check (early exit since platActivities is sorted by ymd ASC)
-              if (nextStartYmd) {
-                if (sameDayWithNext) {
-                  if (actYmd > nextStartYmd) break;
-                  if (!isNaN(nextMs) && !isNaN(pAct.ms) && pAct.ms >= nextMs) {
-                    continue;
-                  }
-                } else {
-                  if (actYmd >= nextStartYmd) break;
-                }
-              }
-
-              // Same-day start timestamp boundary when multiple refills happen on the same date
-              if (actYmd === curStartYmd && sameDayWithPrev && !isNaN(curMs)) {
-                if (!isNaN(pAct.ms) && pAct.ms < curMs) continue;
+              // Strictly [curStartYmd, nextStartYmd) window since dayCycles has strictly increasing dates
+              if (nextStartYmd && actYmd >= nextStartYmd) {
+                break;
               }
 
               const act = pAct.activity;
@@ -1126,21 +1397,47 @@ const AdminVehicleFuelAnalysisModalInner: React.FC<AdminVehicleFuelAnalysisModal
             }
           }
 
-          const linkedReq = requestMap.get(String(cur.item.requestId || '').toUpperCase().trim());
+          const receiptEntries: CycleReceiptEntry[] = curGroup.items.map((it) => {
+            const itReq = requestMap.get(String(it.requestId || '').toUpperCase().trim());
+            const itEmail = itReq?.userEmail || '';
+            const itProf = itEmail ? profileMap.get(itEmail.toLowerCase().trim()) : undefined;
+            const itApproval = getApprovalMeta(it);
+            return {
+              item: it,
+              requesterName: itProf?.nama || itEmail || 'Tidak diketahui',
+              requesterEmail: itEmail,
+              requesterDivisi: itProf?.divisi || '',
+              nominal: parseNumericValue(it.nominal),
+              approvalStatusText: itApproval.text,
+              approvalTone: itApproval.tone
+            };
+          });
+
+          const uniqueRequestIds = Array.from(
+            new Set(curGroup.items.map(it => String(it.requestId || '').trim()).filter(Boolean))
+          );
+          const uniqueKeterangans = Array.from(
+            new Set(curGroup.items.map(it => String(it.keterangan || '').trim()).filter(Boolean))
+          );
+
+          const linkedReq = requestMap.get(String(primaryItem.requestId || '').toUpperCase().trim());
           const reqEmail = linkedReq?.userEmail || '';
           const reqProf = reqEmail ? profileMap.get(reqEmail.toLowerCase().trim()) : undefined;
           const requesterName = reqProf?.nama || reqEmail || 'Tidak diketahui';
-          const approval = getApprovalMeta(cur.item);
+          const approval = getCombinedApprovalMeta(curGroup.items);
+
+          const totalCycleNominal = receiptEntries.reduce((sum, entry) => sum + entry.nominal, 0);
 
           const intervalDays = nextStartYmd
             ? diffDaysYmd(curStartYmd, nextStartYmd)
             : diffDaysYmd(curStartYmd, todayYmd);
 
           const searchBlob = [
-            cur.item.requestId,
-            cur.item.keterangan,
-            reqEmail,
-            requesterName,
+            ...curGroup.items.map(it => it.id),
+            ...uniqueRequestIds,
+            ...uniqueKeterangans,
+            ...receiptEntries.map(e => e.requesterEmail),
+            ...receiptEntries.map(e => e.requesterName),
             ...searchParts
           ]
             .filter(Boolean)
@@ -1149,17 +1446,21 @@ const AdminVehicleFuelAnalysisModalInner: React.FC<AdminVehicleFuelAnalysisModal
 
           allCycles.push({
             cycleIndex: i + 1,
-            item: cur.item,
+            item: primaryItem,
+            items: curGroup.items,
+            receiptEntries,
             request: linkedReq,
+            requestIds: uniqueRequestIds,
+            keterangans: uniqueKeterangans,
             requesterName,
             requesterEmail: reqEmail,
             requesterDivisi: reqProf?.divisi || '',
             startYmd: curStartYmd,
-            nextPurchase: next ? next.item : null,
+            nextPurchase: nextGroup ? nextGroup.items[0] : null,
             nextYmd: nextStartYmd,
             intervalDays,
-            isLatestCycle: !next,
-            nominal: parseNumericValue(cur.item.nominal),
+            isLatestCycle: !nextGroup,
+            nominal: totalCycleNominal,
             approvalStatusText: approval.text,
             approvalTone: approval.tone,
             activities: activitySteps,
@@ -1194,6 +1495,8 @@ const AdminVehicleFuelAnalysisModalInner: React.FC<AdminVehicleFuelAnalysisModal
     requests,
     usageItems,
     serverBbmItems,
+    useAuthoritativeServerSnapshot,
+    syncRevision,
     activitiesByPlatNonBackup,
     activitiesByPlatBackup,
     requestMap,
@@ -1225,14 +1528,47 @@ const AdminVehicleFuelAnalysisModalInner: React.FC<AdminVehicleFuelAnalysisModal
     });
   }, []);
 
-  // Layer 3: Deferred search + condition filter + sort using precomputed lowercase search blobs
+  const nonBackupVehicleTypeOptions = useMemo(() => {
+    const typeMap = new Map<string, string>();
+    let hasUnknown = false;
+    for (let i = 0; i < nonBackupVehicles.length; i++) {
+      const v = nonBackupVehicles[i];
+      if (v.vehicleTypes.length === 0) {
+        hasUnknown = true;
+      } else {
+        for (let j = 0; j < v.vehicleTypes.length; j++) {
+          const clean = v.vehicleTypes[j].trim();
+          if (!clean) continue;
+          const key = clean.toLowerCase();
+          if (!typeMap.has(key)) {
+            typeMap.set(key, clean);
+          }
+        }
+      }
+    }
+    const types = Array.from(typeMap.values()).sort((a, b) => a.localeCompare(b, 'id'));
+    return { types, hasUnknown };
+  }, [nonBackupVehicles]);
+
+  // Layer 3: Deferred search + condition filter + vehicle type filter (BBM Non Backup) + sort
   const filteredVehicles = useMemo(() => {
     const q = deferredSearchQuery.trim().toLowerCase();
     const qCleanPlat = q ? sanitizePlatNomor(deferredSearchQuery) : '';
+    const activeVehicleTypeLower =
+      activeTab === 'NON_BACKUP' && vehicleTypeFilter !== 'ALL'
+        ? vehicleTypeFilter.toLowerCase()
+        : '';
 
     const list = allVehicles.filter((v) => {
       if (conditionFilter === 'ZERO_ACTIVITY_CYCLES' && v.emptyActivityCycleCount === 0) {
         return false;
+      }
+      if (activeVehicleTypeLower) {
+        if (vehicleTypeFilter === '__UNKNOWN__') {
+          if (v.vehicleTypes.length > 0) return false;
+        } else if (!v.vehicleTypes.some((t) => t.trim().toLowerCase() === activeVehicleTypeLower)) {
+          return false;
+        }
       }
       if (!q) return true;
 
@@ -1254,7 +1590,7 @@ const AdminVehicleFuelAnalysisModalInner: React.FC<AdminVehicleFuelAnalysisModal
     });
 
     return list;
-  }, [allVehicles, deferredSearchQuery, conditionFilter, sortBy]);
+  }, [allVehicles, activeTab, vehicleTypeFilter, deferredSearchQuery, conditionFilter, sortBy]);
 
   // Keep selected vehicle valid when filters change
   useEffect(() => {
@@ -1431,12 +1767,12 @@ const AdminVehicleFuelAnalysisModalInner: React.FC<AdminVehicleFuelAnalysisModal
           c.startYmd || '-',
           c.nextYmd || 'Belum ada pengisian berikutnya',
           c.intervalDays !== null ? String(c.intervalDays) : '-',
-          c.item.requestId,
+          c.requestIds.length > 0 ? c.requestIds.join('; ') : c.item.requestId,
           c.requesterName,
           c.requesterEmail,
           String(c.nominal),
           c.approvalStatusText,
-          c.item.keterangan || '-',
+          c.keterangans.length > 0 ? c.keterangans.join('; ') : c.item.keterangan || '-',
           String(c.activities.length),
           String(c.uniqueSiteCount),
           sitesStr || '-'
@@ -1683,6 +2019,29 @@ const AdminVehicleFuelAnalysisModalInner: React.FC<AdminVehicleFuelAnalysisModal
               </button>
             </div>
 
+            {/* Filter Jenis Kendaraan (Khusus Tab BBM Non Backup) */}
+            {activeTab === 'NON_BACKUP' && (
+              <select
+                value={vehicleTypeFilter}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  startTransition(() => setVehicleTypeFilter(val));
+                }}
+                aria-label="Filter jenis kendaraan"
+                className="px-2.5 py-1.5 bg-white border border-slate-200 rounded-lg text-xs font-medium text-slate-700 focus:border-slate-900 focus:outline-none cursor-pointer shrink-0"
+              >
+                <option value="ALL">Jenis: Semua Kendaraan</option>
+                {nonBackupVehicleTypeOptions.types.map((typeName) => (
+                  <option key={typeName} value={typeName}>
+                    Jenis: {typeName}
+                  </option>
+                ))}
+                {nonBackupVehicleTypeOptions.hasUnknown && (
+                  <option value="__UNKNOWN__">Jenis: Belum Teridentifikasi</option>
+                )}
+              </select>
+            )}
+
             {/* Sort Select */}
             <select
               value={sortBy}
@@ -1912,10 +2271,7 @@ const AdminVehicleFuelAnalysisModalInner: React.FC<AdminVehicleFuelAnalysisModal
           {/* Modal Footer */}
           <div className="px-4 sm:px-6 py-2.5 border-t border-slate-200 bg-slate-50 flex items-center justify-between gap-2 text-xs text-slate-500 shrink-0">
             <span className="truncate">
-              {activeTab === 'BACKUP'
-                ? 'Filter aktif: BBM Backup · IsBBM = TRUE · Non-Duren Sawit · IsGenset = TRUE · Activity IsBackup = TRUE · Kecuali Gabung Kendaraan'
-                : 'Filter aktif: BBM Non Backup · IsBBM = TRUE · Non-Duren Sawit · IsGenset ≠ TRUE · Kecuali Gabung Kendaraan'}
-              {missingPlatCount > 0 && <> · {missingPlatCount} item BBM belum diisi plat nomor</>}
+              {missingPlatCount > 0 ? `${missingPlatCount} item BBM belum diisi plat nomor` : ''}
             </span>
             <button
               type="button"

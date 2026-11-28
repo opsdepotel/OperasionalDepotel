@@ -446,7 +446,7 @@ activityRouter.post('/', requireFirebaseAuth, async (req, res) => {
         isBackup
       };
 
-      // Exact 22-column ACTIVITY_HEADERS order (A..V)
+      // Exact 23-column ACTIVITY_HEADERS order (A..W)
       const rowData = [
         newActivity.id, // A: ActivityID
         newActivity.userEmail, // B: UserEmail
@@ -469,7 +469,8 @@ activityRouter.post('/', requireFirebaseAuth, async (req, res) => {
         nowTimestamp, // S: Timestamp
         newActivity.jenisKendaraan || '', // T: JenisKendaraan
         newActivity.platNomor || '', // U: PlatNomor
-        newActivity.isBackup === true ? 'TRUE' : newActivity.isBackup === false ? 'FALSE' : '' // V: IsBackup
+        newActivity.isBackup === true ? 'TRUE' : newActivity.isBackup === false ? 'FALSE' : '', // V: IsBackup
+        '' // W: BackupVerified
       ];
 
       // STEP 3: Append row to Activity Sheet with transient retry & SA fallback

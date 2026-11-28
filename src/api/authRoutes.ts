@@ -86,7 +86,7 @@ authRouter.post('/login', async (req, res) => {
       }
 
       const sheetRes = await fetch(
-        `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/Users!A1:Z`,
+        `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/Users`,
         {
           cache: 'no-store',
           headers: {
@@ -377,7 +377,7 @@ authRouter.post('/verify-session', async (req, res) => {
     const now = Date.now();
     let values: any[][] = [];
     const sheetRes = await fetch(
-      `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/Users!A1:Z`,
+      `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/Users`,
       {
         cache: 'no-store',
         headers: { Authorization: `Bearer ${token}` }
