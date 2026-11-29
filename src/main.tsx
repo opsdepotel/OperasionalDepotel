@@ -1,6 +1,7 @@
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import App from './App.tsx';
+import { AppErrorBoundary } from './components/AppErrorBoundary.tsx';
 import './index.css';
 import { registerServiceWorker } from './registerSW.ts';
 import { initAppVersionGuard } from './lib/appVersionGuard.ts';
@@ -19,7 +20,9 @@ function init() {
   const root = createRoot(container);
   root.render(
     <StrictMode>
-      <App />
+      <AppErrorBoundary>
+        <App />
+      </AppErrorBoundary>
     </StrictMode>
   );
 }

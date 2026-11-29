@@ -3,10 +3,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useMemo, useState, useDeferredValue } from 'react';
+import React, { useMemo, useState, useDeferredValue, useEffect, useCallback } from 'react';
 import { createPortal } from 'react-dom';
-import { UserActivity, UserProfile } from '../types';
+import { BudgetRequest, RequestStatus, UsageReportItem, UserActivity, UserProfile } from '../types';
 import { useBackHandler } from '../hooks/useBackHandler';
+import { fetchAllBbmUsageItems, SPREADSHEET_ID } from '../lib/googleApi';
+import { buildKnownPlatIndex, KnownPlatRecord, sanitizePlatNomor } from '../lib/platNomorUtils';
+import { BbmVehicleType } from '../lib/bbmReceiptVerificationLogic';
+import { verifyBbmReceiptOnServer } from '../lib/bbmReceiptVerifier';
 import {
   X,
   Search,
@@ -19,15 +23,26 @@ import {
   ArrowUpDown,
   RefreshCw,
   Clock,
-  Car
+  Car,
+  Fuel,
+  Sparkles,
+  FileText
 } from 'lucide-react';
+
+export type AdminVerificationTab = 'BBM' | 'BACKUP';
 
 interface AdminBackupVerificationModalProps {
   isOpen: boolean;
   onClose: () => void;
+  initialTab?: AdminVerificationTab;
   activities: UserActivity[];
   profiles: UserProfile[];
+  requests?: BudgetRequest[];
+  usageItems?: UsageReportItem[];
+  spreadsheetId?: string;
+  googleToken?: string;
   onVerifyActivity: (activity: UserActivity) => Promise<void>;
+  onUpdateBbmVerified?: (item: UsageReportItem, nextBbmVerified: string) => Promise<void>;
   onRefresh?: () => Promise<void>;
   onPreviewDocument?: (doc: { url: string; fileId?: string; title: string }) => void;
 }
@@ -38,40 +53,54 @@ const DATE_FMT_ID = new Intl.DateTimeFormat('id-ID', {
   year: 'numeric'
 });
 
-function parseDateMs(act: UserActivity): number {
-  const tryParse = (raw?: string): number => {
-    if (!raw) return 0;
-    const s = String(raw).trim();
-    if (!s) return 0;
-    // ISO YYYY-MM-DD or YYYY-MM-DD HH:mm:ss
-    const iso = s.match(/^(\d{4})-(\d{2})-(\d{2})(?:[T\s](\d{1,2}):(\d{2})(?::(\d{2}))?)?/);
-    if (iso) {
-      return new Date(
-        Number(iso[1]),
-        Number(iso[2]) - 1,
-        Number(iso[3]),
-        Number(iso[4] || 0),
-        Number(iso[5] || 0),
-        Number(iso[6] || 0)
-      ).getTime();
-    }
-    // DD/MM/YYYY[,] HH[:.]mm[:.]ss
-    const idFmt = s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})(?:[,\s]+(\d{1,2})[:.](\d{2})(?:[:.](\d{2}))?)?/);
-    if (idFmt) {
-      return new Date(
-        Number(idFmt[3]),
-        Number(idFmt[2]) - 1,
-        Number(idFmt[1]),
-        Number(idFmt[4] || 0),
-        Number(idFmt[5] || 0),
-        Number(idFmt[6] || 0)
-      ).getTime();
-    }
-    const parsed = Date.parse(s);
-    return Number.isNaN(parsed) ? 0 : parsed;
-  };
+const IDR_FMT = new Intl.NumberFormat('id-ID', {
+  style: 'currency',
+  currency: 'IDR',
+  maximumFractionDigits: 0
+});
 
-  return tryParse(act.createdAt) || tryParse(act.timestamp) || tryParse(act.tanggal);
+function formatIDR(val: number): string {
+  return IDR_FMT.format(Number.isFinite(val) ? val : 0);
+}
+
+function tryParseMs(raw?: string): number {
+  if (!raw) return 0;
+  const s = String(raw).trim();
+  if (!s) return 0;
+  // ISO YYYY-MM-DD or YYYY-MM-DD HH:mm:ss
+  const iso = s.match(/^(\d{4})-(\d{2})-(\d{2})(?:[T\s](\d{1,2}):(\d{2})(?::(\d{2}))?)?/);
+  if (iso) {
+    return new Date(
+      Number(iso[1]),
+      Number(iso[2]) - 1,
+      Number(iso[3]),
+      Number(iso[4] || 0),
+      Number(iso[5] || 0),
+      Number(iso[6] || 0)
+    ).getTime();
+  }
+  // DD/MM/YYYY[,] HH[:.]mm[:.]ss
+  const idFmt = s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})(?:[,\s]+(\d{1,2})[:.](\d{2})(?:[:.](\d{2}))?)?/);
+  if (idFmt) {
+    return new Date(
+      Number(idFmt[3]),
+      Number(idFmt[2]) - 1,
+      Number(idFmt[1]),
+      Number(idFmt[4] || 0),
+      Number(idFmt[5] || 0),
+      Number(idFmt[6] || 0)
+    ).getTime();
+  }
+  const parsed = Date.parse(s);
+  return Number.isNaN(parsed) ? 0 : parsed;
+}
+
+function parseDateMs(act: UserActivity): number {
+  return tryParseMs(act.createdAt) || tryParseMs(act.timestamp) || tryParseMs(act.tanggal);
+}
+
+function parseUsageItemMs(item: UsageReportItem): number {
+  return tryParseMs(item.tanggalPenggunaan) || tryParseMs(item.updatedAt) || tryParseMs(item.timestamp);
 }
 
 function formatDisplayDate(tanggal?: string): string {
@@ -119,22 +148,72 @@ function buildGoogleMapsUrl(coords: { lat: number; lng: number }): string {
   return `https://www.google.com/maps?q=${encodeURIComponent(`${coords.lat},${coords.lng}`)}`;
 }
 
+function isBbmItemVerified(item: UsageReportItem): boolean {
+  return String(item.bbmVerified || '').trim().toLowerCase() === 'verified';
+}
+
 export const AdminBackupVerificationModal: React.FC<AdminBackupVerificationModalProps> = ({
   isOpen,
   onClose,
+  initialTab = 'BBM',
   activities,
   profiles,
+  requests = [],
+  usageItems = [],
+  spreadsheetId,
+  googleToken,
   onVerifyActivity,
+  onUpdateBbmVerified,
   onRefresh,
   onPreviewDocument
 }) => {
+  const [activeTab, setActiveTab] = useState<AdminVerificationTab>(initialTab);
   const [searchQuery, setSearchQuery] = useState('');
   const deferredSearch = useDeferredValue(searchQuery);
   const [sortOrder, setSortOrder] = useState<'desc' | 'asc'>('desc');
   const [verifyingIds, setVerifyingIds] = useState<Record<string, boolean>>({});
+  const [aiCheckingIds, setAiCheckingIds] = useState<Record<string, boolean>>({});
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [lastVerifiedInfo, setLastVerifiedInfo] = useState<string | null>(null);
+
+  // All BBM usage items fetched from server (/api/laporan?allBbm=true) so CLOSED requests are also included
+  const [serverBbmItems, setServerBbmItems] = useState<UsageReportItem[]>([]);
+  const [isLoadingBbmItems, setIsLoadingBbmItems] = useState(false);
+  // Optimistic local overrides for bbmVerified by uppercase ItemUID
+  const [localBbmOverrides, setLocalBbmOverrides] = useState<Record<string, string>>({});
+
+  const effectiveSpreadsheetId = spreadsheetId || SPREADSHEET_ID;
+
+  useEffect(() => {
+    if (isOpen) {
+      setActiveTab(initialTab);
+      setErrorMessage(null);
+    }
+  }, [isOpen, initialTab]);
+
+  const loadAllBbmItems = useCallback(
+    async (forceRefresh = false) => {
+      setIsLoadingBbmItems(true);
+      try {
+        const fetched = await fetchAllBbmUsageItems(effectiveSpreadsheetId, forceRefresh);
+        if (Array.isArray(fetched)) {
+          setServerBbmItems(fetched);
+        }
+      } catch (err: any) {
+        console.warn('[AdminBackupVerificationModal] Failed to load all BBM items:', err?.message || err);
+      } finally {
+        setIsLoadingBbmItems(false);
+      }
+    },
+    [effectiveSpreadsheetId]
+  );
+
+  useEffect(() => {
+    if (isOpen) {
+      loadAllBbmItems(false);
+    }
+  }, [isOpen, loadAllBbmItems]);
 
   useBackHandler(isOpen, onClose, 'adminBackupVerificationModal');
 
@@ -148,6 +227,126 @@ export const AdminBackupVerificationModal: React.FC<AdminBackupVerificationModal
     return map;
   }, [profiles]);
 
+  const requestMap = useMemo(() => {
+    const map = new Map<string, BudgetRequest>();
+    for (const r of requests) {
+      if (r.id) {
+        map.set(r.id.trim().toUpperCase(), r);
+      }
+    }
+    return map;
+  }, [requests]);
+
+  const knownPlatIndex = useMemo(() => {
+    const map = new Map<string, KnownPlatRecord>();
+    for (const rec of buildKnownPlatIndex(activities)) {
+      map.set(rec.plat, rec);
+    }
+    return map;
+  }, [activities]);
+
+  // --- TAB 1: VERIFIKASI PENGISIAN BBM ---
+  const mergedBbmItems = useMemo(() => {
+    const byId = new Map<string, UsageReportItem>();
+    for (const item of serverBbmItems) {
+      if (item.isBBM && item.id) {
+        byId.set(item.id.trim().toUpperCase(), item);
+      }
+    }
+    for (const item of usageItems) {
+      if (item.isBBM && item.id) {
+        const key = item.id.trim().toUpperCase();
+        const existing = byId.get(key);
+        byId.set(key, existing ? { ...existing, ...item } : item);
+      }
+    }
+
+    const result: UsageReportItem[] = [];
+    for (const [key, item] of byId.entries()) {
+      const parentReq = requestMap.get((item.requestId || '').trim().toUpperCase());
+      // Hanya tampilkan item pengisian BBM yang UID-nya masih aktif (belum CLOSED dan bukan CANCELLED)
+      if (
+        !parentReq ||
+        parentReq.status === RequestStatus.CLOSED ||
+        parentReq.status === RequestStatus.CANCELLED
+      ) {
+        continue;
+      }
+      const overrideVal = localBbmOverrides[key];
+      result.push(
+        overrideVal !== undefined ? { ...item, bbmVerified: overrideVal } : item
+      );
+    }
+    return result;
+  }, [serverBbmItems, usageItems, requestMap, localBbmOverrides]);
+
+  const pendingBbmItems = useMemo(() => {
+    return mergedBbmItems
+      .filter(item => !isBbmItemVerified(item))
+      .map(item => {
+        const parentReq = requestMap.get((item.requestId || '').trim().toUpperCase());
+        const userEmail = (parentReq?.userEmail || '').trim().toLowerCase();
+        const prof = userEmail ? profileMap.get(userEmail) : undefined;
+        const cleanPlat = sanitizePlatNomor(item.platNomorKendaraan || '');
+        const platEntry = cleanPlat ? knownPlatIndex.get(cleanPlat) : undefined;
+        const isMbp = (prof?.subDivisi || '').trim().toUpperCase() === 'MBP';
+        const resolvedVehicleType: BbmVehicleType =
+          isMbp && item.isGenset === false
+            ? 'Mobil'
+            : platEntry?.vehicleType === 'Mobil' || platEntry?.vehicleType === 'Sepeda Motor'
+              ? platEntry.vehicleType
+              : '';
+
+        return {
+          item,
+          parentReq,
+          userName: prof?.nama || parentReq?.userEmail || '-',
+          userDivisi: prof?.divisi || '',
+          userSubDivisi: prof?.subDivisi || '',
+          isMbp,
+          siteId: parentReq?.siteId || '-',
+          cleanPlat,
+          vehicleType: resolvedVehicleType,
+          sortMs: parseUsageItemMs(item)
+        };
+      })
+      .sort((a, b) => (sortOrder === 'desc' ? b.sortMs - a.sortMs : a.sortMs - b.sortMs));
+  }, [mergedBbmItems, requestMap, profileMap, knownPlatIndex, sortOrder]);
+
+  const filteredBbmItems = useMemo(() => {
+    const q = deferredSearch.trim().toLowerCase();
+    if (!q) return pendingBbmItems;
+    return pendingBbmItems.filter(row => {
+      const { item, userName, userDivisi, userSubDivisi, siteId, cleanPlat, vehicleType } = row;
+      const haystack = [
+        item.id,
+        item.requestId,
+        siteId,
+        userName,
+        userDivisi,
+        userSubDivisi,
+        cleanPlat,
+        vehicleType,
+        item.keterangan,
+        item.tanggalPenggunaan,
+        String(item.nominal),
+        item.bbmVerified || 'belum diverifikasi',
+        item.isGenset === true ? 'bbm genset' : item.isGenset === false ? 'bbm pickup' : ''
+      ]
+        .filter(Boolean)
+        .join(' ')
+        .toLowerCase();
+      return haystack.includes(q);
+    });
+  }, [pendingBbmItems, deferredSearch]);
+
+  const totalBbmItemsCount = mergedBbmItems.length;
+  const totalVerifiedBbmCount = useMemo(
+    () => mergedBbmItems.filter(isBbmItemVerified).length,
+    [mergedBbmItems]
+  );
+
+  // --- TAB 2: VERIFIKASI BACKUP GENSET ---
   const pendingBackupActivities = useMemo(() => {
     return activities
       .filter(act => act.isBackup === true && act.backupVerified !== true)
@@ -170,7 +369,7 @@ export const AdminBackupVerificationModal: React.FC<AdminBackupVerificationModal
       .sort((a, b) => (sortOrder === 'desc' ? b.sortMs - a.sortMs : a.sortMs - b.sortMs));
   }, [activities, profileMap, sortOrder]);
 
-  const filteredItems = useMemo(() => {
+  const filteredBackupItems = useMemo(() => {
     const q = deferredSearch.trim().toLowerCase();
     if (!q) return pendingBackupActivities;
     return pendingBackupActivities.filter(item => {
@@ -206,12 +405,12 @@ export const AdminBackupVerificationModal: React.FC<AdminBackupVerificationModal
 
   if (!isOpen) return null;
 
-  const handleVerifyClick = async (act: UserActivity) => {
+  const handleVerifyBackupClick = async (act: UserActivity) => {
     setErrorMessage(null);
     setVerifyingIds(prev => ({ ...prev, [act.id]: true }));
     try {
       await onVerifyActivity(act);
-      setLastVerifiedInfo(`${act.siteId || act.id} (${formatDisplayDate(act.tanggal)}) berhasil diverifikasi.`);
+      setLastVerifiedInfo(`Backup Genset ${act.siteId || act.id} (${formatDisplayDate(act.tanggal)}) berhasil diverifikasi.`);
     } catch (err: any) {
       setErrorMessage(err?.message || 'Gagal memverifikasi aktivitas Backup Genset di Google Sheets.');
     } finally {
@@ -223,18 +422,98 @@ export const AdminBackupVerificationModal: React.FC<AdminBackupVerificationModal
     }
   };
 
+  const handleVerifyBbmClick = async (item: UsageReportItem) => {
+    if (!onUpdateBbmVerified) return;
+    setErrorMessage(null);
+    setVerifyingIds(prev => ({ ...prev, [item.id]: true }));
+    try {
+      await onUpdateBbmVerified(item, 'Verified');
+      setLocalBbmOverrides(prev => ({ ...prev, [item.id.trim().toUpperCase()]: 'Verified' }));
+      setLastVerifiedInfo(
+        `Pengisian BBM ${item.requestId} (${formatDisplayDate(item.tanggalPenggunaan)} · ${formatIDR(item.nominal)}) berhasil diverifikasi.`
+      );
+    } catch (err: any) {
+      setErrorMessage(err?.message || 'Gagal memverifikasi pengisian BBM di Google Sheets.');
+    } finally {
+      setVerifyingIds(prev => {
+        const next = { ...prev };
+        delete next[item.id];
+        return next;
+      });
+    }
+  };
+
+  const handleAiRecheckBbmClick = async (row: {
+    item: UsageReportItem;
+    vehicleType: BbmVehicleType;
+    isMbp: boolean;
+    cleanPlat: string;
+  }) => {
+    if (!onUpdateBbmVerified) return;
+    const { item, vehicleType, isMbp, cleanPlat } = row;
+    if (!item.buktiUrl && !item.buktiFileId) {
+      setErrorMessage('Foto nota tidak tersedia untuk diperiksa ulang oleh AI.');
+      return;
+    }
+
+    setErrorMessage(null);
+    setAiCheckingIds(prev => ({ ...prev, [item.id]: true }));
+    try {
+      const res = await verifyBbmReceiptOnServer(
+        {
+          imageUrl: item.buktiUrl,
+          fileId: item.buktiFileId,
+          googleAccessToken: googleToken,
+          nominalInput: item.nominal,
+          tanggalInput: item.tanggalPenggunaan,
+          platNomorInput: cleanPlat,
+          vehicleType,
+          isGenset: item.isGenset,
+          isMbpUser: isMbp
+        },
+        { timeoutMs: 25000 }
+      );
+
+      if (!res.success || !res.bbmVerified) {
+        setErrorMessage(
+          res.reason || 'Pemeriksaan AI belum dapat membaca nota saat ini. Anda dapat meninjau nota secara manual lalu klik Verifikasi.'
+        );
+        return;
+      }
+
+      await onUpdateBbmVerified(item, res.bbmVerified);
+      setLocalBbmOverrides(prev => ({ ...prev, [item.id.trim().toUpperCase()]: res.bbmVerified }));
+      setLastVerifiedInfo(
+        `Hasil AI untuk ${item.requestId} (${formatDisplayDate(item.tanggalPenggunaan)}): "${res.bbmVerified}" telah disimpan ke kolom BBMVerified.`
+      );
+    } catch (err: any) {
+      setErrorMessage(err?.message || 'Gagal menyimpan hasil cek AI ke Google Sheets.');
+    } finally {
+      setAiCheckingIds(prev => {
+        const next = { ...prev };
+        delete next[item.id];
+        return next;
+      });
+    }
+  };
+
   const handleRefreshClick = async () => {
-    if (!onRefresh || isRefreshing) return;
+    if (isRefreshing) return;
     setIsRefreshing(true);
     setErrorMessage(null);
     try {
-      await onRefresh();
+      const tasks: Promise<any>[] = [loadAllBbmItems(true)];
+      if (onRefresh) tasks.push(onRefresh());
+      await Promise.all(tasks);
+      setLocalBbmOverrides({});
     } catch (err: any) {
-      setErrorMessage(err?.message || 'Gagal menyegarkan data Activity.');
+      setErrorMessage(err?.message || 'Gagal menyegarkan data dari Google Sheets.');
     } finally {
       setIsRefreshing(false);
     }
   };
+
+  const displayedCount = activeTab === 'BBM' ? filteredBbmItems.length : filteredBackupItems.length;
 
   return createPortal(
     <div
@@ -255,27 +534,27 @@ export const AdminBackupVerificationModal: React.FC<AdminBackupVerificationModal
                 id="backup-verification-modal-title"
                 className="font-display font-bold text-base sm:text-lg tracking-tight text-white truncate"
               >
-                Verifikasi Backup Genset
+                Verifikasi Pengisian BBM &amp; Backup Genset
               </h2>
               <p className="text-xs text-slate-300 tabular-nums mt-0.5">
-                {pendingBackupActivities.length} menunggu verifikasi &middot; {totalVerifiedBackup} dari {totalBackupActivities} aktivitas backup terverifikasi
+                {activeTab === 'BBM'
+                  ? `${pendingBbmItems.length} pengisian BBM (UID belum CLOSED) belum Verified · ${totalVerifiedBbmCount} dari ${totalBbmItemsCount} terverifikasi`
+                  : `${pendingBackupActivities.length} backup menunggu verifikasi · ${totalVerifiedBackup} dari ${totalBackupActivities} aktivitas backup terverifikasi`}
               </p>
             </div>
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
-            {onRefresh && (
-              <button
-                type="button"
-                onClick={handleRefreshClick}
-                disabled={isRefreshing}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold transition-colors disabled:opacity-60 cursor-pointer"
-                title="Muat ulang data dari Google Sheets"
-              >
-                <RefreshCw className={`w-3.5 h-3.5 ${isRefreshing ? 'animate-spin' : ''}`} />
-                <span className="hidden sm:inline">Sinkronkan</span>
-              </button>
-            )}
+            <button
+              type="button"
+              onClick={handleRefreshClick}
+              disabled={isRefreshing}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold transition-colors disabled:opacity-60 cursor-pointer"
+              title="Muat ulang data dari Google Sheets"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${isRefreshing ? 'animate-spin' : ''}`} />
+              <span className="hidden sm:inline">Sinkronkan</span>
+            </button>
             <button
               type="button"
               onClick={onClose}
@@ -287,6 +566,61 @@ export const AdminBackupVerificationModal: React.FC<AdminBackupVerificationModal
           </div>
         </div>
 
+        {/* Sub-Menu Tabs */}
+        <div className="px-5 pt-3 bg-slate-50 border-b border-slate-200 flex items-center gap-2 shrink-0 overflow-x-auto">
+          <button
+            type="button"
+            onClick={() => {
+              setActiveTab('BBM');
+              setSearchQuery('');
+              setErrorMessage(null);
+            }}
+            className={`inline-flex items-center gap-2 px-3.5 py-2.5 text-xs font-bold border-b-2 transition-colors whitespace-nowrap cursor-pointer ${
+              activeTab === 'BBM'
+                ? 'border-amber-600 text-amber-800 bg-white rounded-t-xl'
+                : 'border-transparent text-slate-500 hover:text-slate-800'
+            }`}
+          >
+            <Fuel className={`w-3.5 h-3.5 ${activeTab === 'BBM' ? 'text-amber-600' : 'text-slate-400'}`} />
+            <span>Verifikasi Pengisian BBM</span>
+            <span
+              className={`text-[10px] font-bold px-1.5 py-0.5 rounded-md tabular-nums ${
+                pendingBbmItems.length > 0
+                  ? 'bg-amber-100 text-amber-800'
+                  : 'bg-emerald-100 text-emerald-800'
+              }`}
+            >
+              {pendingBbmItems.length}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setActiveTab('BACKUP');
+              setSearchQuery('');
+              setErrorMessage(null);
+            }}
+            className={`inline-flex items-center gap-2 px-3.5 py-2.5 text-xs font-bold border-b-2 transition-colors whitespace-nowrap cursor-pointer ${
+              activeTab === 'BACKUP'
+                ? 'border-emerald-600 text-emerald-800 bg-white rounded-t-xl'
+                : 'border-transparent text-slate-500 hover:text-slate-800'
+            }`}
+          >
+            <ShieldCheck className={`w-3.5 h-3.5 ${activeTab === 'BACKUP' ? 'text-emerald-600' : 'text-slate-400'}`} />
+            <span>Verifikasi Backup Genset</span>
+            <span
+              className={`text-[10px] font-bold px-1.5 py-0.5 rounded-md tabular-nums ${
+                pendingBackupActivities.length > 0
+                  ? 'bg-amber-100 text-amber-800'
+                  : 'bg-emerald-100 text-emerald-800'
+              }`}
+            >
+              {pendingBackupActivities.length}
+            </span>
+          </button>
+        </div>
+
         {/* Filter & Search Bar */}
         <div className="px-5 py-3 bg-slate-50 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center gap-2.5 shrink-0">
           <div className="relative flex-1">
@@ -295,7 +629,11 @@ export const AdminBackupVerificationModal: React.FC<AdminBackupVerificationModal
               type="text"
               value={searchQuery}
               onChange={e => setSearchQuery(e.target.value)}
-              placeholder="Cari Site ID, nama site, petugas, plat nomor, atau keterangan..."
+              placeholder={
+                activeTab === 'BBM'
+                  ? 'Cari UID, Site ID, petugas, plat nomor, nominal, status BBMVerified...'
+                  : 'Cari Site ID, nama site, petugas, plat nomor, atau keterangan...'
+              }
               className="w-full pl-9 pr-8 py-2 text-xs bg-white border border-slate-200 rounded-xl text-slate-800 placeholder:text-slate-400 focus:outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/15"
             />
             {searchQuery && (
@@ -312,7 +650,7 @@ export const AdminBackupVerificationModal: React.FC<AdminBackupVerificationModal
 
           <div className="flex items-center justify-between sm:justify-end gap-2">
             <span className="text-[11px] font-medium text-slate-500 tabular-nums">
-              Menampilkan <strong className="text-slate-800">{filteredItems.length}</strong> data
+              Menampilkan <strong className="text-slate-800">{displayedCount}</strong> data
             </span>
             <button
               type="button"
@@ -360,7 +698,379 @@ export const AdminBackupVerificationModal: React.FC<AdminBackupVerificationModal
 
         {/* Content Body */}
         <div className="flex-1 overflow-y-auto p-4 sm:p-5">
-          {filteredItems.length === 0 ? (
+          {activeTab === 'BBM' ? (
+            isLoadingBbmItems && mergedBbmItems.length === 0 ? (
+              <div className="py-16 text-center max-w-md mx-auto">
+                <Loader2 className="w-7 h-7 text-amber-600 animate-spin mx-auto mb-3" />
+                <p className="text-xs font-semibold text-slate-600">
+                  Memuat daftar laporan pengisian BBM dari database...
+                </p>
+              </div>
+            ) : filteredBbmItems.length === 0 ? (
+              <div className="py-16 text-center max-w-md mx-auto">
+                <div className="w-12 h-12 rounded-2xl bg-emerald-50 border border-emerald-200 text-emerald-600 flex items-center justify-center mx-auto mb-3">
+                  <CheckCircle2 className="w-6 h-6" />
+                </div>
+                <h3 className="font-display font-bold text-sm text-slate-800">
+                  {pendingBbmItems.length === 0
+                    ? 'Semua Pengisian BBM Terverifikasi'
+                    : 'Tidak Ada Data yang Cocok'}
+                </h3>
+                <p className="text-xs text-slate-500 mt-1">
+                  {pendingBbmItems.length === 0
+                    ? 'Seluruh laporan pengisian BBM pada UID yang belum CLOSED sudah berstatus Verified.'
+                    : 'Coba ubah kata kunci pencarian untuk menemukan laporan pengisian BBM.'}
+                </p>
+              </div>
+            ) : (
+              <>
+                {/* Desktop Table - Verifikasi Pengisian BBM */}
+                <div className="hidden md:block border border-slate-200 rounded-xl overflow-x-auto">
+                  <table className="w-full min-w-[780px] table-fixed text-left border-collapse">
+                    <thead>
+                      <tr className="bg-slate-50 border-b border-slate-200 text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                        <th className="py-2.5 px-3 w-[22%]">Tanggal &amp; UID</th>
+                        <th className="py-2.5 px-3 w-[22%]">Petugas &amp; Kendaraan</th>
+                        <th className="py-2.5 px-3 w-[30%]">Nominal, Keterangan &amp; Status</th>
+                        <th className="py-2.5 px-3 w-[11%] text-center">Nota</th>
+                        <th className="py-2.5 px-3 w-[15%] text-right">Aksi</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 text-xs">
+                      {filteredBbmItems.map(row => {
+                        const {
+                          item,
+                          userName,
+                          userDivisi,
+                          userSubDivisi,
+                          siteId,
+                          cleanPlat,
+                          vehicleType
+                        } = row;
+                        const isVerifying = Boolean(verifyingIds[item.id]);
+                        const isAiChecking = Boolean(aiCheckingIds[item.id]);
+                        const currentStatus = String(item.bbmVerified || '').trim();
+
+                        return (
+                          <tr
+                            key={item.id}
+                            className="hover:bg-slate-50/80 transition-colors align-top"
+                          >
+                            <td className="py-2.5 px-3">
+                              <div className="font-semibold text-slate-900 tabular-nums">
+                                {formatDisplayDate(item.tanggalPenggunaan)}
+                              </div>
+                              <div
+                                className="text-[11px] font-mono font-bold text-indigo-700 mt-0.5 truncate"
+                                title={item.requestId}
+                              >
+                                {item.requestId}
+                              </div>
+                              <div
+                                className="text-[10px] text-slate-500 mt-0.5 break-words line-clamp-2"
+                                title={siteId}
+                              >
+                                Site: <strong className="text-slate-700">{siteId}</strong>
+                              </div>
+                              <div
+                                className="text-[10px] font-mono text-slate-400 mt-0.5 truncate"
+                                title={item.id}
+                              >
+                                {item.id}
+                              </div>
+                            </td>
+
+                            <td className="py-2.5 px-3">
+                              <div className="font-semibold text-slate-900 truncate" title={userName}>
+                                {userName}
+                              </div>
+                              {(userDivisi || userSubDivisi) && (
+                                <div className="text-[11px] text-slate-500 mt-0.5 truncate">
+                                  {[userDivisi, userSubDivisi].filter(Boolean).join(' · ')}
+                                </div>
+                              )}
+                              <div className="mt-1.5 flex flex-wrap items-center gap-1">
+                                {cleanPlat && (
+                                  <span className="inline-flex items-center gap-1 text-[11px] font-mono font-bold text-slate-800 bg-slate-100 border border-slate-200 px-1.5 py-0.5 rounded-md">
+                                    <Car className="w-3 h-3 text-slate-500 shrink-0" />
+                                    {cleanPlat}
+                                  </span>
+                                )}
+                                {vehicleType && (
+                                  <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200/80">
+                                    {vehicleType}
+                                  </span>
+                                )}
+                                {typeof item.isGenset === 'boolean' && (
+                                  <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200">
+                                    {item.isGenset ? 'BBM Genset' : 'BBM Pickup'}
+                                  </span>
+                                )}
+                              </div>
+                            </td>
+
+                            <td className="py-2.5 px-3">
+                              <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                                <span className="font-bold text-slate-900 tabular-nums text-[13px]">
+                                  {formatIDR(item.nominal)}
+                                </span>
+                                {currentStatus ? (
+                                  <span
+                                    className="inline-flex items-center gap-1 text-[10px] font-bold text-rose-700 bg-rose-50 border border-rose-200 px-2 py-0.5 rounded-md max-w-full"
+                                    title={currentStatus}
+                                  >
+                                    <AlertTriangle className="w-3 h-3 text-rose-600 shrink-0" />
+                                    <span className="break-words">{currentStatus}</span>
+                                  </span>
+                                ) : (
+                                  <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-amber-800 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded-md">
+                                    <Clock className="w-3 h-3 text-amber-600 shrink-0" />
+                                    <span>Belum Diverifikasi</span>
+                                  </span>
+                                )}
+                              </div>
+                              {item.keterangan && (
+                                <p
+                                  className="text-[11px] text-slate-600 mt-1 leading-snug whitespace-pre-line break-words line-clamp-3"
+                                  title={item.keterangan}
+                                >
+                                  {item.keterangan}
+                                </p>
+                              )}
+                            </td>
+
+                            <td className="py-2.5 px-2 text-center">
+                              {item.buktiUrl || item.buktiFileId ? (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    onPreviewDocument?.({
+                                      url: item.buktiUrl,
+                                      fileId: item.buktiFileId,
+                                      title: `Nota BBM - ${item.requestId} (${cleanPlat || formatDisplayDate(item.tanggalPenggunaan)})`
+                                    })
+                                  }
+                                  className="inline-flex items-center justify-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:border-indigo-300 hover:text-indigo-700 text-slate-700 text-[11px] font-semibold transition-colors whitespace-nowrap cursor-pointer"
+                                >
+                                  <FileText className="w-3.5 h-3.5 shrink-0" />
+                                  <span>Nota</span>
+                                </button>
+                              ) : (
+                                <span className="text-[11px] text-slate-400">Tidak ada</span>
+                              )}
+                            </td>
+
+                            <td className="py-2.5 px-3 text-right">
+                              <div className="inline-flex flex-col items-end gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() => handleVerifyBbmClick(item)}
+                                  disabled={isVerifying || isAiChecking || !onUpdateBbmVerified}
+                                  className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-semibold shadow-xs transition-colors disabled:opacity-60 whitespace-nowrap cursor-pointer"
+                                >
+                                  {isVerifying ? (
+                                    <>
+                                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                      Menyimpan...
+                                    </>
+                                  ) : (
+                                    <>
+                                      <CheckCircle2 className="w-3.5 h-3.5" />
+                                      Verifikasi
+                                    </>
+                                  )}
+                                </button>
+
+                                {(item.buktiUrl || item.buktiFileId) && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleAiRecheckBbmClick(row)}
+                                    disabled={isVerifying || isAiChecking || !onUpdateBbmVerified}
+                                    className="inline-flex items-center justify-center gap-1 px-2.5 py-1 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200/80 text-[11px] font-semibold transition-colors disabled:opacity-60 whitespace-nowrap cursor-pointer"
+                                    title="Jalankan pembacaan ulang nota BBM menggunakan AI Hybrid"
+                                  >
+                                    {isAiChecking ? (
+                                      <>
+                                        <Loader2 className="w-3 h-3 animate-spin" />
+                                        Memeriksa AI...
+                                      </>
+                                    ) : (
+                                      <>
+                                        <Sparkles className="w-3 h-3" />
+                                        Cek AI
+                                      </>
+                                    )}
+                                  </button>
+                                )}
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+
+                {/* Mobile Card List - Verifikasi Pengisian BBM */}
+                <div className="md:hidden space-y-3">
+                  {filteredBbmItems.map(row => {
+                    const {
+                      item,
+                      userName,
+                      userDivisi,
+                      userSubDivisi,
+                      siteId,
+                      cleanPlat,
+                      vehicleType
+                    } = row;
+                    const isVerifying = Boolean(verifyingIds[item.id]);
+                    const isAiChecking = Boolean(aiCheckingIds[item.id]);
+                    const currentStatus = String(item.bbmVerified || '').trim();
+
+                    return (
+                      <div
+                        key={item.id}
+                        className="bg-white border border-slate-200 rounded-xl p-3.5 shadow-xs space-y-2.5"
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="font-mono font-bold text-xs text-indigo-700">
+                              {item.requestId}
+                            </div>
+                            <div className="text-[11px] text-slate-600 truncate">
+                              Site: <strong className="text-slate-800">{siteId}</strong>
+                            </div>
+                          </div>
+                          <div className="text-right shrink-0">
+                            <div className="text-xs font-bold text-slate-900 tabular-nums">
+                              {formatIDR(item.nominal)}
+                            </div>
+                            <div className="text-[10px] font-semibold text-slate-500 tabular-nums">
+                              {formatDisplayDate(item.tanggalPenggunaan)}
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="pt-2 border-t border-slate-100 space-y-1.5 text-xs">
+                          <div className="font-semibold text-slate-800">
+                            {userName}
+                            {(userDivisi || userSubDivisi) && (
+                              <span className="font-normal text-slate-500">
+                                {' '}
+                                &ndash; {[userDivisi, userSubDivisi].filter(Boolean).join(' · ')}
+                              </span>
+                            )}
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {cleanPlat && (
+                              <span className="inline-flex items-center gap-1 text-[11px] font-mono font-bold text-slate-800 bg-slate-100 border border-slate-200 px-2 py-0.5 rounded-md">
+                                <Car className="w-3 h-3 text-slate-500" />
+                                {cleanPlat}
+                              </span>
+                            )}
+                            {vehicleType && (
+                              <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200/80">
+                                {vehicleType}
+                              </span>
+                            )}
+                            {typeof item.isGenset === 'boolean' && (
+                              <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200">
+                                {item.isGenset ? 'BBM Genset' : 'BBM Pickup'}
+                              </span>
+                            )}
+                          </div>
+
+                          {item.keterangan && (
+                            <p className="text-slate-700 leading-relaxed whitespace-pre-line">
+                              {item.keterangan}
+                            </p>
+                          )}
+
+                          <div>
+                            {currentStatus ? (
+                              <span className="inline-flex items-center gap-1.5 text-[11px] font-bold text-rose-700 bg-rose-50 border border-rose-200 px-2 py-0.5 rounded-lg">
+                                <AlertTriangle className="w-3 h-3 text-rose-600 shrink-0" />
+                                <span>{currentStatus}</span>
+                              </span>
+                            ) : (
+                              <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-amber-800 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded-lg">
+                                <Clock className="w-3 h-3 text-amber-600 shrink-0" />
+                                <span>Belum Diverifikasi (Kosong)</span>
+                              </span>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="pt-2.5 border-t border-slate-100 flex items-center justify-between gap-2 flex-wrap">
+                          <div className="flex items-center gap-1.5">
+                            {item.buktiUrl || item.buktiFileId ? (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  onPreviewDocument?.({
+                                    url: item.buktiUrl,
+                                    fileId: item.buktiFileId,
+                                    title: `Nota BBM - ${item.requestId} (${cleanPlat || formatDisplayDate(item.tanggalPenggunaan)})`
+                                  })
+                                }
+                                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-slate-700 text-[11px] font-semibold cursor-pointer"
+                              >
+                                <FileText className="w-3.5 h-3.5" />
+                                Lihat Nota
+                              </button>
+                            ) : (
+                              <span className="text-[11px] text-slate-400">Tanpa nota</span>
+                            )}
+
+                            {(item.buktiUrl || item.buktiFileId) && (
+                              <button
+                                type="button"
+                                onClick={() => handleAiRecheckBbmClick(row)}
+                                disabled={isVerifying || isAiChecking || !onUpdateBbmVerified}
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-indigo-50 text-indigo-700 border border-indigo-200/80 text-[11px] font-semibold disabled:opacity-60 cursor-pointer"
+                              >
+                                {isAiChecking ? (
+                                  <>
+                                    <Loader2 className="w-3 h-3 animate-spin" />
+                                    AI...
+                                  </>
+                                ) : (
+                                  <>
+                                    <Sparkles className="w-3 h-3" />
+                                    Cek AI
+                                  </>
+                                )}
+                              </button>
+                            )}
+                          </div>
+
+                          <button
+                            type="button"
+                            onClick={() => handleVerifyBbmClick(item)}
+                            disabled={isVerifying || isAiChecking || !onUpdateBbmVerified}
+                            className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold transition-colors disabled:opacity-60 cursor-pointer"
+                          >
+                            {isVerifying ? (
+                              <>
+                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                Menyimpan...
+                              </>
+                            ) : (
+                              <>
+                                <CheckCircle2 className="w-3.5 h-3.5" />
+                                Verifikasi
+                              </>
+                            )}
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </>
+            )
+          ) : filteredBackupItems.length === 0 ? (
             <div className="py-16 text-center max-w-md mx-auto">
               <div className="w-12 h-12 rounded-2xl bg-emerald-50 border border-emerald-200 text-emerald-600 flex items-center justify-center mx-auto mb-3">
                 <CheckCircle2 className="w-6 h-6" />
@@ -378,7 +1088,7 @@ export const AdminBackupVerificationModal: React.FC<AdminBackupVerificationModal
             </div>
           ) : (
             <>
-              {/* Desktop Table */}
+              {/* Desktop Table - Verifikasi Backup Genset */}
               <div className="hidden md:block border border-slate-200 rounded-xl overflow-hidden">
                 <table className="w-full text-left border-collapse">
                   <thead>
@@ -391,7 +1101,7 @@ export const AdminBackupVerificationModal: React.FC<AdminBackupVerificationModal
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 text-xs">
-                    {filteredItems.map(({ act, userName, userDivisi, timeLabel, actualCoords, deviationMeters }) => {
+                    {filteredBackupItems.map(({ act, userName, userDivisi, timeLabel, actualCoords, deviationMeters }) => {
                       const isVerifying = Boolean(verifyingIds[act.id]);
                       return (
                         <tr
@@ -491,7 +1201,7 @@ export const AdminBackupVerificationModal: React.FC<AdminBackupVerificationModal
                           <td className="py-3.5 px-4 text-right">
                             <button
                               type="button"
-                              onClick={() => handleVerifyClick(act)}
+                              onClick={() => handleVerifyBackupClick(act)}
                               disabled={isVerifying}
                               className="inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold shadow-xs transition-colors disabled:opacity-60 cursor-pointer"
                             >
@@ -515,9 +1225,9 @@ export const AdminBackupVerificationModal: React.FC<AdminBackupVerificationModal
                 </table>
               </div>
 
-              {/* Mobile Card List */}
+              {/* Mobile Card List - Verifikasi Backup Genset */}
               <div className="md:hidden space-y-3">
-                {filteredItems.map(({ act, userName, userDivisi, timeLabel, actualCoords, deviationMeters }) => {
+                {filteredBackupItems.map(({ act, userName, userDivisi, timeLabel, actualCoords, deviationMeters }) => {
                   const isVerifying = Boolean(verifyingIds[act.id]);
                   return (
                     <div
@@ -607,7 +1317,7 @@ export const AdminBackupVerificationModal: React.FC<AdminBackupVerificationModal
 
                         <button
                           type="button"
-                          onClick={() => handleVerifyClick(act)}
+                          onClick={() => handleVerifyBackupClick(act)}
                           disabled={isVerifying}
                           className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold transition-colors disabled:opacity-60 cursor-pointer"
                         >

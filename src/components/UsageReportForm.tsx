@@ -12,7 +12,7 @@ import { ReviewBbmActivityModal } from './ReviewBbmActivityModal';
 import { ZoomableImage } from './ZoomableImage';
 import { FormProgressOverlay } from './FormProgressOverlay';
 import { uploadReceiptFile, parseNumericValue, getCachedClosedUsageItems, fetchUsageItemsForUid, SPREADSHEET_ID } from '../lib/googleApi';
-import { sanitizePlatNomor, buildKnownPlatIndex } from '../lib/platNomorUtils';
+import { sanitizePlatNomor, buildKnownPlatIndex, KnownPlatRecord } from '../lib/platNomorUtils';
 import { PlatNomorSmartInput } from './PlatNomorSmartInput';
 import { BbmVerificationBanner } from './BbmVerificationBanner';
 import {
@@ -434,20 +434,33 @@ export const UsageReportForm: React.FC<UsageReportFormProps> = ({
     promise: Promise<ExtractedBbmReceiptData | null>;
   } | null>(null);
 
-  const knownPlatIndex = useMemo(
-    () => buildKnownPlatIndex(activities, userProfile?.email || request.userEmail),
-    [activities, userProfile?.email, request.userEmail]
-  );
+  const knownPlatIndex = useMemo(() => {
+    const map = new Map<string, KnownPlatRecord>();
+    try {
+      const safeActivities = Array.isArray(activities) ? activities : [];
+      for (const rec of buildKnownPlatIndex(safeActivities, userProfile?.email || request.userEmail)) {
+        if (rec?.plat) map.set(rec.plat, rec);
+      }
+    } catch (err) {
+      console.warn('[UsageReportForm] Failed to build knownPlatIndex:', err);
+    }
+    return map;
+  }, [activities, userProfile?.email, request.userEmail]);
 
   const resolvedBbmVehicleType: BbmVehicleType = useMemo(() => {
-    if (isMbpUser && bbmMbpType === 'PICKUP') return 'Mobil';
-    const cleaned = sanitizePlatNomor(platNomorKendaraan);
-    if (!cleaned) return '';
-    const found = knownPlatIndex.get(cleaned);
-    if (found?.vehicleType === 'Mobil' || found?.vehicleType === 'Sepeda Motor') {
-      return found.vehicleType;
+    try {
+      if (isMbpUser && bbmMbpType === 'PICKUP') return 'Mobil';
+      const cleaned = sanitizePlatNomor(platNomorKendaraan);
+      if (!cleaned) return '';
+      const found = knownPlatIndex instanceof Map ? knownPlatIndex.get(cleaned) : undefined;
+      if (found?.vehicleType === 'Mobil' || found?.vehicleType === 'Sepeda Motor') {
+        return found.vehicleType;
+      }
+      return '';
+    } catch (err) {
+      console.warn('[UsageReportForm] Failed to resolve vehicle type from plat:', err);
+      return '';
     }
-    return '';
   }, [isMbpUser, bbmMbpType, platNomorKendaraan, knownPlatIndex]);
 
   const currentFileKey = getFileFingerprint(selectedFile);
@@ -1746,9 +1759,10 @@ export const UsageReportForm: React.FC<UsageReportFormProps> = ({
                 </div>
                 {/* Informative Activity Check Indicator (Opsi 1) */}
                 {tanggal && (() => {
-                  const applicantEmail = (request.userEmail || userProfile?.email || '').trim().toLowerCase();
-                  const matchedActs = (activities || []).filter(a =>
-                    a.userEmail && a.userEmail.trim().toLowerCase() === applicantEmail && a.tanggal === tanggal
+                  const applicantEmail = String(request.userEmail || userProfile?.email || '').trim().toLowerCase();
+                  const safeActs = Array.isArray(activities) ? activities : [];
+                  const matchedActs = safeActs.filter(a =>
+                    a && typeof a.userEmail === 'string' && a.userEmail.trim().toLowerCase() === applicantEmail && a.tanggal === tanggal
                   );
                   const hasAct = matchedActs.length > 0;
                   return hasAct ? (
@@ -2233,9 +2247,13 @@ export const UsageReportForm: React.FC<UsageReportFormProps> = ({
             <div className="flex-1 overflow-y-auto py-4 space-y-4 pr-1">
               {(() => {
                 const activeDate = selectedActivityDate || viewingActivityItem.date;
-                const matchedActivities = (activities || []).filter(
+                const reqEmailLower = String(request.userEmail || '').trim().toLowerCase();
+                const safeActs = Array.isArray(activities) ? activities : [];
+                const matchedActivities = safeActs.filter(
                   act =>
-                    act.userEmail.toLowerCase() === request.userEmail.toLowerCase() &&
+                    act &&
+                    typeof act.userEmail === 'string' &&
+                    act.userEmail.trim().toLowerCase() === reqEmailLower &&
                     act.tanggal === activeDate
                 );
 

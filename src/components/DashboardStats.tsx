@@ -117,7 +117,7 @@ interface DashboardStatsProps {
   onOpenBbmModal?: () => void;
   onOpenBbmListModal?: () => void;
   onOpenVehicleFuelAnalysis?: () => void;
-  onOpenBackupVerification?: () => void;
+  onOpenBackupVerification?: (initialTab?: 'BBM' | 'BACKUP') => void;
   histories?: ItemReviewHistory[];
   activeTab?: 'APPROVAL' | 'SUBMISSION';
   onSelectTab?: (tab: 'APPROVAL' | 'SUBMISSION') => void;
@@ -3495,47 +3495,113 @@ export const DashboardStats: React.FC<DashboardStatsProps> = ({
         {/* Kartu Analisis Pemakaian BBM Kendaraan & Backup Genset (Administrator) */}
         {renderVehicleFuelAnalysisCard('administrator-vehicle-fuel-analysis-card')}
 
-        {/* Kartu Verifikasi Backup Genset (Khusus Administrator) */}
+        {/* Kartu Verifikasi Pengisian BBM & Backup Genset (Khusus Administrator) */}
         {onOpenBackupVerification && (() => {
+          const activeNonClosedReqIds = new Set(
+            requests
+              .filter(
+                r =>
+                  r.status !== RequestStatus.CLOSED &&
+                  r.status !== RequestStatus.CANCELLED
+              )
+              .map(r => r.id.trim().toUpperCase())
+          );
+          const pendingBbmCount = usageItems.filter(
+            item =>
+              item.isBBM === true &&
+              activeNonClosedReqIds.has((item.requestId || '').trim().toUpperCase()) &&
+              String(item.bbmVerified || '').trim().toLowerCase() !== 'verified'
+          ).length;
           const pendingBackupCount = activities.filter(
             act => act.isBackup === true && act.backupVerified !== true
           ).length;
+          const totalPending = pendingBbmCount + pendingBackupCount;
+
           return (
             <div
-              onClick={onOpenBackupVerification}
-              className="bg-white border border-slate-200 rounded-2xl p-4 shadow-sm hover:border-emerald-400 hover:shadow-md transition-all cursor-pointer flex items-center justify-between gap-3 group"
+              className="bg-white border border-slate-200 rounded-2xl p-4 shadow-sm space-y-3"
               id="administrator-backup-verification-card"
             >
               <div className="flex items-center gap-3.5 min-w-0">
-                <div className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 shadow-sm group-hover:scale-105 transition-transform ${
-                  pendingBackupCount > 0
+                <div className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 shadow-sm ${
+                  totalPending > 0
                     ? 'bg-emerald-600 text-white'
                     : 'bg-emerald-50 text-emerald-700 border border-emerald-200'
                 }`}>
                   <ShieldCheck className="w-5 h-5" />
                 </div>
                 <div className="min-w-0">
-                  <div className="flex items-center gap-2 flex-wrap">
-                    <h4 className="font-display font-bold text-xs text-slate-900 group-hover:text-emerald-800 transition-colors">
-                      Verifikasi Backup Genset
-                    </h4>
-                    <span className={`text-[10px] font-bold px-2 py-0.5 rounded-md tabular-nums ${
-                      pendingBackupCount > 0
-                        ? 'bg-amber-100 text-amber-800'
-                        : 'bg-emerald-100 text-emerald-800'
-                    }`}>
-                      {pendingBackupCount > 0
-                        ? `${pendingBackupCount} Belum Diverifikasi`
-                        : 'Semua Terverifikasi'}
-                    </span>
-                  </div>
+                  <h4 className="font-display font-bold text-xs text-slate-900">
+                    Verifikasi Pengisian BBM &amp; Backup Genset
+                  </h4>
                   <p className="text-[11px] text-slate-500 mt-0.5">
-                    Tinjau dan verifikasi aktivitas Backup Genset yang belum terverifikasi pada tabel Activity.
+                    Tinjau dan verifikasi laporan pengisian BBM yang belum Verified serta aktivitas Backup Genset.
                   </p>
                 </div>
               </div>
-              <div className="w-8 h-8 rounded-xl bg-slate-100 text-slate-700 flex items-center justify-center shrink-0 group-hover:translate-x-0.5 transition-transform font-bold text-xs">
-                &rarr;
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
+                {/* Menu 1: Verifikasi Pengisian BBM */}
+                <button
+                  type="button"
+                  onClick={() => onOpenBackupVerification('BBM')}
+                  className="w-full text-left bg-amber-50/50 hover:bg-amber-50 border border-amber-200/80 hover:border-amber-400 rounded-xl px-3.5 py-2.5 transition-all cursor-pointer flex items-center justify-between gap-2.5 group"
+                  id="administrator-bbm-verification-menu-btn"
+                >
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <div className="w-8 h-8 rounded-lg bg-amber-100 text-amber-700 flex items-center justify-center shrink-0">
+                      <Fuel className="w-4 h-4" />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="font-display font-bold text-xs text-slate-900 group-hover:text-amber-900 truncate">
+                        Verifikasi Pengisian BBM
+                      </div>
+                      <span className={`inline-block mt-0.5 text-[10px] font-bold px-1.5 py-0.5 rounded tabular-nums ${
+                        pendingBbmCount > 0
+                          ? 'bg-amber-100 text-amber-800'
+                          : 'bg-emerald-100 text-emerald-800'
+                      }`}>
+                        {pendingBbmCount > 0
+                          ? `${pendingBbmCount} Belum Verified`
+                          : 'Cek Laporan BBM'}
+                      </span>
+                    </div>
+                  </div>
+                  <span className="text-amber-700 font-bold text-xs shrink-0 group-hover:translate-x-0.5 transition-transform">
+                    &rarr;
+                  </span>
+                </button>
+
+                {/* Menu 2: Verifikasi Backup Genset */}
+                <button
+                  type="button"
+                  onClick={() => onOpenBackupVerification('BACKUP')}
+                  className="w-full text-left bg-emerald-50/40 hover:bg-emerald-50 border border-emerald-200/80 hover:border-emerald-400 rounded-xl px-3.5 py-2.5 transition-all cursor-pointer flex items-center justify-between gap-2.5 group"
+                  id="administrator-backup-verification-menu-btn"
+                >
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <div className="w-8 h-8 rounded-lg bg-emerald-100 text-emerald-700 flex items-center justify-center shrink-0">
+                      <ShieldCheck className="w-4 h-4" />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="font-display font-bold text-xs text-slate-900 group-hover:text-emerald-900 truncate">
+                        Verifikasi Backup Genset
+                      </div>
+                      <span className={`inline-block mt-0.5 text-[10px] font-bold px-1.5 py-0.5 rounded tabular-nums ${
+                        pendingBackupCount > 0
+                          ? 'bg-amber-100 text-amber-800'
+                          : 'bg-emerald-100 text-emerald-800'
+                      }`}>
+                        {pendingBackupCount > 0
+                          ? `${pendingBackupCount} Belum Diverifikasi`
+                          : 'Semua Terverifikasi'}
+                      </span>
+                    </div>
+                  </div>
+                  <span className="text-emerald-700 font-bold text-xs shrink-0 group-hover:translate-x-0.5 transition-transform">
+                    &rarr;
+                  </span>
+                </button>
               </div>
             </div>
           );

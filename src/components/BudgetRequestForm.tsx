@@ -6,7 +6,7 @@
 import React, { useState, useRef, useMemo, useEffect } from 'react';
 import { BudgetRequest, RequestStatus, SiteInfo, UsageReportItem, UserProfile, UserActivity, ItemStatus, formatTimestamp, Role } from '../types';
 import { parseNumericValue, generateUniqueUID } from '../lib/googleApi';
-import { sanitizePlatNomor, buildKnownPlatIndex } from '../lib/platNomorUtils';
+import { sanitizePlatNomor, buildKnownPlatIndex, KnownPlatRecord } from '../lib/platNomorUtils';
 import { PlatNomorSmartInput } from './PlatNomorSmartInput';
 import { BbmVerificationBanner } from './BbmVerificationBanner';
 import {
@@ -169,20 +169,33 @@ export const BudgetRequestForm: React.FC<BudgetRequestFormProps> = ({
     promise: Promise<ExtractedBbmReceiptData | null>;
   } | null>(null);
 
-  const knownPlatIndex = useMemo(
-    () => buildKnownPlatIndex(activities, userEmail),
-    [activities, userEmail]
-  );
+  const knownPlatIndex = useMemo(() => {
+    const map = new Map<string, KnownPlatRecord>();
+    try {
+      const safeActivities = Array.isArray(activities) ? activities : [];
+      for (const rec of buildKnownPlatIndex(safeActivities, userEmail)) {
+        if (rec?.plat) map.set(rec.plat, rec);
+      }
+    } catch (err) {
+      console.warn('[BudgetRequestForm] Failed to build knownPlatIndex:', err);
+    }
+    return map;
+  }, [activities, userEmail]);
 
   const resolvedItemVehicleType: BbmVehicleType = useMemo(() => {
-    if (isMbpUser && itemBbmMbpType === 'PICKUP') return 'Mobil';
-    const cleaned = sanitizePlatNomor(itemPlatNomorKendaraan);
-    if (!cleaned) return '';
-    const found = knownPlatIndex.get(cleaned);
-    if (found?.vehicleType === 'Mobil' || found?.vehicleType === 'Sepeda Motor') {
-      return found.vehicleType;
+    try {
+      if (isMbpUser && itemBbmMbpType === 'PICKUP') return 'Mobil';
+      const cleaned = sanitizePlatNomor(itemPlatNomorKendaraan);
+      if (!cleaned) return '';
+      const found = knownPlatIndex instanceof Map ? knownPlatIndex.get(cleaned) : undefined;
+      if (found?.vehicleType === 'Mobil' || found?.vehicleType === 'Sepeda Motor') {
+        return found.vehicleType;
+      }
+      return '';
+    } catch (err) {
+      console.warn('[BudgetRequestForm] Failed to resolve vehicle type from plat:', err);
+      return '';
     }
-    return '';
   }, [isMbpUser, itemBbmMbpType, itemPlatNomorKendaraan, knownPlatIndex]);
 
   const currentFileKey = getFileFingerprint(selectedFile);
@@ -936,9 +949,10 @@ export const BudgetRequestForm: React.FC<BudgetRequestFormProps> = ({
                 </div>
                 {/* Informative Activity Check Indicator (Opsi 1) */}
                 {itemTanggal && (() => {
-                  const applicantEmail = (userEmail || userProfile?.email || '').trim().toLowerCase();
-                  const matchedActs = (activities || []).filter(a =>
-                    a.userEmail && a.userEmail.trim().toLowerCase() === applicantEmail && a.tanggal === itemTanggal
+                  const applicantEmail = String(userEmail || userProfile?.email || '').trim().toLowerCase();
+                  const safeActs = Array.isArray(activities) ? activities : [];
+                  const matchedActs = safeActs.filter(a =>
+                    a && typeof a.userEmail === 'string' && a.userEmail.trim().toLowerCase() === applicantEmail && a.tanggal === itemTanggal
                   );
                   const hasAct = matchedActs.length > 0;
                   return hasAct ? (

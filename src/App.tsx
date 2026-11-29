@@ -65,6 +65,7 @@ import {
   invalidateClientActiveHistoriesCache,
   invalidateUidReviewHistoryCache,
   invalidateClosedUsageItemsCache,
+  fetchAllBbmUsageItems,
   syncDevicePermissionLogIfChanged
 } from './lib/googleApi';
 import { compressTransferReceiptFile } from './lib/imageCompression';
@@ -732,6 +733,7 @@ export default function App() {
   const [isBbmListModalOpen, setIsBbmListModalOpen] = useState(false);
   const [isVehicleFuelAnalysisModalOpen, setIsVehicleFuelAnalysisModalOpen] = useState(false);
   const [isBackupVerificationModalOpen, setIsBackupVerificationModalOpen] = useState(false);
+  const [backupVerificationInitialTab, setBackupVerificationInitialTab] = useState<'BBM' | 'BACKUP'>('BBM');
   const handleCloseVehicleFuelAnalysis = useCallback(() => {
     setIsVehicleFuelAnalysisModalOpen(false);
   }, []);
@@ -4289,6 +4291,42 @@ export default function App() {
     safeSetJson('op_app_cached_activities', allActs, 30);
   };
 
+  // Administrator-only BBM Verification handler (updates BBMVerified column in Laporan sheet)
+  const handleUpdateBbmVerified = async (item: UsageReportItem, nextBbmVerified: string) => {
+    if (activeRole !== Role.ADMINISTRATOR) {
+      throw new Error('Hanya Administrator yang memiliki izin memverifikasi Pengisian BBM.');
+    }
+    const currentToken = token || 'mock_demo_token';
+    const currentSheetId = spreadsheetId || 'mock_sheet_id';
+    const updatedItem: UsageReportItem = {
+      ...item,
+      bbmVerified: nextBbmVerified
+    };
+
+    try {
+      await updateUsageItem(currentToken, currentSheetId, updatedItem);
+      setUsageItems(prev => {
+        const next = prev.map(u =>
+          u.id.toUpperCase() === updatedItem.id.toUpperCase()
+            ? { ...u, bbmVerified: nextBbmVerified }
+            : u
+        );
+        safeSetJson('op_app_cached_usage_items', next, 40);
+        return next;
+      });
+      invalidateClosedUsageItemsCache();
+      // Refresh server-side /api/laporan?allBbm=true cache in background so reopening modal reflects update immediately
+      fetchAllBbmUsageItems(currentSheetId, true).catch(() => {});
+    } catch (err: any) {
+      const msg = String(err?.message || '');
+      if (msg.includes('401') || msg.toLowerCase().includes('authentication credentials') || msg.toLowerCase().includes('unauthorized')) {
+        await handleGoogleAuthError();
+        throw new Error('Sesi Google kedaluwarsa. Silakan ulangi verifikasi setelah sesi diperbarui.');
+      }
+      throw err;
+    }
+  };
+
   // Workflow Action 5: Review Usage Items (Manager/Admin Action)
   const handleReviewUsageItems = async (
     itemDecisions: { itemId: string; status: ItemStatus; comment: string }[],
@@ -5702,7 +5740,10 @@ export default function App() {
                   }
                   onOpenBackupVerification={
                     activeRole === Role.ADMINISTRATOR
-                      ? () => setIsBackupVerificationModalOpen(true)
+                      ? (initialTab?: 'BBM' | 'BACKUP') => {
+                          setBackupVerificationInitialTab(initialTab || 'BBM');
+                          setIsBackupVerificationModalOpen(true);
+                        }
                       : undefined
                   }
                   histories={itemReviewHistories}
@@ -7149,15 +7190,21 @@ export default function App() {
         </Suspense>
       )}
 
-      {/* Modal Verifikasi Backup Genset (Khusus Role Administrator) */}
+      {/* Modal Verifikasi Pengisian BBM & Backup Genset (Khusus Role Administrator) */}
       {activeRole === Role.ADMINISTRATOR && isBackupVerificationModalOpen && (
         <Suspense fallback={null}>
           <AdminBackupVerificationModal
             isOpen={isBackupVerificationModalOpen}
             onClose={handleCloseBackupVerification}
+            initialTab={backupVerificationInitialTab}
             activities={activities}
             profiles={profiles}
+            requests={requests}
+            usageItems={usageItems}
+            spreadsheetId={spreadsheetId}
+            googleToken={token || ''}
             onVerifyActivity={handleVerifyBackupActivity}
+            onUpdateBbmVerified={handleUpdateBbmVerified}
             onRefresh={handleRefreshBackupActivities}
             onPreviewDocument={handlePreviewVehicleFuelDoc}
           />

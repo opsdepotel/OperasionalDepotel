@@ -92,13 +92,19 @@ export const PlatNomorSmartInput: React.FC<PlatNomorSmartInputProps> = ({
 
   const normalizedSelectedVehicle = normalizeVehicleType(selectedVehicleType);
   const displayExpectedVehicle = expectedVehicleLabel || normalizedSelectedVehicle;
+  const safeValue = typeof value === 'string' ? value : String(value ?? '');
 
-  const knownPlats = useMemo(
-    () => buildKnownPlatIndex(activities, currentUserEmail),
-    [activities, currentUserEmail]
-  );
+  const knownPlats = useMemo(() => {
+    try {
+      const safeActivities = Array.isArray(activities) ? activities : [];
+      return buildKnownPlatIndex(safeActivities, currentUserEmail);
+    } catch (err) {
+      console.warn('[PlatNomorSmartInput] Failed to build known plat index:', err);
+      return [] as KnownPlatRecord[];
+    }
+  }, [activities, currentUserEmail]);
 
-  const cleanedValue = sanitizePlatNomor(value);
+  const cleanedValue = sanitizePlatNomor(safeValue);
 
   // Reset daftar angka yang pernah dibatalkan ketika jenis kendaraan berubah
   useEffect(() => {
@@ -116,17 +122,30 @@ export const PlatNomorSmartInput: React.FC<PlatNomorSmartInputProps> = ({
     }
   }, [cleanedValue, autoFillNotice]);
 
-  const matchResult = useMemo(
-    () => evaluatePlatNomorInput(cleanedValue, knownPlats, selectedVehicleType),
-    [cleanedValue, knownPlats, selectedVehicleType]
-  );
+  const matchResult = useMemo(() => {
+    try {
+      return evaluatePlatNomorInput(cleanedValue, knownPlats, selectedVehicleType);
+    } catch (err) {
+      console.warn('[PlatNomorSmartInput] Failed to evaluate plat input:', err);
+      return {
+        autoFillMatch: null,
+        exactMatches: [],
+        nearMatches: [],
+        vehicleMismatchRecord: null,
+        crossVehicleDigitMatches: [],
+        exactMatchedRecord: null,
+        isDigitsOnlyInput: false
+      };
+    }
+  }, [cleanedValue, knownPlats, selectedVehicleType]);
 
   const isFormatInvalid = cleanedValue.length > 0 && !isStandardPlatNomor(cleanedValue);
   const isFormatValid = cleanedValue.length > 0 && isStandardPlatNomor(cleanedValue);
   const hasVehicleMismatch = Boolean(matchResult.vehicleMismatchRecord);
 
   const handleInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const nextCleaned = sanitizePlatNomor(e.target.value);
+    const rawVal = e?.target?.value ?? '';
+    const nextCleaned = sanitizePlatNomor(rawVal);
     const isTypingForward = nextCleaned.length > cleanedValue.length;
 
     if (onClearParentError) onClearParentError();
@@ -138,18 +157,22 @@ export const PlatNomorSmartInput: React.FC<PlatNomorSmartInputProps> = ({
       !dismissedDigitsRef.current.has(nextCleaned) &&
       knownPlats.length > 0
     ) {
-      const nextEval = evaluatePlatNomorInput(nextCleaned, knownPlats, selectedVehicleType);
-      if (nextEval.autoFillMatch) {
-        const matched = nextEval.autoFillMatch;
-        const alternatives = nextEval.exactMatches.filter((r) => r.plat !== matched.plat);
-        onChange(matched.plat);
-        setAutoFillNotice({
-          sourceDigits: nextCleaned,
-          filledPlat: matched.plat,
-          vehicleType: matched.vehicleType,
-          alternatives
-        });
-        return;
+      try {
+        const nextEval = evaluatePlatNomorInput(nextCleaned, knownPlats, selectedVehicleType);
+        if (nextEval.autoFillMatch) {
+          const matched = nextEval.autoFillMatch;
+          const alternatives = (nextEval.exactMatches || []).filter((r) => r.plat !== matched.plat);
+          onChange(matched.plat);
+          setAutoFillNotice({
+            sourceDigits: nextCleaned,
+            filledPlat: matched.plat,
+            vehicleType: matched.vehicleType,
+            alternatives
+          });
+          return;
+        }
+      } catch (err) {
+        console.warn('[PlatNomorSmartInput] Auto-fill evaluation error:', err);
       }
     }
 
@@ -210,12 +233,16 @@ export const PlatNomorSmartInput: React.FC<PlatNomorSmartInputProps> = ({
         ref={inputRef}
         id={id}
         type="text"
-        value={value}
+        value={safeValue}
         onChange={handleInputChange}
         onBeforeInput={(e: React.FormEvent<HTMLInputElement>) => {
-          const nativeEvent = e.nativeEvent as InputEvent;
-          if (nativeEvent?.data && /[^a-zA-Z0-9]/.test(nativeEvent.data)) {
-            e.preventDefault();
+          try {
+            const nativeEvent = e?.nativeEvent as InputEvent | undefined;
+            if (typeof nativeEvent?.data === 'string' && /[^a-zA-Z0-9]/.test(nativeEvent.data)) {
+              e.preventDefault();
+            }
+          } catch {
+            // Ignore non-standard mobile IME event shapes
           }
         }}
         disabled={disabled}

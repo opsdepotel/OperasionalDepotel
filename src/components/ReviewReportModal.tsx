@@ -306,28 +306,12 @@ export const ReviewReportModal: React.FC<ReviewReportModalProps> = ({
 
           return (
             <div key={item.id} className="border border-slate-100 bg-white rounded-xl p-3 space-y-3 shadow-sm">
-              <div className="flex items-start justify-between">
+              <div className="w-full space-y-1.5">
                 <div className="flex items-start justify-between gap-2">
-                  <div>
+                  <div className="min-w-0">
                     <span className="text-[10px] text-slate-400 font-bold block">ITEM #{idx + 1}</span>
                     <h4 className="text-xs font-bold text-slate-800">{item.keterangan}</h4>
                     <p className="text-[10px] text-slate-500 font-medium">Tanggal: {item.tanggalPenggunaan} | Nominal: <strong>{formatIDR(item.nominal)}</strong></p>
-                    {item.isBBM && (
-                      <div className="inline-flex items-center flex-wrap gap-1.5 mt-1 px-2 py-0.5 rounded-lg bg-amber-50 border border-amber-200/80 text-[10px] font-bold text-amber-800">
-                        <Fuel className="w-3 h-3 text-amber-600 shrink-0" />
-                        <span>Pengisian BBM</span>
-                        {(role === Role.MANAGER || role === Role.FINANCE) && typeof item.isGenset === 'boolean' && (
-                          <span className="bg-amber-100/80 text-amber-900 px-1.5 py-0.2 rounded border border-amber-200">
-                            {item.isGenset ? 'BBM Genset' : 'BBM Pickup'}
-                          </span>
-                        )}
-                        {item.platNomorKendaraan && (
-                          <span className="font-mono bg-white px-1.5 py-0.2 rounded border border-amber-200 text-slate-800">
-                            {item.platNomorKendaraan}
-                          </span>
-                        )}
-                      </div>
-                    )}
                   </div>
                   {/* Status Badge Indikator */}
                   {(item.statusManager === ItemStatus.REJECTED || item.statusAdmin === ItemStatus.REJECTED) ? (
@@ -342,6 +326,50 @@ export const ReviewReportModal: React.FC<ReviewReportModalProps> = ({
                     </span>
                   ) : null}
                 </div>
+
+                {item.isBBM && (
+                  <div className="flex flex-col items-start gap-1.5 pt-0.5">
+                    <div className="inline-flex items-center flex-wrap gap-1.5 px-2 py-0.5 rounded-lg bg-amber-50 border border-amber-200/80 text-[10px] font-bold text-amber-800">
+                      <Fuel className="w-3 h-3 text-amber-600 shrink-0" />
+                      <span>Pengisian BBM</span>
+                      {(role === Role.MANAGER || role === Role.FINANCE) && typeof item.isGenset === 'boolean' && (
+                        <span className="bg-amber-100/80 text-amber-900 px-1.5 py-0.2 rounded border border-amber-200">
+                          {item.isGenset ? 'BBM Genset' : 'BBM Pickup'}
+                        </span>
+                      )}
+                      {item.platNomorKendaraan && (
+                        <span className="font-mono bg-white px-1.5 py-0.2 rounded border border-amber-200 text-slate-800">
+                          {item.platNomorKendaraan}
+                        </span>
+                      )}
+                    </div>
+
+                    {(role === Role.MANAGER || role === Role.FINANCE) && (() => {
+                      const rawBbmVerified = String(item.bbmVerified || '').trim();
+                      const displayBbmVerified = rawBbmVerified || 'Unverified';
+                      const isVerified = rawBbmVerified.toLowerCase() === 'verified';
+
+                      return (
+                        <div
+                          className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-lg border text-[10px] font-bold max-w-full ${
+                            isVerified
+                              ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                              : 'bg-rose-50 border-rose-200 text-rose-700'
+                          }`}
+                          title={`Hasil Pemeriksaan AI Nota BBM: ${displayBbmVerified}`}
+                        >
+                          {isVerified ? (
+                            <CheckCircle2 className="w-3 h-3 text-emerald-600 shrink-0" />
+                          ) : (
+                            <AlertTriangle className="w-3 h-3 text-rose-600 shrink-0" />
+                          )}
+                          <span className="font-semibold opacity-75 shrink-0">AI Verification:</span>
+                          <span className="break-words">{displayBbmVerified}</span>
+                        </div>
+                      );
+                    })()}
+                  </div>
+                )}
               </div>
 
               {/* Display partner's status for context */}
