@@ -21,6 +21,7 @@ export interface BbmVerificationInput {
   platNomorInput: string;
   vehicleType: BbmVehicleType;
   isGenset?: boolean;
+  isMbpUser?: boolean;
 }
 
 export interface BbmVerificationEvaluation {
@@ -33,6 +34,8 @@ export interface BbmVerificationEvaluation {
   platMatch: boolean | null;
   platChecked: boolean;
   platSkipReason?: string;
+  mbpFuelTypeMatch: boolean | null;
+  mbpExpectedType?: 'GENSET' | 'PICKUP' | null;
   needsEscalation: boolean;
 }
 
@@ -183,6 +186,18 @@ export function isPertaliteFuel(jenisBbm?: string | null): boolean {
   );
 }
 
+export function isPertaminaDexFuel(jenisBbm?: string | null): boolean {
+  const lower = String(jenisBbm || '').toLowerCase().trim();
+  if (!lower || lower.includes('dexlite')) return false;
+  return (
+    lower.includes('pertamina dex') ||
+    lower.includes('pertaminadex') ||
+    lower.includes('pertadex') ||
+    /\bp[\.\-\s]?dex\b/.test(lower) ||
+    /\bdex\b/.test(lower)
+  );
+}
+
 export function isNonPertaliteKnownFuel(jenisBbm?: string | null): boolean {
   const lower = String(jenisBbm || '').toLowerCase();
   if (!lower) return false;
@@ -263,6 +278,8 @@ export function evaluateBbmReceiptVerification(
       tanggalMatch: null,
       platMatch: null,
       platChecked: false,
+      mbpFuelTypeMatch: null,
+      mbpExpectedType: null,
       needsEscalation: true,
     };
   }
@@ -270,6 +287,9 @@ export function evaluateBbmReceiptVerification(
   const mismatches: string[] = [];
   const unreadableFields: string[] = [];
   let missingPlatOnMobilPertalite = false;
+  let mbpFuelMismatchNote = '';
+  let mbpFuelTypeMatch: boolean | null = null;
+  let mbpExpectedType: 'GENSET' | 'PICKUP' | null = null;
   let needsEscalation = extracted.confidence < 75;
 
   // 1. Nominal Check (small Rp 5 tolerance for SPBU dispenser decimal rounding)
@@ -300,21 +320,64 @@ export function evaluateBbmReceiptVerification(
     needsEscalation = true;
   }
 
-  // 3. Plat Nomor Check (Vehicle-type & Fuel-type aware)
+  // 3. SubDivisi MBP Fuel-Type Check:
+  // - PERTAMINA DEX -> BBM Genset (isGenset === true)
+  // - PERTALITE     -> BBM Pickup / Mobil Pickup (isGenset === false)
+  const pertalite = isPertaliteFuel(extracted.jenisBbm);
+  const pertaminaDex = isPertaminaDexFuel(extracted.jenisBbm);
+
+  if (input.isMbpUser && typeof input.isGenset === 'boolean') {
+    if (pertaminaDex) {
+      mbpExpectedType = 'GENSET';
+      if (input.isGenset === true) {
+        mbpFuelTypeMatch = true;
+      } else {
+        mbpFuelTypeMatch = false;
+        mbpFuelMismatchNote = 'Jenis BBM tidak sesuai (Pertamina Dex = BBM Genset)';
+        needsEscalation = true;
+      }
+    } else if (pertalite) {
+      mbpExpectedType = 'PICKUP';
+      if (input.isGenset === false) {
+        mbpFuelTypeMatch = true;
+      } else {
+        mbpFuelTypeMatch = false;
+        mbpFuelMismatchNote = 'Jenis BBM tidak sesuai (Pertalite = BBM Pickup)';
+        needsEscalation = true;
+      }
+    } else if (!extracted.jenisBbm) {
+      // Fuel name unreadable on MBP receipt: escalate to Flash so it tries harder to read Pertalite vs Pertamina Dex
+      needsEscalation = true;
+    }
+  }
+
+  // 4. Plat Nomor Check (Vehicle-type & Fuel-type aware)
   let platChecked = false;
   let platMatch: boolean | null = null;
   let platSkipReason: string | undefined;
 
   if (input.isGenset === true) {
-    platChecked = false;
-    platMatch = null;
-    platSkipReason = 'BBM Genset tidak menampilkan plat nomor pada nota';
+    // If MBP user selected BBM Genset, receipt normally has no plate;
+    // however if receipt unexpectedly shows a printed plate (e.g. Pertalite Mobil Pickup receipt) and it differs, flag it.
+    if (input.isMbpUser && pertalite && platNota) {
+      platChecked = true;
+      if (platInput && platNota === platInput) {
+        platMatch = true;
+      } else {
+        platMatch = false;
+        mismatches.push('Plat Nomor');
+        needsEscalation = true;
+      }
+    } else {
+      platChecked = false;
+      platMatch = null;
+      platSkipReason = 'BBM Genset tidak menampilkan plat nomor pada nota';
+    }
   } else if (input.vehicleType === 'Sepeda Motor') {
     platChecked = false;
     platMatch = null;
     platSkipReason = 'Sepeda Motor (nota BBM tidak menampilkan plat nomor)';
   } else if (input.vehicleType === 'Mobil') {
-    const pertalite = isPertaliteFuel(extracted.jenisBbm);
     const nonPertaliteKnown = isNonPertaliteKnownFuel(extracted.jenisBbm);
 
     if (pertalite) {
@@ -341,7 +404,7 @@ export function evaluateBbmReceiptVerification(
         needsEscalation = true;
       }
     } else if (nonPertaliteKnown) {
-      // Mobil filling Pertamax/Solar/Dexlite/etc. without plate on receipt -> valid
+      // Mobil filling Pertamax/Solar/Dexlite/Pertamina Dex without plate on receipt -> valid
       platChecked = false;
       platMatch = null;
       platSkipReason = `Mobil non-Pertalite (${extracted.jenisBbm}) tidak wajib plat nomor pada nota`;
@@ -372,7 +435,12 @@ export function evaluateBbmReceiptVerification(
   }
 
   // Build final BBMVerified string
-  if (mismatches.length === 0 && unreadableFields.length === 0 && !missingPlatOnMobilPertalite) {
+  if (
+    mismatches.length === 0 &&
+    unreadableFields.length === 0 &&
+    !missingPlatOnMobilPertalite &&
+    !mbpFuelMismatchNote
+  ) {
     return {
       bbmVerified: 'Verified',
       isVerified: true,
@@ -383,6 +451,8 @@ export function evaluateBbmReceiptVerification(
       platMatch,
       platChecked,
       platSkipReason,
+      mbpFuelTypeMatch,
+      mbpExpectedType,
       needsEscalation,
     };
   }
@@ -391,6 +461,9 @@ export function evaluateBbmReceiptVerification(
   if (mismatches.length > 0) {
     segments.push(`${joinIndonesianList(mismatches)} tidak sesuai`);
   }
+  if (mbpFuelMismatchNote) {
+    segments.push(mbpFuelMismatchNote);
+  }
   if (missingPlatOnMobilPertalite) {
     segments.push('Plat Nomor tidak tercantum di nota Pertalite');
   }
@@ -398,16 +471,22 @@ export function evaluateBbmReceiptVerification(
     segments.push(`${joinIndonesianList(unreadableFields)} tidak terbaca`);
   }
 
+  const allMismatches = [...mismatches];
+  if (mbpFuelMismatchNote) allMismatches.push('Jenis BBM');
+  if (missingPlatOnMobilPertalite) allMismatches.push('Plat Nomor');
+
   return {
     bbmVerified: segments.join('; '),
     isVerified: false,
-    mismatches: missingPlatOnMobilPertalite ? [...mismatches, 'Plat Nomor'] : mismatches,
+    mismatches: allMismatches,
     unreadableFields,
     nominalMatch,
     tanggalMatch,
     platMatch,
     platChecked,
     platSkipReason,
+    mbpFuelTypeMatch,
+    mbpExpectedType,
     needsEscalation: true,
   };
 }

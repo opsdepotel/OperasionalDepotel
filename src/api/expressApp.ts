@@ -800,6 +800,7 @@ const handleVerifyBbmReceipt = async (req: express.Request, res: express.Respons
       platNomorInput,
       vehicleType,
       isGenset,
+      isMbpUser,
     } = req.body || {};
 
     if (!imageBase64 && !imageUrl && !fileId) {
@@ -869,7 +870,7 @@ Tugas Anda adalah membaca teks apa adanya secara objektif dan akurat dari foto s
 Pedoman penting pembacaan struk SPBU Indonesia:
 1. **nominalNota**: Ambil angka TOTAL BAYAR / TOTAL HARGA / JUMLAH pembayaran BBM (angka bulat Rupiah tanpa pemisah ribuan). Jangan tertukar dengan Harga/Liter, Volume (Liter), Uang Tunai yang diberikan (Cash), atau Kembalian (Change).
 2. **tanggalNota**: Konversi tanggal transaksi pada struk ke format YYYY-MM-DD. Struk SPBU di Indonesia umumnya memakai format DD/MM/YYYY, DD-MM-YYYY, atau DD/MM/YY (hari dulu, lalu bulan). Jangan tertukar dengan jam atau nomor struk.
-3. **jenisBbm**: Baca nama produk BBM (misal Pertalite, Pertamax, Pertamax Turbo, Bio Solar, Solar, Dexlite, Pertamina Dex, Shell Super, V-Power, Revvo, BP 92, dll.).
+3. **jenisBbm**: Baca nama produk BBM secara persis seperti tertulis pada struk (misal "Pertalite", "Pertamina Dex", "Dexlite", "Bio Solar", "Solar", "Pertamax", "Pertamax Turbo", "Shell Super", dll.). Bedakan dengan sangat teliti antara **Pertamina Dex** (termasuk singkatan P.DEX / PERTADEX) dengan **Dexlite** maupun **Pertalite**.
 4. **platNomorNota**: Baca Nomor Polisi / Plat Nomor kendaraan HANYA JIKA benar-benar tercetak pada struk (umumnya tercetak pada struk BBM Pertalite mobil / MyPertamina, misal "No. Plat: B 1234 XYZ" atau "Nopol: D1234ABC"). Hapus spasi dan simbol. JIKA TIDAK ADA plat nomor tercetak pada struk (misalnya struk sepeda motor atau Pertamax tanpa plat), WAJIB kosongkan "". Jangan pernah mengarang plat nomor dan jangan mengambil nomor SPBU (misal 34.134.xx), nomor pompa/nozzle, nomor shift, atau nomor transaksi sebagai plat nomor.
 5. **confidence**: Berikan skor kejujuran 0–100. Turunkan di bawah 70 jika kertas thermal pudar, terlipat, buram, silau, atau angka sulit dipastikan.`;
 
@@ -926,7 +927,8 @@ Pedoman penting pembacaan struk SPBU Indonesia:
       tanggalInput: cleanedTanggalInput,
       platNomorInput: cleanedPlatInput,
       vehicleType: normalizedVehicleType,
-      isGenset: Boolean(isGenset),
+      isGenset: typeof isGenset === 'boolean' ? isGenset : undefined,
+      isMbpUser: Boolean(isMbpUser),
     };
 
     const PRIMARY_MODEL = 'gemini-3.1-flash-lite';

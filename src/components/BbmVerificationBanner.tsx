@@ -12,6 +12,7 @@ interface BbmVerificationBannerProps {
   extracted: ExtractedBbmReceiptData | null;
   vehicleType: BbmVehicleType;
   isGenset?: boolean;
+  isMbpUser?: boolean;
   skippedReason?: string | null;
 }
 
@@ -30,6 +31,7 @@ export const BbmVerificationBanner: React.FC<BbmVerificationBannerProps> = ({
   extracted,
   vehicleType,
   isGenset,
+  isMbpUser,
   skippedReason,
 }) => {
   if (isChecking) {
@@ -39,7 +41,7 @@ export const BbmVerificationBanner: React.FC<BbmVerificationBannerProps> = ({
         <div className="min-w-0">
           <p className="font-bold leading-tight">Memeriksa kesesuaian nota BBM...</p>
           <p className="text-[10px] text-indigo-600/90 mt-0.5">
-            Mencocokkan nominal, tanggal{isGenset ? '' : vehicleType === 'Sepeda Motor' ? '' : ', dan plat nomor'}. Anda tetap dapat langsung menyimpan laporan.
+            Mencocokkan nominal, tanggal{isMbpUser ? ', jenis BBM (Genset/Pickup)' : ''}{isGenset ? '' : vehicleType === 'Sepeda Motor' ? '' : ', dan plat nomor'}. Anda tetap dapat langsung menyimpan laporan.
           </p>
         </div>
       </div>

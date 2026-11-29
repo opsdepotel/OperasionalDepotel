@@ -191,12 +191,16 @@ export const BudgetRequestForm: React.FC<BudgetRequestFormProps> = ({
     if (!itemIsBBM || !selectedFile || !bbmExtractedCache || bbmExtractedCache.fileKey !== currentFileKey) {
       return null;
     }
+    const resolvedLocalIsGenset: boolean | undefined = isMbpUser
+      ? (itemBbmMbpType === 'GENSET' ? true : itemBbmMbpType === 'PICKUP' ? false : undefined)
+      : undefined;
     return evaluateBbmReceiptVerification(bbmExtractedCache.extracted, {
       nominalInput: parseNumericValue(itemNominal),
       tanggalInput: itemTanggal,
       platNomorInput: sanitizePlatNomor(itemPlatNomorKendaraan),
       vehicleType: resolvedItemVehicleType,
-      isGenset: isMbpUser ? itemBbmMbpType === 'GENSET' : undefined,
+      isGenset: resolvedLocalIsGenset,
+      isMbpUser,
     });
   }, [
     itemIsBBM,
@@ -245,7 +249,10 @@ export const BudgetRequestForm: React.FC<BudgetRequestFormProps> = ({
           tanggalInput: itemTanggal,
           platNomorInput: sanitizePlatNomor(itemPlatNomorKendaraan),
           vehicleType: resolvedItemVehicleType,
-          isGenset: isMbpUser ? itemBbmMbpType === 'GENSET' : undefined,
+          isGenset: isMbpUser
+            ? (itemBbmMbpType === 'GENSET' ? true : itemBbmMbpType === 'PICKUP' ? false : undefined)
+            : undefined,
+          isMbpUser,
         },
         { timeoutMs: 20000, signal: controller.signal }
       )
@@ -468,6 +475,7 @@ export const BudgetRequestForm: React.FC<BudgetRequestFormProps> = ({
               platNomorInput: cleanedItemPlatNomor,
               vehicleType: resolvedItemVehicleType,
               isGenset: resolvedIsGenset,
+              isMbpUser,
             };
             const fileKey = getFileFingerprint(selectedFile);
 
@@ -1174,7 +1182,8 @@ export const BudgetRequestForm: React.FC<BudgetRequestFormProps> = ({
                       evaluation={bbmEvaluation}
                       extracted={bbmExtractedCache?.fileKey === currentFileKey ? bbmExtractedCache.extracted : null}
                       vehicleType={resolvedItemVehicleType}
-                      isGenset={isMbpUser ? itemBbmMbpType === 'GENSET' : undefined}
+                      isGenset={isMbpUser ? (itemBbmMbpType === 'GENSET' ? true : itemBbmMbpType === 'PICKUP' ? false : undefined) : undefined}
+                      isMbpUser={isMbpUser}
                       skippedReason={bbmSkippedReason}
                     />
                   </div>

@@ -17,6 +17,7 @@ export interface VerifyBbmReceiptClientRequest {
   platNomorInput: string;
   vehicleType: BbmVehicleType;
   isGenset?: boolean;
+  isMbpUser?: boolean;
 }
 
 export interface VerifyBbmReceiptClientResult {
@@ -168,6 +169,7 @@ export async function verifyBbmReceiptOnServer(
           platNomorInput: params.platNomorInput,
           vehicleType: params.vehicleType,
           isGenset: params.isGenset,
+          isMbpUser: params.isMbpUser,
         }),
       });
 
@@ -198,6 +200,7 @@ export async function verifyBbmReceiptOnServer(
         platNomorInput: params.platNomorInput,
         vehicleType: params.vehicleType,
         isGenset: params.isGenset,
+        isMbpUser: params.isMbpUser,
       });
 
       return {
