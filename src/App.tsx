@@ -4177,7 +4177,8 @@ export default function App() {
       indikasiFake: false,
       fakeReason: `Manual Activity Report oleh Admin: ${adminEmail} (Alasan: ${manualData.alasanSusulan})`,
       jenisKendaraan: manualData.jenisKendaraan || '',
-      platNomor: (manualData.platNomor || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '')
+      platNomor: (manualData.platNomor || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, ''),
+      ...(manualData.isBackup !== undefined ? { isBackup: manualData.isBackup } : {})
     };
 
     try {

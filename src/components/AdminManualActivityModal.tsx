@@ -23,7 +23,8 @@ import {
   Sparkles,
   Info,
   LogIn,
-  Car
+  Car,
+  Zap
 } from 'lucide-react';
 
 export interface ManualActivitySubmitData {
@@ -39,6 +40,7 @@ export interface ManualActivitySubmitData {
   alasanSusulan: string;
   jenisKendaraan?: string;
   platNomor?: string;
+  isBackup?: boolean;
 }
 
 interface AdminManualActivityModalProps {
@@ -87,6 +89,7 @@ export const AdminManualActivityModal: React.FC<AdminManualActivityModalProps> =
   const [keterangan, setKeterangan] = useState<string>('');
   const [jenisKendaraan, setJenisKendaraan] = useState<string>('');
   const [platNomor, setPlatNomor] = useState<string>('');
+  const [jenisKegiatanMbp, setJenisKegiatanMbp] = useState<'' | 'Backup Power' | 'Non Backup Power'>('');
   const [alasanCategory, setAlasanCategory] = useState<string>('Lupa input pada saat kegiatan');
   const [alasanDetail, setAlasanDetail] = useState<string>('');
 
@@ -240,6 +243,16 @@ export const AdminManualActivityModal: React.FC<AdminManualActivityModalProps> =
   const selectedProfile = useMemo(() => {
     return activeProfiles.find(p => p.email.toLowerCase() === selectedUserEmail.toLowerCase()) || null;
   }, [activeProfiles, selectedUserEmail]);
+
+  const isSelectedUserMbp =
+    (selectedProfile?.subDivisi || '').trim().toUpperCase() === 'MBP';
+  const showJenisKegiatanMbp = isSelectedUserMbp && jenisKendaraan === 'Mobil';
+
+  useEffect(() => {
+    if (!showJenisKegiatanMbp) {
+      setJenisKegiatanMbp('');
+    }
+  }, [showJenisKegiatanMbp, selectedUserEmail]);
 
   // Match site from master database based on input LOKASI / Site ID
   const matchedSite = useMemo(() => {
@@ -545,6 +558,10 @@ export const AdminManualActivityModal: React.FC<AdminManualActivityModalProps> =
       setErrorMsg('Plat Nomor Kendaraan wajib diisi untuk jenis kendaraan Mobil atau Sepeda Motor.');
       return;
     }
+    if (showJenisKegiatanMbp && !jenisKegiatanMbp) {
+      setErrorMsg('Wajib memilih Jenis Kegiatan (Backup Power atau Non Backup Power) terlebih dahulu.');
+      return;
+    }
     if (!watermarkedFile && !rawPhotoFile) {
       setErrorMsg('Foto bukti kegiatan wajib diunggah.');
       return;
@@ -583,7 +600,8 @@ export const AdminManualActivityModal: React.FC<AdminManualActivityModalProps> =
           keterangan: keterangan.trim(),
           alasanSusulan: finalAlasan,
           jenisKendaraan,
-          platNomor: cleanPlatNomor
+          platNomor: cleanPlatNomor,
+          ...(isSelectedUserMbp ? { isBackup: jenisKendaraan === 'Mobil' && jenisKegiatanMbp === 'Backup Power' } : {})
         },
         fileToUpload
       );
@@ -1051,7 +1069,11 @@ export const AdminManualActivityModal: React.FC<AdminManualActivityModalProps> =
                   id="manual-jenis-kendaraan-select"
                   value={jenisKendaraan}
                   onChange={(e) => {
-                    setJenisKendaraan(e.target.value);
+                    const nextVehicle = e.target.value;
+                    setJenisKendaraan(nextVehicle);
+                    if (nextVehicle !== 'Mobil') {
+                      setJenisKegiatanMbp('');
+                    }
                     if (errorMsg) setErrorMsg(null);
                   }}
                   required
@@ -1120,6 +1142,35 @@ export const AdminManualActivityModal: React.FC<AdminManualActivityModalProps> =
               Hanya huruf <strong className="text-slate-500">A–Z</strong> dan angka <strong className="text-slate-500">0–9</strong> tanpa spasi atau simbol.
             </p>
           </div>
+
+          {/* Section 4C: Jenis Kegiatan - Khusus User SubDivisi MBP saat Kendaraan Operasional = Mobil */}
+          {showJenisKegiatanMbp && (
+            <div className="space-y-1.5 bg-slate-50/80 border border-slate-200/80 p-4 rounded-2xl animate-fade-in">
+              <label
+                htmlFor="manual-jenis-kegiatan-mbp-select"
+                className="text-xs font-bold text-slate-800 uppercase tracking-wider flex items-center gap-1.5"
+              >
+                <Zap className="w-3.5 h-3.5 text-amber-500" />
+                <span>
+                  Jenis Kegiatan (SubDivisi MBP) <span className="text-rose-500">*</span>
+                </span>
+              </label>
+              <select
+                id="manual-jenis-kegiatan-mbp-select"
+                value={jenisKegiatanMbp}
+                onChange={(e) => {
+                  setJenisKegiatanMbp(e.target.value as '' | 'Backup Power' | 'Non Backup Power');
+                  if (errorMsg) setErrorMsg(null);
+                }}
+                required
+                className="w-full px-3.5 py-2 border border-slate-200 rounded-xl text-xs font-semibold bg-white text-slate-800 focus:outline-none focus:ring-2 focus:ring-indigo-500 transition-all"
+              >
+                <option value="">-- Pilih Jenis Kegiatan --</option>
+                <option value="Backup Power">Backup Power</option>
+                <option value="Non Backup Power">Non Backup Power</option>
+              </select>
+            </div>
+          )}
 
           {/* Section 5: Alasan Input Susulan (Audit Trail) */}
           <div className="space-y-2 p-4 bg-amber-50/70 border border-amber-200 rounded-2xl">

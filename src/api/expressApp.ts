@@ -10,7 +10,13 @@ import { historyRouter } from './historyRoutes.js';
 import { usageRouter } from './usageRoutes.js';
 import { activityRouter } from './activityRoutes.js';
 import { authRouter } from './authRoutes.js';
+import { requireFirebaseAuth } from './authMiddleware.js';
 import { getServiceAccountAuth } from '../lib/serverGoogleAuth.js';
+import {
+  BbmVehicleType,
+  evaluateBbmReceiptVerification,
+  sanitizeExtractedReceiptData,
+} from '../lib/bbmReceiptVerificationLogic.js';
 
 dotenv.config({ override: true });
 
@@ -745,6 +751,264 @@ Berikan analisis yang objektif, teliti, dan terstruktur dalam format JSON.`;
 
 expressApp.post('/api/ai/check-screen-recapture', handleCheckScreenRecapture);
 expressApp.post('/ai/check-screen-recapture', handleCheckScreenRecapture);
+
+// Hybrid AI BBM Receipt Verification Endpoint (Flash-Lite primary -> Flash escalation)
+const BBM_RECEIPT_EXTRACTION_SCHEMA = {
+  type: Type.OBJECT,
+  properties: {
+    isReceiptReadable: {
+      type: Type.BOOLEAN,
+      description: 'True jika gambar adalah struk/nota pembelian BBM yang teks utamanya masih dapat dibaca. False jika buram parah, gelap, terpotong, atau bukan nota BBM.',
+    },
+    confidence: {
+      type: Type.NUMBER,
+      description: 'Tingkat keyakinan pembacaan OCR pada angka nominal, tanggal, jenis BBM, dan plat nomor (0 sampai 100).',
+    },
+    nominalNota: {
+      type: Type.NUMBER,
+      description: 'Total nominal rupiah yang dibayarkan untuk pembelian BBM pada struk (angka bulat tanpa titik/koma, misal 150000). Ambil Total/Jumlah Bayar/Total Harga, BUKAN harga per liter dan BUKAN uang kembalian. Isi 0 jika tidak terbaca.',
+    },
+    tanggalNota: {
+      type: Type.STRING,
+      description: 'Tanggal transaksi pembelian BBM pada struk dalam format YYYY-MM-DD (misal 2026-04-15). Perhatikan format tanggal Indonesia DD/MM/YYYY atau DD-MM-YY pada struk SPBU. Kosongkan ("") jika tidak terbaca.',
+    },
+    platNomorNota: {
+      type: Type.STRING,
+      description: 'Nomor polisi / plat nomor kendaraan yang tercetak pada struk SPBU (misal pada struk Pertalite mobil / MyPertamina), huruf kapital tanpa spasi/tanda baca (misal B1234XYZ). Kosongkan ("") jika tidak ada plat nomor pada struk (jangan mengarang atau mengambil kode SPBU/shift/nozzle).',
+    },
+    jenisBbm: {
+      type: Type.STRING,
+      description: 'Jenis atau nama produk BBM yang tertera pada struk (misal "Pertalite", "Pertamax", "Bio Solar", "Dexlite", "Pertamina Dex", "Pertamax Turbo", "Shell Super", dll). Kosongkan ("") jika tidak tertera.',
+    },
+    summary: {
+      type: Type.STRING,
+      description: 'Ringkasan sangat singkat (maks 1 kalimat bahasa Indonesia) mengenai informasi yang terbaca di nota BBM.',
+    },
+  },
+  required: ['isReceiptReadable', 'confidence', 'nominalNota', 'tanggalNota', 'platNomorNota', 'jenisBbm', 'summary'],
+};
+
+const handleVerifyBbmReceipt = async (req: express.Request, res: express.Response) => {
+  try {
+    const {
+      imageBase64,
+      imageUrl,
+      fileId,
+      googleAccessToken,
+      nominalInput,
+      tanggalInput,
+      platNomorInput,
+      vehicleType,
+      isGenset,
+    } = req.body || {};
+
+    if (!imageBase64 && !imageUrl && !fileId) {
+      return res.json({
+        success: false,
+        skipped: true,
+        bbmVerified: '',
+        reason: 'Gambar nota tidak disertakan.',
+      });
+    }
+
+    let base64Data = '';
+    let mimeType = 'image/jpeg';
+
+    if (typeof imageBase64 === 'string' && imageBase64.trim()) {
+      if (imageBase64.length > 15 * 1024 * 1024) {
+        return res.json({
+          success: false,
+          skipped: true,
+          bbmVerified: '',
+          reason: 'Ukuran gambar nota melebihi batas pemeriksaan otomatis.',
+        });
+      }
+      if (imageBase64.startsWith('data:')) {
+        const parts = imageBase64.split(',');
+        const mimeMatch = parts[0].match(/:(.*?);/);
+        if (mimeMatch) mimeType = mimeMatch[1];
+        base64Data = parts[1] || '';
+      } else {
+        base64Data = imageBase64;
+      }
+    } else {
+      try {
+        const fetched = await fetchImageAsBase64(imageUrl || fileId, googleAccessToken);
+        base64Data = fetched.base64;
+        mimeType = fetched.mimeType;
+      } catch (fetchErr: any) {
+        console.warn('[verify-bbm-receipt] Failed to fetch remote receipt image:', fetchErr?.message || fetchErr);
+        return res.json({
+          success: false,
+          skipped: true,
+          bbmVerified: '',
+          reason: 'Gambar nota tidak dapat diakses untuk verifikasi otomatis.',
+        });
+      }
+    }
+
+    if (!base64Data || !mimeType.startsWith('image/')) {
+      return res.json({
+        success: false,
+        skipped: true,
+        bbmVerified: '',
+        reason: 'Format berkas bukan gambar.',
+      });
+    }
+
+    const normalizedVehicleType: BbmVehicleType =
+      vehicleType === 'Mobil' || vehicleType === 'Sepeda Motor' ? vehicleType : '';
+    const parsedNominalInput = Math.round(Number(nominalInput) || 0);
+    const cleanedTanggalInput = typeof tanggalInput === 'string' ? tanggalInput.trim() : '';
+    const cleanedPlatInput = typeof platNomorInput === 'string' ? platNomorInput.trim() : '';
+
+    const prompt = `Anda adalah auditor OCR khusus struk/nota pembelian BBM SPBU di Indonesia (Pertamina, Shell, BP, Vivo, AKR, dll.).
+
+Tugas Anda adalah membaca teks apa adanya secara objektif dan akurat dari foto struk BBM terlampir, lalu mengembalikan JSON terstruktur.
+
+Pedoman penting pembacaan struk SPBU Indonesia:
+1. **nominalNota**: Ambil angka TOTAL BAYAR / TOTAL HARGA / JUMLAH pembayaran BBM (angka bulat Rupiah tanpa pemisah ribuan). Jangan tertukar dengan Harga/Liter, Volume (Liter), Uang Tunai yang diberikan (Cash), atau Kembalian (Change).
+2. **tanggalNota**: Konversi tanggal transaksi pada struk ke format YYYY-MM-DD. Struk SPBU di Indonesia umumnya memakai format DD/MM/YYYY, DD-MM-YYYY, atau DD/MM/YY (hari dulu, lalu bulan). Jangan tertukar dengan jam atau nomor struk.
+3. **jenisBbm**: Baca nama produk BBM (misal Pertalite, Pertamax, Pertamax Turbo, Bio Solar, Solar, Dexlite, Pertamina Dex, Shell Super, V-Power, Revvo, BP 92, dll.).
+4. **platNomorNota**: Baca Nomor Polisi / Plat Nomor kendaraan HANYA JIKA benar-benar tercetak pada struk (umumnya tercetak pada struk BBM Pertalite mobil / MyPertamina, misal "No. Plat: B 1234 XYZ" atau "Nopol: D1234ABC"). Hapus spasi dan simbol. JIKA TIDAK ADA plat nomor tercetak pada struk (misalnya struk sepeda motor atau Pertamax tanpa plat), WAJIB kosongkan "". Jangan pernah mengarang plat nomor dan jangan mengambil nomor SPBU (misal 34.134.xx), nomor pompa/nozzle, nomor shift, atau nomor transaksi sebagai plat nomor.
+5. **confidence**: Berikan skor kejujuran 0–100. Turunkan di bawah 70 jika kertas thermal pudar, terlipat, buram, silau, atau angka sulit dipastikan.`;
+
+    let ai: GoogleGenAI;
+    try {
+      ai = getGenAI();
+    } catch (initErr: any) {
+      console.warn('[verify-bbm-receipt] Gemini client unavailable:', initErr?.message || initErr);
+      return res.json({
+        success: false,
+        skipped: true,
+        bbmVerified: '',
+        reason: 'Layanan AI server belum terkonfigurasi.',
+      });
+    }
+
+    const runExtractionModel = async (modelName: string) => {
+      const modelConfig: Record<string, any> = {
+        responseMimeType: 'application/json',
+        responseSchema: BBM_RECEIPT_EXTRACTION_SCHEMA,
+      };
+      if (modelName === 'gemini-4-hydrogen') {
+        modelConfig.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
+      }
+
+      const response = await ai.models.generateContent({
+        model: modelName,
+        contents: {
+          parts: [
+            {
+              inlineData: {
+                data: base64Data,
+                mimeType: mimeType || 'image/jpeg',
+              },
+            },
+            {
+              text: prompt,
+            },
+          ],
+        },
+        config: modelConfig,
+      });
+
+      const rawText = response?.text || '';
+      if (!rawText) {
+        throw new Error(`Model ${modelName} returned empty text.`);
+      }
+      const parsed = JSON.parse(rawText);
+      return sanitizeExtractedReceiptData(parsed);
+    };
+
+    const verificationInput = {
+      nominalInput: parsedNominalInput,
+      tanggalInput: cleanedTanggalInput,
+      platNomorInput: cleanedPlatInput,
+      vehicleType: normalizedVehicleType,
+      isGenset: Boolean(isGenset),
+    };
+
+    const PRIMARY_MODEL = 'gemini-3.1-flash-lite';
+    const ESCALATION_MODEL = 'gemini-4-hydrogen';
+
+    let finalExtracted = null;
+    let finalEvaluation = null;
+    let modelUsed = PRIMARY_MODEL;
+    let escalated = false;
+
+    // Stage 1: Primary fast/high-quota Flash-Lite
+    try {
+      const primaryExtracted = await runExtractionModel(PRIMARY_MODEL);
+      const primaryEvaluation = evaluateBbmReceiptVerification(primaryExtracted, verificationInput);
+      finalExtracted = primaryExtracted;
+      finalEvaluation = primaryEvaluation;
+
+      // Stage 2: Hybrid escalation to Flash only if low confidence, unreadable, or mismatch detected
+      if (primaryEvaluation.needsEscalation) {
+        try {
+          const escalatedExtracted = await runExtractionModel(ESCALATION_MODEL);
+          const escalatedEvaluation = evaluateBbmReceiptVerification(escalatedExtracted, verificationInput);
+          finalExtracted = escalatedExtracted;
+          finalEvaluation = escalatedEvaluation;
+          modelUsed = ESCALATION_MODEL;
+          escalated = true;
+        } catch (escErr: any) {
+          console.warn(
+            `[verify-bbm-receipt] Escalation to ${ESCALATION_MODEL} failed, keeping ${PRIMARY_MODEL} result:`,
+            String(escErr?.message || escErr).slice(0, 180)
+          );
+        }
+      }
+    } catch (primaryErr: any) {
+      console.warn(
+        `[verify-bbm-receipt] Primary ${PRIMARY_MODEL} failed, falling back to ${ESCALATION_MODEL}:`,
+        String(primaryErr?.message || primaryErr).slice(0, 180)
+      );
+      // Fallback directly to Flash if Flash-Lite failed
+      try {
+        ai = getGenAI(true);
+        const fallbackExtracted = await runExtractionModel(ESCALATION_MODEL);
+        const fallbackEvaluation = evaluateBbmReceiptVerification(fallbackExtracted, verificationInput);
+        finalExtracted = fallbackExtracted;
+        finalEvaluation = fallbackEvaluation;
+        modelUsed = ESCALATION_MODEL;
+        escalated = true;
+      } catch (fallbackErr: any) {
+        console.warn(
+          `[verify-bbm-receipt] Both models failed (non-blocking):`,
+          String(fallbackErr?.message || fallbackErr).slice(0, 180)
+        );
+        return res.json({
+          success: false,
+          skipped: true,
+          bbmVerified: '',
+          reason: 'Layanan AI sedang sibuk sementara.',
+        });
+      }
+    }
+
+    return res.json({
+      success: true,
+      bbmVerified: finalEvaluation.bbmVerified,
+      modelUsed,
+      escalated,
+      extracted: finalExtracted,
+      evaluation: finalEvaluation,
+    });
+  } catch (error: any) {
+    console.warn('[verify-bbm-receipt] Unexpected error (non-blocking):', error?.message || error);
+    return res.json({
+      success: false,
+      skipped: true,
+      bbmVerified: '',
+      reason: 'Pemeriksaan otomatis nota dilewati.',
+    });
+  }
+};
+
+expressApp.post('/api/ai/verify-bbm-receipt', requireFirebaseAuth, handleVerifyBbmReceipt);
+expressApp.post('/ai/verify-bbm-receipt', requireFirebaseAuth, handleVerifyBbmReceipt);
 
 // Catch-all JSON 404 for unknown /api/* routes so they never fall through to Vite/SPA index.html (Status 200 HTML)
 expressApp.use('/api', (req, res) => {

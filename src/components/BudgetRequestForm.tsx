@@ -3,11 +3,21 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useRef, useMemo } from 'react';
+import React, { useState, useRef, useMemo, useEffect } from 'react';
 import { BudgetRequest, RequestStatus, SiteInfo, UsageReportItem, UserProfile, UserActivity, ItemStatus, formatTimestamp, Role } from '../types';
 import { parseNumericValue, generateUniqueUID } from '../lib/googleApi';
-import { sanitizePlatNomor } from '../lib/platNomorUtils';
+import { sanitizePlatNomor, buildKnownPlatIndex } from '../lib/platNomorUtils';
 import { PlatNomorSmartInput } from './PlatNomorSmartInput';
+import { BbmVerificationBanner } from './BbmVerificationBanner';
+import {
+  BbmVehicleType,
+  ExtractedBbmReceiptData,
+  evaluateBbmReceiptVerification,
+} from '../lib/bbmReceiptVerificationLogic';
+import {
+  verifyBbmReceiptOnServer,
+  getFileFingerprint,
+} from '../lib/bbmReceiptVerifier';
 import { FormProgressOverlay } from './FormProgressOverlay';
 import { checkUserMurniSubmissionStatus } from './UserUidMonitoringModal';
 import {
@@ -146,6 +156,129 @@ export const BudgetRequestForm: React.FC<BudgetRequestFormProps> = ({
   const fileInputRef = useRef<HTMLInputElement>(null);
   const cameraInputRef = useRef<HTMLInputElement>(null);
   const itemSectionRef = useRef<HTMLDivElement>(null);
+
+  // Hybrid AI BBM Receipt Verification states for Dana Talangan first item (strictly non-blocking)
+  const [bbmVerifyLoading, setBbmVerifyLoading] = useState(false);
+  const [bbmExtractedCache, setBbmExtractedCache] = useState<{
+    fileKey: string;
+    extracted: ExtractedBbmReceiptData;
+  } | null>(null);
+  const [bbmSkippedReason, setBbmSkippedReason] = useState<string | null>(null);
+  const bbmInFlightRef = useRef<{
+    fileKey: string;
+    promise: Promise<ExtractedBbmReceiptData | null>;
+  } | null>(null);
+
+  const knownPlatIndex = useMemo(
+    () => buildKnownPlatIndex(activities, userEmail),
+    [activities, userEmail]
+  );
+
+  const resolvedItemVehicleType: BbmVehicleType = useMemo(() => {
+    if (isMbpUser && itemBbmMbpType === 'PICKUP') return 'Mobil';
+    const cleaned = sanitizePlatNomor(itemPlatNomorKendaraan);
+    if (!cleaned) return '';
+    const found = knownPlatIndex.get(cleaned);
+    if (found?.vehicleType === 'Mobil' || found?.vehicleType === 'Sepeda Motor') {
+      return found.vehicleType;
+    }
+    return '';
+  }, [isMbpUser, itemBbmMbpType, itemPlatNomorKendaraan, knownPlatIndex]);
+
+  const currentFileKey = getFileFingerprint(selectedFile);
+
+  const bbmEvaluation = useMemo(() => {
+    if (!itemIsBBM || !selectedFile || !bbmExtractedCache || bbmExtractedCache.fileKey !== currentFileKey) {
+      return null;
+    }
+    return evaluateBbmReceiptVerification(bbmExtractedCache.extracted, {
+      nominalInput: parseNumericValue(itemNominal),
+      tanggalInput: itemTanggal,
+      platNomorInput: sanitizePlatNomor(itemPlatNomorKendaraan),
+      vehicleType: resolvedItemVehicleType,
+      isGenset: isMbpUser ? itemBbmMbpType === 'GENSET' : undefined,
+    });
+  }, [
+    itemIsBBM,
+    selectedFile,
+    bbmExtractedCache,
+    currentFileKey,
+    itemNominal,
+    itemTanggal,
+    itemPlatNomorKendaraan,
+    resolvedItemVehicleType,
+    isMbpUser,
+    itemBbmMbpType,
+  ]);
+
+  useEffect(() => {
+    if (!isTalangan || initialRequest || talanganStep !== 2 || !itemIsBBM || !selectedFile) {
+      setBbmVerifyLoading(false);
+      setBbmSkippedReason(null);
+      return;
+    }
+    if (selectedFile.type && !selectedFile.type.startsWith('image/')) {
+      setBbmVerifyLoading(false);
+      setBbmSkippedReason('Format non-gambar');
+      return;
+    }
+
+    const fileKey = getFileFingerprint(selectedFile);
+    if (bbmExtractedCache && bbmExtractedCache.fileKey === fileKey) {
+      setBbmVerifyLoading(false);
+      setBbmSkippedReason(null);
+      return;
+    }
+
+    let cancelled = false;
+    const controller = new AbortController();
+
+    const timer = setTimeout(() => {
+      if (cancelled) return;
+      setBbmVerifyLoading(true);
+      setBbmSkippedReason(null);
+
+      const runPromise: Promise<ExtractedBbmReceiptData | null> = verifyBbmReceiptOnServer(
+        {
+          file: selectedFile,
+          nominalInput: parseNumericValue(itemNominal),
+          tanggalInput: itemTanggal,
+          platNomorInput: sanitizePlatNomor(itemPlatNomorKendaraan),
+          vehicleType: resolvedItemVehicleType,
+          isGenset: isMbpUser ? itemBbmMbpType === 'GENSET' : undefined,
+        },
+        { timeoutMs: 20000, signal: controller.signal }
+      )
+        .then((res) => {
+          if (!cancelled) {
+            if (res.success && res.extracted) {
+              setBbmExtractedCache({ fileKey, extracted: res.extracted });
+              setBbmSkippedReason(null);
+              return res.extracted;
+            }
+            setBbmSkippedReason(res.reason || null);
+          }
+          return res.success && res.extracted ? res.extracted : null;
+        })
+        .catch(() => null)
+        .finally(() => {
+          if (!cancelled) {
+            setBbmVerifyLoading(false);
+          }
+          if (bbmInFlightRef.current?.fileKey === fileKey) {
+            bbmInFlightRef.current = null;
+          }
+        });
+
+      bbmInFlightRef.current = { fileKey, promise: runPromise };
+    }, 300);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [isTalangan, initialRequest, talanganStep, itemIsBBM, selectedFile]);
 
   const isMobileUser = userProfile?.mobile === true ||
     String(userProfile?.mobile).trim().toUpperCase() === 'TRUE' ||
@@ -324,6 +457,53 @@ export const BudgetRequestForm: React.FC<BudgetRequestFormProps> = ({
       };
 
       if (isTalangan && !initialRequest && selectedFile) {
+        const resolvedIsGenset = isMbpUser ? Boolean(itemIsBBM && itemBbmMbpType === 'GENSET') : undefined;
+        let finalBbmVerified = '';
+
+        if (itemIsBBM) {
+          try {
+            const currentEvalInput = {
+              nominalInput: talanganAmount,
+              tanggalInput: itemTanggal,
+              platNomorInput: cleanedItemPlatNomor,
+              vehicleType: resolvedItemVehicleType,
+              isGenset: resolvedIsGenset,
+            };
+            const fileKey = getFileFingerprint(selectedFile);
+
+            if (bbmExtractedCache && bbmExtractedCache.fileKey === fileKey) {
+              finalBbmVerified = evaluateBbmReceiptVerification(
+                bbmExtractedCache.extracted,
+                currentEvalInput
+              ).bbmVerified;
+            } else if (!selectedFile.type || selectedFile.type.startsWith('image/')) {
+              setSubmitStep('Memeriksa kesesuaian nota BBM...');
+              let extracted: ExtractedBbmReceiptData | null = null;
+              if (bbmInFlightRef.current && bbmInFlightRef.current.fileKey === fileKey) {
+                extracted = await bbmInFlightRef.current.promise.catch(() => null);
+              }
+              if (!extracted) {
+                const verifyRes = await verifyBbmReceiptOnServer(
+                  {
+                    file: selectedFile,
+                    ...currentEvalInput,
+                  },
+                  { timeoutMs: 18000 }
+                );
+                if (verifyRes.success && verifyRes.extracted) {
+                  extracted = verifyRes.extracted;
+                }
+              }
+              if (extracted) {
+                finalBbmVerified = evaluateBbmReceiptVerification(extracted, currentEvalInput).bbmVerified;
+              }
+            }
+          } catch (verifyErr) {
+            console.warn('[BudgetRequestForm] Non-blocking BBM receipt verification error:', verifyErr);
+            finalBbmVerified = '';
+          }
+        }
+
         const timestamp = formatTimestamp(new Date());
         firstItem = {
           id: `ITEM-${Date.now()}-${Math.floor(100 + Math.random() * 900)}`,
@@ -341,7 +521,8 @@ export const BudgetRequestForm: React.FC<BudgetRequestFormProps> = ({
           timestamp: timestamp,
           isBBM: itemIsBBM,
           platNomorKendaraan: cleanedItemPlatNomor,
-          isGenset: isMbpUser ? Boolean(itemIsBBM && itemBbmMbpType === 'GENSET') : undefined
+          isGenset: resolvedIsGenset,
+          bbmVerified: itemIsBBM ? finalBbmVerified : ''
         };
       }
 
@@ -982,6 +1163,20 @@ export const BudgetRequestForm: React.FC<BudgetRequestFormProps> = ({
                       <UploadCloud className="w-5 h-5 text-slate-500" />
                       <span className="text-[11px] font-bold">Galeri / File</span>
                     </button>
+                  </div>
+                )}
+
+                {/* Non-blocking Hybrid AI BBM Receipt Verification Status */}
+                {itemIsBBM && selectedFile && (
+                  <div className="pt-2">
+                    <BbmVerificationBanner
+                      isChecking={bbmVerifyLoading}
+                      evaluation={bbmEvaluation}
+                      extracted={bbmExtractedCache?.fileKey === currentFileKey ? bbmExtractedCache.extracted : null}
+                      vehicleType={resolvedItemVehicleType}
+                      isGenset={isMbpUser ? itemBbmMbpType === 'GENSET' : undefined}
+                      skippedReason={bbmSkippedReason}
+                    />
                   </div>
                 )}
               </div>

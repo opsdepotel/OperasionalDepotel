@@ -172,7 +172,7 @@ const LAPORAN_HEADERS = [
   'BuktiUrl', 'BuktiFileId', 'StatusManager', 'ManagerComment',
   'StatusAdmin', 'AdminComment', 'UpdatedAt',
   'Timestamp',
-  'IsBBM', 'PlatNomorKendaraan', 'IsGenset'
+  'IsBBM', 'PlatNomorKendaraan', 'IsGenset', 'BBMVerified'
 ];
 
 const USERS_HEADERS = [
@@ -343,20 +343,22 @@ function mapToBudgetRequest(row: Record<string, any>): BudgetRequest {
 function mapToUsageItem(row: Record<string, any>): UsageReportItem {
   const ts = String(row.Timestamp || row.timestamp || row.UpdatedAt || '');
   const rawNominal = row.Nominal ?? row.nominal ?? row['Nominal (Rp)'] ?? row['Nominal (Rupiah)'] ?? row.Jumlah ?? row.JumlahPengajuan;
+  const hasSheetHeaders = Array.isArray(row._sheetHeaders) && row._sheetHeaders.some((h: any) => String(h || '').trim().length > 0);
+
   const rawIsBbm =
     row.IsBBM ?? row.isBBM ?? row.isBbm ?? row['Is BBM'] ?? row['Pengisian BBM'] ??
-    (Array.isArray(row._rawRow) && row._rawRow.length > 13 ? row._rawRow[13] : '');
+    (!hasSheetHeaders && Array.isArray(row._rawRow) && row._rawRow.length > 13 ? row._rawRow[13] : '');
   const isBbmStr = String(rawIsBbm ?? '').trim().toUpperCase();
   const isBBM = rawIsBbm === true || isBbmStr === 'TRUE' || isBbmStr === 'YA' || isBbmStr === 'YES' || isBbmStr === '1';
 
   const rawPlat =
     row.PlatNomorKendaraan ?? row.platNomorKendaraan ?? row['Plat Nomor Kendaraan'] ?? row.PlatNomor ?? row.platNomor ??
-    (Array.isArray(row._rawRow) && row._rawRow.length > 14 ? row._rawRow[14] : '');
+    (!hasSheetHeaders && Array.isArray(row._rawRow) && row._rawRow.length > 14 ? row._rawRow[14] : '');
   const platNomorKendaraan = String(rawPlat ?? '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
 
   const rawIsGenset =
     row.IsGenset ?? row.isGenset ?? row['Is Genset'] ??
-    (Array.isArray(row._rawRow) && row._rawRow.length > 15 ? row._rawRow[15] : '');
+    (!hasSheetHeaders && Array.isArray(row._rawRow) && row._rawRow.length > 15 ? row._rawRow[15] : '');
   const isGensetStr = String(rawIsGenset ?? '').trim().toUpperCase();
   const isGenset: boolean | undefined =
     rawIsGenset === true || isGensetStr === 'TRUE' || isGensetStr === 'YA' || isGensetStr === 'YES' || isGensetStr === '1'
@@ -364,6 +366,10 @@ function mapToUsageItem(row: Record<string, any>): UsageReportItem {
       : rawIsGenset === false || isGensetStr === 'FALSE' || isGensetStr === 'TIDAK' || isGensetStr === 'NO' || isGensetStr === '0'
         ? false
         : undefined;
+
+  const rawBbmVerified =
+    row.BBMVerified ?? row.bbmVerified ?? row['BBM Verified'] ?? row.VerifikasiBBM ?? row.verifikasiBBM ?? '';
+  const bbmVerified = String(rawBbmVerified ?? '').trim();
 
   return {
     id: String(row.ItemUID || row.itemUid || row.ItemID || row.id || '').trim(),
@@ -381,7 +387,8 @@ function mapToUsageItem(row: Record<string, any>): UsageReportItem {
     timestamp: ts,
     isBBM,
     platNomorKendaraan,
-    isGenset
+    isGenset,
+    bbmVerified
   };
 }
 
@@ -910,7 +917,7 @@ export async function ensureSheetsAndHeaders(token: string, sheetId: string): Pr
     // Set headers only for newly added sheets
     const headerMap: Record<string, { range: string; values: string[][] }> = {
       Pengajuan: { range: 'Pengajuan!A1:Q1', values: [PENGAJUAN_HEADERS] },
-      Laporan: { range: 'Laporan!A1:P1', values: [LAPORAN_HEADERS] },
+      Laporan: { range: 'Laporan!A1:Q1', values: [LAPORAN_HEADERS] },
       Users: { range: 'Users!A1:N1', values: [USERS_HEADERS] },
       Activity: { range: 'Activity!A1:W1', values: [ACTIVITY_HEADERS] },
       ResetDeviceLog: { range: 'ResetDeviceLog!A1:H1', values: [RESET_DEVICE_LOG_HEADERS] },
@@ -2678,6 +2685,111 @@ export async function updateBudgetRequest(token: string, spreadsheetId: string, 
   }
 }
 
+// Convert 0-based column index to A1 column letter (0 -> A, 14 -> O, 16 -> Q, 26 -> AA)
+function colIndexToLetter(index: number): string {
+  let n = Math.max(0, index);
+  let letter = '';
+  while (n >= 0) {
+    letter = String.fromCharCode((n % 26) + 65) + letter;
+    n = Math.floor(n / 26) - 1;
+  }
+  return letter;
+}
+
+const laporanHeadersCache = new Map<string, { headers: string[]; fetchedAt: number }>();
+const LAPORAN_HEADERS_CACHE_TTL_MS = 2 * 60 * 1000;
+
+// Fetch actual Row 1 headers of Laporan sheet so writes always align with the live column order
+// (e.g. if BBMVerified is placed in Column O, P, Q, or elsewhere).
+async function getLiveLaporanHeaders(token: string, spreadsheetId: string): Promise<string[]> {
+  const cached = laporanHeadersCache.get(spreadsheetId);
+  if (cached && Date.now() - cached.fetchedAt < LAPORAN_HEADERS_CACHE_TTL_MS) {
+    return cached.headers;
+  }
+
+  try {
+    const res = await fetch(
+      `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/Laporan!1:1`,
+      { headers: { Authorization: `Bearer ${token}` } }
+    );
+    if (res.ok) {
+      const json = await res.json();
+      const row0: any[] = json?.values?.[0] || [];
+      if (row0.length > 0) {
+        // Trim trailing empty cells while preserving interior positions
+        let lastNonEmpty = row0.length - 1;
+        while (lastNonEmpty >= 0 && !String(row0[lastNonEmpty] ?? '').trim()) {
+          lastNonEmpty--;
+        }
+        if (lastNonEmpty >= 0) {
+          const liveHeaders = row0.slice(0, lastNonEmpty + 1).map((h) => String(h ?? '').trim());
+          laporanHeadersCache.set(spreadsheetId, { headers: liveHeaders, fetchedAt: Date.now() });
+          return liveHeaders;
+        }
+      }
+    }
+  } catch (err) {
+    console.warn('[getLiveLaporanHeaders] Falling back to default LAPORAN_HEADERS:', err);
+  }
+
+  return LAPORAN_HEADERS;
+}
+
+function buildLaporanRowForHeaders(
+  sheetHeaders: string[],
+  item: UsageReportItem,
+  nowTimestamp: string
+): any[] {
+  const cleanPlatNomor = item.isBBM
+    ? String(item.platNomorKendaraan || '').toUpperCase().replace(/[^A-Z0-9]/g, '')
+    : '';
+  const cleanBbmVerified = item.isBBM ? String(item.bbmVerified || '').trim() : '';
+
+  const canonicalValues: Record<string, any> = {
+    itemuid: item.id,
+    itemid: item.id,
+    uid: item.requestId,
+    requestid: item.requestId,
+    requestuid: item.requestId,
+    tanggalpenggunaan: item.tanggalPenggunaan,
+    tanggalnota: item.tanggalPenggunaan,
+    tanggal: item.tanggalPenggunaan,
+    nominal: item.nominal,
+    nominalrp: item.nominal,
+    jumlah: item.nominal,
+    keterangan: item.keterangan,
+    buktiurl: sanitizeBuktiUrlForSheets(item.buktiUrl),
+    drivefileurl: sanitizeBuktiUrlForSheets(item.buktiUrl),
+    urlbukti: sanitizeBuktiUrlForSheets(item.buktiUrl),
+    buktifileid: item.buktiFileId,
+    drivefileid: item.buktiFileId,
+    fileid: item.buktiFileId,
+    statusmanager: item.statusManager,
+    managercomment: item.managerComment,
+    catatanmanager: item.managerComment,
+    statusadmin: item.statusAdmin,
+    admincomment: item.adminComment,
+    catatanadmin: item.adminComment,
+    updatedat: item.updatedAt || nowTimestamp,
+    timestamp: nowTimestamp,
+    createdat: nowTimestamp,
+    isbbm: item.isBBM ? 'TRUE' : 'FALSE',
+    pengisianbbm: item.isBBM ? 'TRUE' : 'FALSE',
+    platnomorkendaraan: cleanPlatNomor,
+    platnomor: cleanPlatNomor,
+    isgenset: item.isGenset === true ? 'TRUE' : item.isGenset === false ? 'FALSE' : '',
+    bbmverified: cleanBbmVerified,
+    verifikasibbm: cleanBbmVerified,
+    bbmverification: cleanBbmVerified,
+  };
+
+  return sheetHeaders.map((header) => {
+    const norm = String(header || '').trim().toLowerCase().replace(/[^a-z0-9]/g, '');
+    if (!norm) return '';
+    return Object.prototype.hasOwnProperty.call(canonicalValues, norm) ? canonicalValues[norm] : '';
+  });
+}
+
 // Create Laporan Item
 export async function createUsageItem(token: string, spreadsheetId: string, item: UsageReportItem): Promise<void> {
   if (token === 'mock_demo_token') {
@@ -2701,28 +2813,8 @@ export async function createUsageItem(token: string, spreadsheetId: string, item
   const nowTimestamp = item.timestamp ? formatTimestamp(item.timestamp) : formatTimestamp(new Date());
   item.timestamp = nowTimestamp;
 
-  const cleanPlatNomor = item.isBBM
-    ? String(item.platNomorKendaraan || '').toUpperCase().replace(/[^A-Z0-9]/g, '')
-    : '';
-
-  const rowData = objectToRow(LAPORAN_HEADERS, {
-    ItemUID: item.id,
-    UID: item.requestId,
-    TanggalPenggunaan: item.tanggalPenggunaan,
-    Nominal: item.nominal,
-    Keterangan: item.keterangan,
-    BuktiUrl: sanitizeBuktiUrlForSheets(item.buktiUrl),
-    BuktiFileId: item.buktiFileId,
-    StatusManager: item.statusManager,
-    ManagerComment: item.managerComment,
-    StatusAdmin: item.statusAdmin,
-    AdminComment: item.adminComment,
-    UpdatedAt: item.updatedAt || nowTimestamp,
-    Timestamp: nowTimestamp,
-    IsBBM: item.isBBM ? 'TRUE' : 'FALSE',
-    PlatNomorKendaraan: cleanPlatNomor,
-    IsGenset: item.isGenset === true ? 'TRUE' : item.isGenset === false ? 'FALSE' : ''
-  });
+  const liveHeaders = await getLiveLaporanHeaders(token, spreadsheetId);
+  const rowData = buildLaporanRowForHeaders(liveHeaders, item, nowTimestamp);
 
   let appendRes = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/Laporan!A1:append?valueInputOption=USER_ENTERED`, {
     method: 'POST',
@@ -2767,15 +2859,18 @@ export async function updateUsageItem(token: string, spreadsheetId: string, item
     return;
   }
 
-  const rowIdx = await findRowIndexFast(
-    token,
-    spreadsheetId,
-    'Laporan',
-    'ItemUID',
-    item.id,
-    ['id', 'item_uid'],
-    'Gagal membaca data laporan untuk update.'
-  );
+  const [rowIdx, liveHeaders] = await Promise.all([
+    findRowIndexFast(
+      token,
+      spreadsheetId,
+      'Laporan',
+      'ItemUID',
+      item.id,
+      ['id', 'item_uid'],
+      'Gagal membaca data laporan untuk update.'
+    ),
+    getLiveLaporanHeaders(token, spreadsheetId)
+  ]);
 
   if (rowIdx === -1) {
     throw new Error(`Data item laporan dengan ItemUID ${item.id} tidak ditemukan.`);
@@ -2785,30 +2880,10 @@ export async function updateUsageItem(token: string, spreadsheetId: string, item
   item.timestamp = nowTimestamp;
 
   const sheetRowIdx = rowIdx + 1;
-  const cleanPlatNomor = item.isBBM
-    ? String(item.platNomorKendaraan || '').toUpperCase().replace(/[^A-Z0-9]/g, '')
-    : '';
+  const rowData = buildLaporanRowForHeaders(liveHeaders, item, nowTimestamp);
+  const endCol = colIndexToLetter(Math.max(0, rowData.length - 1));
 
-  const rowData = objectToRow(LAPORAN_HEADERS, {
-    ItemUID: item.id,
-    UID: item.requestId,
-    TanggalPenggunaan: item.tanggalPenggunaan,
-    Nominal: item.nominal,
-    Keterangan: item.keterangan,
-    BuktiUrl: sanitizeBuktiUrlForSheets(item.buktiUrl),
-    BuktiFileId: item.buktiFileId,
-    StatusManager: item.statusManager,
-    ManagerComment: item.managerComment,
-    StatusAdmin: item.statusAdmin,
-    AdminComment: item.adminComment,
-    UpdatedAt: item.updatedAt || nowTimestamp,
-    Timestamp: nowTimestamp,
-    IsBBM: item.isBBM ? 'TRUE' : 'FALSE',
-    PlatNomorKendaraan: cleanPlatNomor,
-    IsGenset: item.isGenset === true ? 'TRUE' : item.isGenset === false ? 'FALSE' : ''
-  });
-
-  const updateRes = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/Laporan!A${sheetRowIdx}:P${sheetRowIdx}?valueInputOption=USER_ENTERED`, {
+  const updateRes = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/Laporan!A${sheetRowIdx}:${endCol}${sheetRowIdx}?valueInputOption=USER_ENTERED`, {
     method: 'PUT',
     headers: {
       Authorization: `Bearer ${token}`,
@@ -2843,11 +2918,14 @@ export async function batchUpdateUsageItems(
     return;
   }
 
-  // 1. Read Laporan!A:A once to build an exact ItemUID -> 1-based sheet row map
-  const colARes = await fetch(
-    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/Laporan!A:A`,
-    { headers: { Authorization: `Bearer ${token}` } }
-  );
+  // 1. Read Laporan!A:A and live headers once to build exact row map and column order
+  const [colARes, liveHeaders] = await Promise.all([
+    fetch(
+      `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/Laporan!A:A`,
+      { headers: { Authorization: `Bearer ${token}` } }
+    ),
+    getLiveLaporanHeaders(token, spreadsheetId)
+  ]);
   if (colARes.status === 401) {
     throw new Error('[HTTP 401] Request had invalid authentication credentials.');
   }
@@ -2868,6 +2946,7 @@ export async function batchUpdateUsageItems(
 
   const batchData: Array<{ range: string; values: any[][] }> = [];
   const unmatchedItems: UsageReportItem[] = [];
+  const endCol = colIndexToLetter(Math.max(0, liveHeaders.length - 1));
 
   for (const item of items) {
     const foundRowIdx = rowIndexMap.get(String(item.id || '').trim().toLowerCase());
@@ -2880,31 +2959,10 @@ export async function batchUpdateUsageItems(
     item.timestamp = nowTimestamp;
 
     const sheetRowIdx = foundRowIdx + 1;
-    const cleanPlatNomor = item.isBBM
-      ? String(item.platNomorKendaraan || '').toUpperCase().replace(/[^A-Z0-9]/g, '')
-      : '';
-
-    const rowData = objectToRow(LAPORAN_HEADERS, {
-      ItemUID: item.id,
-      UID: item.requestId,
-      TanggalPenggunaan: item.tanggalPenggunaan,
-      Nominal: item.nominal,
-      Keterangan: item.keterangan,
-      BuktiUrl: sanitizeBuktiUrlForSheets(item.buktiUrl),
-      BuktiFileId: item.buktiFileId,
-      StatusManager: item.statusManager,
-      ManagerComment: item.managerComment,
-      StatusAdmin: item.statusAdmin,
-      AdminComment: item.adminComment,
-      UpdatedAt: item.updatedAt || nowTimestamp,
-      Timestamp: nowTimestamp,
-      IsBBM: item.isBBM ? 'TRUE' : 'FALSE',
-      PlatNomorKendaraan: cleanPlatNomor,
-      IsGenset: item.isGenset === true ? 'TRUE' : item.isGenset === false ? 'FALSE' : ''
-    });
+    const rowData = buildLaporanRowForHeaders(liveHeaders, item, nowTimestamp);
 
     batchData.push({
-      range: `Laporan!A${sheetRowIdx}:P${sheetRowIdx}`,
+      range: `Laporan!A${sheetRowIdx}:${endCol}${sheetRowIdx}`,
       values: [rowData]
     });
   }

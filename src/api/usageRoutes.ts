@@ -36,7 +36,8 @@ const LAPORAN_HEADERS = [
   'timestamp',
   'isbbm',
   'platnomorkendaraan',
-  'isgenset'
+  'isgenset',
+  'bbmverified'
 ];
 
 function parseNumericServer(val: any): number {
@@ -85,7 +86,10 @@ function getColCell(row: any[], colMap: Map<string, number>, keys: string[], fal
       return row[idx];
     }
   }
-  return fallbackIdx < row.length ? row[fallbackIdx] : '';
+  if (colMap.size === 0 && fallbackIdx >= 0 && fallbackIdx < row.length) {
+    return row[fallbackIdx];
+  }
+  return '';
 }
 
 function mapRowToUsageItem(row: any[], colMap: Map<string, number>): UsageReportItem | null {
@@ -140,6 +144,10 @@ function mapRowToUsageItem(row: any[], colMap: Map<string, number>): UsageReport
         ? false
         : undefined;
 
+  const bbmVerified = String(
+    getColCell(row, colMap, ['bbmverified', 'verifikasibbm', 'bbmverification'], -1) || ''
+  ).trim();
+
   const updatedAt = String(getColCell(row, colMap, ['updatedat'], 11) || '').trim();
   const timestamp = String(getColCell(row, colMap, ['timestamp', 'createdat'], 12) || updatedAt).trim();
 
@@ -159,7 +167,8 @@ function mapRowToUsageItem(row: any[], colMap: Map<string, number>): UsageReport
     timestamp: timestamp || updatedAt,
     isBBM,
     platNomorKendaraan,
-    isGenset
+    isGenset,
+    bbmVerified
   };
 }
 
