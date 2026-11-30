@@ -497,7 +497,7 @@ export const BudgetRequestForm: React.FC<BudgetRequestFormProps> = ({
                 bbmExtractedCache.extracted,
                 currentEvalInput
               ).bbmVerified;
-            } else if (!selectedFile.type || selectedFile.type.startsWith('image/')) {
+            } else {
               setSubmitStep('Memeriksa kesesuaian nota BBM...');
               let extracted: ExtractedBbmReceiptData | null = null;
               if (bbmInFlightRef.current && bbmInFlightRef.current.fileKey === fileKey) {
@@ -513,6 +513,8 @@ export const BudgetRequestForm: React.FC<BudgetRequestFormProps> = ({
                 );
                 if (verifyRes.success && verifyRes.extracted) {
                   extracted = verifyRes.extracted;
+                } else if (verifyRes.success && verifyRes.bbmVerified) {
+                  finalBbmVerified = verifyRes.bbmVerified;
                 }
               }
               if (extracted) {

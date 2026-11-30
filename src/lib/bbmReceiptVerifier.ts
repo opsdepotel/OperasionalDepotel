@@ -115,25 +115,22 @@ export async function verifyBbmReceiptOnServer(
 
     let imageBase64: string | undefined;
     if (params.file) {
-      // Skip non-image files (e.g. PDF) gracefully
-      if (params.file.type && !params.file.type.startsWith('image/')) {
+      // Skip explicit PDF files if no Drive fallback is available
+      const isPdf = params.file.type === 'application/pdf';
+      if (!isPdf && (!params.file.type || params.file.type.startsWith('image/'))) {
+        const compressed = await compressReceiptFileToBase64(params.file);
+        if (compressed) {
+          imageBase64 = compressed;
+        }
+      }
+      if (!imageBase64 && !params.imageUrl && !params.fileId) {
         return {
           success: false,
           skipped: true,
           bbmVerified: '',
-          reason: 'Format non-gambar dilewati',
+          reason: isPdf ? 'Format non-gambar dilewati' : 'Gagal membaca gambar nota',
         };
       }
-      const compressed = await compressReceiptFileToBase64(params.file);
-      if (!compressed) {
-        return {
-          success: false,
-          skipped: true,
-          bbmVerified: '',
-          reason: 'Gagal membaca gambar nota',
-        };
-      }
-      imageBase64 = compressed;
     } else if (!params.imageUrl && !params.fileId) {
       return {
         success: false,

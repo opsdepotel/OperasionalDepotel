@@ -716,7 +716,7 @@ export const UsageReportForm: React.FC<UsageReportFormProps> = ({
               bbmExtractedCache.extracted,
               currentEvalInput
             ).bbmVerified;
-          } else if (selectedFile && (!selectedFile.type || selectedFile.type.startsWith('image/'))) {
+          } else if (selectedFile) {
             setSavingStep('Memeriksa kesesuaian nota BBM...');
             let extracted: ExtractedBbmReceiptData | null = null;
             if (bbmInFlightRef.current && bbmInFlightRef.current.fileKey === fileKey) {
@@ -726,12 +726,17 @@ export const UsageReportForm: React.FC<UsageReportFormProps> = ({
               const verifyRes = await verifyBbmReceiptOnServer(
                 {
                   file: selectedFile,
+                  fileId: finalBuktiFileId || undefined,
+                  imageUrl: finalBuktiUrl || undefined,
+                  googleAccessToken: googleToken || undefined,
                   ...currentEvalInput,
                 },
                 { timeoutMs: 18000 }
               );
               if (verifyRes.success && verifyRes.extracted) {
                 extracted = verifyRes.extracted;
+              } else if (verifyRes.success && verifyRes.bbmVerified) {
+                finalBbmVerified = verifyRes.bbmVerified;
               }
             }
             if (extracted) {

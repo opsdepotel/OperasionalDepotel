@@ -887,12 +887,15 @@ Pedoman penting pembacaan struk SPBU Indonesia:
       });
     }
 
+    const PRIMARY_MODEL = 'gemini-3-flash-preview';
+    const ESCALATION_MODEL = 'gemini-2.5-flash';
+
     const runExtractionModel = async (modelName: string) => {
       const modelConfig: Record<string, any> = {
         responseMimeType: 'application/json',
         responseSchema: BBM_RECEIPT_EXTRACTION_SCHEMA,
       };
-      if (modelName === 'gemini-4-hydrogen') {
+      if (modelName === 'gemini-3-flash-preview') {
         modelConfig.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
       }
 
@@ -930,9 +933,6 @@ Pedoman penting pembacaan struk SPBU Indonesia:
       isGenset: typeof isGenset === 'boolean' ? isGenset : undefined,
       isMbpUser: Boolean(isMbpUser),
     };
-
-    const PRIMARY_MODEL = 'gemini-3.1-flash-lite';
-    const ESCALATION_MODEL = 'gemini-4-hydrogen';
 
     let finalExtracted = null;
     let finalEvaluation = null;

@@ -368,7 +368,8 @@ function mapToUsageItem(row: Record<string, any>): UsageReportItem {
         : undefined;
 
   const rawBbmVerified =
-    row.BBMVerified ?? row.bbmVerified ?? row['BBM Verified'] ?? row.VerifikasiBBM ?? row.verifikasiBBM ?? '';
+    row.BBMVerified ?? row.bbmVerified ?? row['BBM Verified'] ?? row.VerifikasiBBM ?? row.verifikasiBBM ??
+    (!hasSheetHeaders && Array.isArray(row._rawRow) && row._rawRow.length > 16 ? row._rawRow[16] : '');
   const bbmVerified = String(rawBbmVerified ?? '').trim();
 
   return {
@@ -863,6 +864,127 @@ function formatA1SheetRange(sheetTitle: string): string {
   return `'${clean.replace(/'/g, "''")}'`;
 }
 
+/**
+ * Resolves the actual history sheet title ('ItemReviewHistory' vs 'ApprovalHistory')
+ * using cached spreadsheet metadata so we never fire a failing HTTP 400 probe to a non-existent tab.
+ */
+async function resolveHistorySheetTitle(
+  token: string,
+  spreadsheetId: string
+): Promise<string> {
+  try {
+    const titles = await resolveSpreadsheetSheetTitles(token, spreadsheetId, false);
+    if (titles && titles.length > 0) {
+      const normalize = (t: string) => t.trim().toLowerCase().replace(/[\s_-]/g, '');
+      const exactPrimary = titles.find(t => normalize(t) === 'itemreviewhistory');
+      if (exactPrimary) return exactPrimary;
+      const legacyFallback = titles.find(t => normalize(t) === 'approvalhistory');
+      if (legacyFallback) return legacyFallback;
+    }
+  } catch {
+    // Fallback to default
+  }
+  return 'ItemReviewHistory';
+}
+
+/**
+ * Expands a sheet's column grid count if an older sheet tab has fewer columns than required.
+ */
+async function expandSheetGridColumnsIfNeeded(
+  token: string,
+  spreadsheetId: string,
+  sheetTitle: string,
+  minColumns: number
+): Promise<boolean> {
+  try {
+    const metaRes = await fetch(
+      `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}?fields=sheets(properties(sheetId,title,gridProperties.columnCount))`,
+      { headers: { Authorization: `Bearer ${token}` } }
+    );
+    if (!metaRes.ok) return false;
+    const meta = await metaRes.json().catch(() => null);
+    const sheets: any[] = Array.isArray(meta?.sheets) ? meta.sheets : [];
+    const targetNorm = sheetTitle.trim().toLowerCase();
+    const matched = sheets.find(
+      s => String(s?.properties?.title || '').trim().toLowerCase() === targetNorm
+    );
+    if (!matched || typeof matched.properties?.sheetId !== 'number') return false;
+
+    const currentCols = Number(matched.properties?.gridProperties?.columnCount || 0);
+    const neededToAppend = minColumns - currentCols;
+    if (neededToAppend <= 0) return true;
+
+    const batchRes = await fetch(
+      `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}:batchUpdate`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          requests: [
+            {
+              appendDimension: {
+                sheetId: matched.properties.sheetId,
+                dimension: 'COLUMNS',
+                length: neededToAppend
+              }
+            }
+          ]
+        })
+      }
+    );
+    return batchRes.ok;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Executes a PUT values update on a whole row (`Sheet!row:row` or `Sheet!1:1`) so we never specify
+ * an explicit end-column letter that could exceed the sheet's grid column count (`HTTP 400`).
+ * If the sheet grid itself has fewer columns than `rowValues.length`, automatically expands the grid once and retries.
+ */
+async function putSheetRowSafe(
+  token: string,
+  spreadsheetId: string,
+  sheetTitle: string,
+  rowNumber: number,
+  rowValues: any[],
+  valueInputOption: 'USER_ENTERED' | 'RAW' = 'USER_ENTERED'
+): Promise<Response> {
+  const formattedSheet = formatA1SheetRange(sheetTitle);
+  const range = `${formattedSheet}!${rowNumber}:${rowNumber}`;
+  const url = `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodeURIComponent(range)}?valueInputOption=${valueInputOption}`;
+
+  const doPut = () =>
+    fetch(url, {
+      method: 'PUT',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({
+        values: [rowValues]
+      })
+    });
+
+  let res = await doPut();
+  if (res.status === 400 && rowValues.length > 0) {
+    const expanded = await expandSheetGridColumnsIfNeeded(
+      token,
+      spreadsheetId,
+      sheetTitle,
+      rowValues.length
+    );
+    if (expanded) {
+      res = await doPut();
+    }
+  }
+  return res;
+}
+
 // Helper to ensure sheets exist and set headers/seeds
 export async function ensureSheetsAndHeaders(token: string, sheetId: string): Promise<void> {
   try {
@@ -914,16 +1036,16 @@ export async function ensureSheetsAndHeaders(token: string, sheetId: string): Pr
       throw new Error(`Gagal membuat tabel baru di spreadsheet: ${updateRes.statusText}`);
     }
 
-    // Set headers only for newly added sheets
+    // Set headers only for newly added sheets (using unbounded row 1 range !1:1 to avoid grid limit HTTP 400)
     const headerMap: Record<string, { range: string; values: string[][] }> = {
-      Pengajuan: { range: 'Pengajuan!A1:Q1', values: [PENGAJUAN_HEADERS] },
-      Laporan: { range: 'Laporan!A1:Q1', values: [LAPORAN_HEADERS] },
-      Users: { range: 'Users!A1:N1', values: [USERS_HEADERS] },
-      Activity: { range: 'Activity!A1:W1', values: [ACTIVITY_HEADERS] },
-      ResetDeviceLog: { range: 'ResetDeviceLog!A1:H1', values: [RESET_DEVICE_LOG_HEADERS] },
-      ItemReviewHistory: { range: 'ItemReviewHistory!A1:O1', values: [ITEM_REVIEW_HISTORY_HEADERS] },
+      Pengajuan: { range: 'Pengajuan!1:1', values: [PENGAJUAN_HEADERS] },
+      Laporan: { range: 'Laporan!1:1', values: [LAPORAN_HEADERS] },
+      Users: { range: 'Users!1:1', values: [USERS_HEADERS] },
+      Activity: { range: 'Activity!1:1', values: [ACTIVITY_HEADERS] },
+      ResetDeviceLog: { range: 'ResetDeviceLog!1:1', values: [RESET_DEVICE_LOG_HEADERS] },
+      ItemReviewHistory: { range: 'ItemReviewHistory!1:1', values: [ITEM_REVIEW_HISTORY_HEADERS] },
       [DEVICE_PERMISSIONS_LOG_SHEET]: {
-        range: `${DEVICE_PERMISSIONS_LOG_SHEET}!A1:M1`,
+        range: `${DEVICE_PERMISSIONS_LOG_SHEET}!1:1`,
         values: [DEVICE_PERMISSIONS_LOG_HEADERS]
       }
     };
@@ -1440,14 +1562,7 @@ export async function fetchBudgetRequests(token: string, spreadsheetId: string):
     if (firstRow.length > 0) {
       const hasAdminActionTime = firstRow.some((col: any) => String(col).toLowerCase().includes('adminactiontime') || String(col).toLowerCase().includes('admin action time'));
       if (!hasAdminActionTime || firstRow.length < PENGAJUAN_HEADERS.length) {
-        await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/Pengajuan!A1:Q1?valueInputOption=USER_ENTERED`, {
-          method: 'PUT',
-          headers: {
-            Authorization: `Bearer ${token}`,
-            'Content-Type': 'application/json'
-          },
-          body: JSON.stringify({ values: [PENGAJUAN_HEADERS] })
-        });
+        await putSheetRowSafe(token, spreadsheetId, 'Pengajuan', 1, PENGAJUAN_HEADERS);
       }
     }
   } catch (hdrErr) {
@@ -1590,19 +1705,15 @@ export async function fetchItemReviewHistories(token: string, spreadsheetId: str
   if (token === 'mock_demo_token') {
     return getMockData<ItemReviewHistory[]>('mock_db_item_review_history', []);
   }
-  let res = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/ItemReviewHistory`, {
+  const sheetTitle = await resolveHistorySheetTitle(token, spreadsheetId);
+  const formattedRange = encodeURIComponent(formatA1SheetRange(sheetTitle));
+  const res = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${formattedRange}`, {
     headers: { Authorization: `Bearer ${token}` }
   });
   if (res.status === 401) {
     throw new Error('[HTTP 401] Request had invalid authentication credentials.');
   }
-  if (!res.ok) {
-    // Try ApprovalHistory as sheet name fallback
-    res = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/ApprovalHistory`, {
-      headers: { Authorization: `Bearer ${token}` }
-    });
-    if (!res.ok) return [];
-  }
+  if (!res.ok) return [];
   const data = await res.json();
   return parseSheetRows<ItemReviewHistory>(ITEM_REVIEW_HISTORY_HEADERS, data.values, mapToItemReviewHistory);
 }
@@ -2669,16 +2780,13 @@ export async function updateBudgetRequest(token: string, spreadsheetId: string, 
     Timestamp: nowTimestamp
   });
 
-  const updateRes = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/Pengajuan!A${sheetRowIdx}:Q${sheetRowIdx}?valueInputOption=USER_ENTERED`, {
-    method: 'PUT',
-    headers: {
-      Authorization: `Bearer ${token}`,
-      'Content-Type': 'application/json'
-    },
-    body: JSON.stringify({
-      values: [rowData]
-    })
-  });
+  const updateRes = await putSheetRowSafe(
+    token,
+    spreadsheetId,
+    'Pengajuan',
+    sheetRowIdx,
+    rowData
+  );
 
   if (!updateRes.ok) {
     throw new Error(`Gagal mengupdate pengajuan: ${await updateRes.text()}`);
@@ -2700,7 +2808,8 @@ const laporanHeadersCache = new Map<string, { headers: string[]; fetchedAt: numb
 const LAPORAN_HEADERS_CACHE_TTL_MS = 2 * 60 * 1000;
 
 // Fetch actual Row 1 headers of Laporan sheet so writes always align with the live column order
-// (e.g. if BBMVerified is placed in Column O, P, Q, or elsewhere).
+// (e.g. if BBMVerified is placed in Column O, P, Q, or elsewhere), and auto-append any missing
+// canonical headers (such as IsBBM, PlatNomorKendaraan, IsGenset, BBMVerified) to Row 1 so values are never dropped.
 async function getLiveLaporanHeaders(token: string, spreadsheetId: string): Promise<string[]> {
   const cached = laporanHeadersCache.get(spreadsheetId);
   if (cached && Date.now() - cached.fetchedAt < LAPORAN_HEADERS_CACHE_TTL_MS) {
@@ -2723,6 +2832,33 @@ async function getLiveLaporanHeaders(token: string, spreadsheetId: string): Prom
         }
         if (lastNonEmpty >= 0) {
           const liveHeaders = row0.slice(0, lastNonEmpty + 1).map((h) => String(h ?? '').trim());
+          const normalizeHeader = (h: string) => String(h || '').trim().toLowerCase().replace(/[^a-z0-9]/g, '');
+          const existingNormSet = new Set(liveHeaders.map(normalizeHeader));
+
+          // Check for any missing required headers from LAPORAN_HEADERS (especially IsBBM, PlatNomorKendaraan, IsGenset, BBMVerified)
+          let headersUpdated = false;
+          for (const reqHeader of LAPORAN_HEADERS) {
+            const reqNorm = normalizeHeader(reqHeader);
+            const hasAlias =
+              existingNormSet.has(reqNorm) ||
+              (reqNorm === 'bbmverified' && (existingNormSet.has('verifikasibbm') || existingNormSet.has('bbmverification'))) ||
+              (reqNorm === 'platnomorkendaraan' && existingNormSet.has('platnomor')) ||
+              (reqNorm === 'isbbm' && existingNormSet.has('pengisianbbm'));
+            if (!hasAlias) {
+              liveHeaders.push(reqHeader);
+              existingNormSet.add(reqNorm);
+              headersUpdated = true;
+            }
+          }
+
+          if (headersUpdated) {
+            try {
+              await putSheetRowSafe(token, spreadsheetId, 'Laporan', 1, liveHeaders);
+            } catch (hdrUpdateErr) {
+              console.warn('[getLiveLaporanHeaders] Could not auto-append missing Laporan headers to Row 1:', hdrUpdateErr);
+            }
+          }
+
           laporanHeadersCache.set(spreadsheetId, { headers: liveHeaders, fetchedAt: Date.now() });
           return liveHeaders;
         }
@@ -2881,18 +3017,14 @@ export async function updateUsageItem(token: string, spreadsheetId: string, item
 
   const sheetRowIdx = rowIdx + 1;
   const rowData = buildLaporanRowForHeaders(liveHeaders, item, nowTimestamp);
-  const endCol = colIndexToLetter(Math.max(0, rowData.length - 1));
 
-  const updateRes = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/Laporan!A${sheetRowIdx}:${endCol}${sheetRowIdx}?valueInputOption=USER_ENTERED`, {
-    method: 'PUT',
-    headers: {
-      Authorization: `Bearer ${token}`,
-      'Content-Type': 'application/json'
-    },
-    body: JSON.stringify({
-      values: [rowData]
-    })
-  });
+  const updateRes = await putSheetRowSafe(
+    token,
+    spreadsheetId,
+    'Laporan',
+    sheetRowIdx,
+    rowData
+  );
 
   if (!updateRes.ok) {
     throw new Error('Gagal mengupdate item laporan.');
@@ -2946,7 +3078,6 @@ export async function batchUpdateUsageItems(
 
   const batchData: Array<{ range: string; values: any[][] }> = [];
   const unmatchedItems: UsageReportItem[] = [];
-  const endCol = colIndexToLetter(Math.max(0, liveHeaders.length - 1));
 
   for (const item of items) {
     const foundRowIdx = rowIndexMap.get(String(item.id || '').trim().toLowerCase());
@@ -2962,27 +3093,41 @@ export async function batchUpdateUsageItems(
     const rowData = buildLaporanRowForHeaders(liveHeaders, item, nowTimestamp);
 
     batchData.push({
-      range: `Laporan!A${sheetRowIdx}:${endCol}${sheetRowIdx}`,
+      range: `Laporan!${sheetRowIdx}:${sheetRowIdx}`,
       values: [rowData]
     });
   }
 
   // 2. Commit all matched rows atomically in 1 batchUpdate call
   if (batchData.length > 0) {
-    const batchRes = await fetch(
-      `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values:batchUpdate`,
-      {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${token}`,
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify({
-          valueInputOption: 'USER_ENTERED',
-          data: batchData
-        })
+    const doBatchUpdate = () =>
+      fetch(
+        `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values:batchUpdate`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify({
+            valueInputOption: 'USER_ENTERED',
+            data: batchData
+          })
+        }
+      );
+
+    let batchRes = await doBatchUpdate();
+    if (batchRes.status === 400 && liveHeaders.length > 0) {
+      const expanded = await expandSheetGridColumnsIfNeeded(
+        token,
+        spreadsheetId,
+        'Laporan',
+        liveHeaders.length
+      );
+      if (expanded) {
+        batchRes = await doBatchUpdate();
       }
-    );
+    }
 
     if (!batchRes.ok) {
       throw new Error('Gagal menyimpan batch update item laporan ke Google Sheets.');
@@ -3203,14 +3348,7 @@ export async function updateUserActivity(token: string, spreadsheetId: string, a
           (h: any) => String(h).trim().toLowerCase().replace(/\s+/g, '') === 'backupverified'
         );
         if (!hasVerdictHeader || !hasBackupVerifiedHeader || existingHeaders.length < ACTIVITY_HEADERS.length) {
-          await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/Activity!A1:W1?valueInputOption=USER_ENTERED`, {
-            method: 'PUT',
-            headers: {
-              Authorization: `Bearer ${token}`,
-              'Content-Type': 'application/json'
-            },
-            body: JSON.stringify({ values: [ACTIVITY_HEADERS] })
-          });
+          await putSheetRowSafe(token, spreadsheetId, 'Activity', 1, ACTIVITY_HEADERS);
         }
         try {
           sessionStorage.setItem(activityHeaderSessionKey, 'true');
@@ -3265,16 +3403,13 @@ export async function updateUserActivity(token: string, spreadsheetId: string, a
     BackupVerified: activity.backupVerified === true ? 'TRUE' : activity.backupVerified === false ? 'FALSE' : ''
   });
 
-  const updateRes = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/Activity!A${sheetRowIdx}:W${sheetRowIdx}?valueInputOption=USER_ENTERED`, {
-    method: 'PUT',
-    headers: {
-      Authorization: `Bearer ${token}`,
-      'Content-Type': 'application/json'
-    },
-    body: JSON.stringify({
-      values: [rowData]
-    })
-  });
+  const updateRes = await putSheetRowSafe(
+    token,
+    spreadsheetId,
+    'Activity',
+    sheetRowIdx,
+    rowData
+  );
 
   if (updateRes.status === 401) {
     throw new Error('[HTTP 401] Request had invalid authentication credentials.');
@@ -3369,7 +3504,9 @@ export async function createBatchItemReviewHistories(token: string, spreadsheetI
     BuktiUrl: sanitizeBuktiUrlForSheets(log.buktiUrl)
   }));
 
-  let appendRes = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/ItemReviewHistory!A1:append?valueInputOption=USER_ENTERED`, {
+  const historySheetTitle = await resolveHistorySheetTitle(token, spreadsheetId);
+  const formattedHistoryRange = encodeURIComponent(`${formatA1SheetRange(historySheetTitle)}!A1`);
+  const appendRes = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${formattedHistoryRange}:append?valueInputOption=USER_ENTERED`, {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${token}`,
@@ -3382,20 +3519,6 @@ export async function createBatchItemReviewHistories(token: string, spreadsheetI
 
   if (appendRes.status === 401) {
     throw new Error('[HTTP 401] Request had invalid authentication credentials.');
-  }
-
-  if (!appendRes.ok) {
-    // Try ApprovalHistory fallback
-    appendRes = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/ApprovalHistory!A1:append?valueInputOption=USER_ENTERED`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${token}`,
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify({
-        values: rowsData
-      })
-    });
   }
 
   if (!appendRes.ok) {
@@ -3441,8 +3564,9 @@ export async function purgeOrphanItemReviewHistories(
     return { purgedCount: 0, remainingCount: currentHistories.length };
   }
 
-  // Clear range ItemReviewHistory!A2:O (matches exact 15 columns without exceeding grid limits)
-  const clearRes = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/ItemReviewHistory!A2:O:clear`, {
+  const historySheetTitle = await resolveHistorySheetTitle(token, spreadsheetId);
+  const clearRange = encodeURIComponent(`${formatA1SheetRange(historySheetTitle)}!A2:O`);
+  const clearRes = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${clearRange}:clear`, {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${token}`,
@@ -3452,7 +3576,7 @@ export async function purgeOrphanItemReviewHistories(
 
   if (!clearRes.ok) {
     const txt = await clearRes.text();
-    throw new Error(`Gagal mengosongkan tabel ItemReviewHistory saat pembersihan orphan data: ${txt}`);
+    throw new Error(`Gagal mengosongkan tabel ${historySheetTitle} saat pembersihan orphan data: ${txt}`);
   }
 
   // Re-insert valid histories if any remain
@@ -3492,9 +3616,9 @@ export async function saveUserProfile(token: string, spreadsheetId: string, prof
     return;
   }
 
-  // Read Users!A1:N once to obtain both existing row index, push subscriptions, and preserved password cell
+  // Read Users (unbounded tab name so it never fails with HTTP 400 if column count < 14)
   const usersRes = await fetch(
-    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/Users!A1:N`,
+    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/Users`,
     {
       cache: 'no-store',
       headers: { Authorization: `Bearer ${token}` }
@@ -3539,16 +3663,7 @@ export async function saveUserProfile(token: string, spreadsheetId: string, prof
   if (existingIdx !== -1) {
     // Row is at existingIdx + 2 (since header is row 1, and index is 0-based index of slice(1))
     const sheetRowIdx = existingIdx + 2;
-    await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/Users!A${sheetRowIdx}:N${sheetRowIdx}?valueInputOption=USER_ENTERED`, {
-      method: 'PUT',
-      headers: {
-        Authorization: `Bearer ${token}`,
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify({
-        values: [rowData]
-      })
-    });
+    await putSheetRowSafe(token, spreadsheetId, 'Users', sheetRowIdx, rowData);
   } else {
     // Append
     await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/Users!A1:append?valueInputOption=USER_ENTERED`, {
@@ -3631,17 +3746,26 @@ export async function saveUserPushSubscriptionToSheet(
 
     const subString = JSON.stringify(subsList);
 
-    // Write to Column N (PushSubscriptions)
-    const res = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/Users!N${sheetRowIdx}?valueInputOption=USER_ENTERED`, {
-      method: 'PUT',
-      headers: {
-        Authorization: `Bearer ${token}`,
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify({
-        values: [[subString]]
-      })
-    });
+    // Write to Column N (PushSubscriptions) with automatic grid expansion if Users sheet has < 14 columns
+    const doPutColN = () =>
+      fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/Users!N${sheetRowIdx}?valueInputOption=USER_ENTERED`, {
+        method: 'PUT',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          values: [[subString]]
+        })
+      });
+
+    let res = await doPutColN();
+    if (res.status === 400) {
+      const expanded = await expandSheetGridColumnsIfNeeded(token, spreadsheetId, 'Users', 14);
+      if (expanded) {
+        res = await doPutColN();
+      }
+    }
 
     if (!res.ok) {
       console.warn('[PushToSheets] Failed to write to Column N:', res.status, res.statusText);
@@ -3744,31 +3868,25 @@ export async function fetchSites(token: string, spreadsheetId: string): Promise<
   }
 
   try {
-    // 1. Lightly fetch all spreadsheet sheet titles to find matches case-insensitively
-    const metaRes = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}?fields=sheets.properties.title`, {
-      headers: { Authorization: `Bearer ${token}` }
-    });
-    
-    if (metaRes.status === 401) {
-      throw new Error('[HTTP 401] Request had invalid authentication credentials.');
-    }
+    // 1. Lightly resolve spreadsheet sheet titles using cached metadata
+    const titles = await resolveSpreadsheetSheetTitles(token, spreadsheetId, false);
 
     let resolvedTitle = 'SiteID'; // default fallback
-    if (metaRes.ok) {
-      const meta = await metaRes.json();
-      const titles: string[] = meta.sheets ? meta.sheets.map((s: any) => s.properties.title) : [];
-      
+    if (titles && titles.length > 0) {
       const found = titles.find(t => {
         const clean = t.trim().toLowerCase().replace(/[\s_-]/g, '');
         return clean === 'siteid' || clean === 'site';
       });
       if (found) {
         resolvedTitle = found;
+      } else {
+        // Neither SiteID nor Site exists on this spreadsheet — return cached sites without firing a 400 request
+        return [];
       }
     }
 
     // 2. Fetch all sheet values
-    const res = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodeURIComponent(resolvedTitle)}`, {
+    const res = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodeURIComponent(formatA1SheetRange(resolvedTitle))}`, {
       headers: { Authorization: `Bearer ${token}` }
     });
     
@@ -3828,18 +3946,8 @@ async function ensureDevicePermissionsLogSheet(
   }
 
   try {
-    const metaRes = await fetch(
-      `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}?fields=sheets.properties.title`,
-      {
-        headers: { Authorization: `Bearer ${token}` }
-      }
-    );
-    if (!metaRes.ok) return { ready: false, createdNow: false };
-
-    const meta = await metaRes.json().catch(() => null);
-    const titles: string[] = Array.isArray(meta?.sheets)
-      ? meta.sheets.map((s: any) => String(s?.properties?.title || ''))
-      : [];
+    const titles = await resolveSpreadsheetSheetTitles(token, spreadsheetId, false);
+    if (!titles) return { ready: false, createdNow: false };
 
     let createdNow = false;
     if (!titles.includes(DEVICE_PERMISSIONS_LOG_SHEET)) {
@@ -3867,18 +3975,14 @@ async function ensureDevicePermissionsLogSheet(
         createdNow = true;
       }
 
-      await fetch(
-        `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodeURIComponent(`${DEVICE_PERMISSIONS_LOG_SHEET}!A1:M1`)}?valueInputOption=RAW`,
-        {
-          method: 'PUT',
-          headers: {
-            Authorization: `Bearer ${token}`,
-            'Content-Type': 'application/json'
-          },
-          body: JSON.stringify({
-            values: [DEVICE_PERMISSIONS_LOG_HEADERS]
-          })
-        }
+      cacheSpreadsheetSheetTitles(spreadsheetId, [...titles, DEVICE_PERMISSIONS_LOG_SHEET]);
+      await putSheetRowSafe(
+        token,
+        spreadsheetId,
+        DEVICE_PERMISSIONS_LOG_SHEET,
+        1,
+        DEVICE_PERMISSIONS_LOG_HEADERS,
+        'RAW'
       );
     }
 
@@ -3895,8 +3999,8 @@ async function fetchLatestDevicePermissionSignatureForUser(
   normalizedEmail: string
 ): Promise<{ signature: string | null; failed: boolean }> {
   try {
-    // Columns C..L = UserEmail(0), UserNama(1), Role(2), DivisiSubDivisi(3), IzinKamera(4), IzinLokasi(5), IzinNotifikasi(6), SemuaDiizinkan(7), TipePerangkat(8), InfoBrowser(9)
-    const range = encodeURIComponent(`${DEVICE_PERMISSIONS_LOG_SHEET}!C2:L`);
+    // Unbounded sheet read avoids HTTP 400 if column count < L
+    const range = encodeURIComponent(formatA1SheetRange(DEVICE_PERMISSIONS_LOG_SHEET));
     const res = await fetch(
       `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${range}`,
       {
@@ -3909,7 +4013,8 @@ async function fetchLatestDevicePermissionSignatureForUser(
     }
 
     const data = await res.json().catch(() => null);
-    const rows: any[][] = Array.isArray(data?.values) ? data.values : [];
+    const allRows: any[][] = Array.isArray(data?.values) ? data.values : [];
+    const rows: any[][] = allRows.length > 1 ? allRows.slice(1).map(r => (Array.isArray(r) ? r.slice(2, 12) : [])) : [];
 
     for (let i = rows.length - 1; i >= 0; i--) {
       const row = rows[i];
