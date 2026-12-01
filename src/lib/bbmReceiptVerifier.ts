@@ -18,12 +18,16 @@ export interface VerifyBbmReceiptClientRequest {
   vehicleType: BbmVehicleType;
   isGenset?: boolean;
   isMbpUser?: boolean;
+  itemId?: string;
+  spreadsheetId?: string;
+  persistToSheet?: boolean;
 }
 
 export interface VerifyBbmReceiptClientResult {
   success: boolean;
   skipped?: boolean;
   bbmVerified: string;
+  persistedToSheet?: boolean;
   modelUsed?: string;
   escalated?: boolean;
   extracted?: ExtractedBbmReceiptData;
@@ -101,7 +105,7 @@ export async function verifyBbmReceiptOnServer(
   params: VerifyBbmReceiptClientRequest,
   options?: { timeoutMs?: number; signal?: AbortSignal }
 ): Promise<VerifyBbmReceiptClientResult> {
-  const timeoutMs = options?.timeoutMs ?? 20000;
+  const timeoutMs = options?.timeoutMs ?? 28000;
 
   try {
     if (typeof navigator !== 'undefined' && !navigator.onLine) {
@@ -167,6 +171,9 @@ export async function verifyBbmReceiptOnServer(
           vehicleType: params.vehicleType,
           isGenset: params.isGenset,
           isMbpUser: params.isMbpUser,
+          itemId: params.itemId,
+          spreadsheetId: params.spreadsheetId,
+          persistToSheet: params.persistToSheet,
         }),
       });
 
@@ -203,6 +210,7 @@ export async function verifyBbmReceiptOnServer(
       return {
         success: true,
         bbmVerified: evaluation.bbmVerified,
+        persistedToSheet: Boolean(json.persistedToSheet),
         modelUsed: json.modelUsed,
         escalated: Boolean(json.escalated),
         extracted,
@@ -223,6 +231,45 @@ export async function verifyBbmReceiptOnServer(
       reason: err?.name === 'AbortError' ? 'Waktu pemeriksaan habis' : 'Pemeriksaan otomatis tidak tersedia',
     };
   }
+}
+
+/**
+ * Post-Save Background AI Verification:
+ * Runs strictly AFTER the receipt photo and UsageReportItem row are already saved to Google Drive & Sheets.
+ * Persists the resulting BBMVerified value directly to the Laporan sheet on the server and invokes onVerified
+ * to synchronize client state without blocking the user interface.
+ */
+export function triggerPostSaveBbmVerification(
+  params: VerifyBbmReceiptClientRequest & {
+    itemId: string;
+    spreadsheetId?: string;
+    onVerified?: (bbmVerified: string, persistedToSheet: boolean) => void;
+  }
+): void {
+  void (async () => {
+    try {
+      const requestPayload: VerifyBbmReceiptClientRequest = {
+        ...params,
+        itemId: params.itemId,
+        spreadsheetId: params.spreadsheetId,
+        persistToSheet: true,
+      };
+
+      let res = await verifyBbmReceiptOnServer(requestPayload, { timeoutMs: 45000 });
+
+      // Client-side retry once after 2.5s if first attempt failed due to transient network blip
+      if ((!res.success || !res.bbmVerified) && (params.fileId || params.imageUrl || params.file)) {
+        await new Promise((r) => setTimeout(r, 2500));
+        res = await verifyBbmReceiptOnServer(requestPayload, { timeoutMs: 45000 });
+      }
+
+      if (res.success && res.bbmVerified) {
+        params.onVerified?.(res.bbmVerified, Boolean(res.persistedToSheet));
+      }
+    } catch (err) {
+      console.warn('[triggerPostSaveBbmVerification] Background verification error:', err);
+    }
+  })();
 }
 
 export function getFileFingerprint(file?: File | null): string {

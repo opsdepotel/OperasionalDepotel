@@ -152,6 +152,17 @@ function isBbmItemVerified(item: UsageReportItem): boolean {
   return String(item.bbmVerified || '').trim().toLowerCase() === 'verified';
 }
 
+function isBbmItemUnverified(item: UsageReportItem): boolean {
+  return String(item.bbmVerified || '').trim() === '';
+}
+
+function isBbmItemFailedVerification(item: UsageReportItem): boolean {
+  const val = String(item.bbmVerified || '').trim();
+  return val !== '' && val.toLowerCase() !== 'verified';
+}
+
+export type BbmVerificationStatusFilter = 'ALL' | 'UNVERIFIED' | 'FAILED';
+
 export const AdminBackupVerificationModal: React.FC<AdminBackupVerificationModalProps> = ({
   isOpen,
   onClose,
@@ -168,6 +179,7 @@ export const AdminBackupVerificationModal: React.FC<AdminBackupVerificationModal
   onPreviewDocument
 }) => {
   const [activeTab, setActiveTab] = useState<AdminVerificationTab>(initialTab);
+  const [bbmStatusFilter, setBbmStatusFilter] = useState<BbmVerificationStatusFilter>('ALL');
   const [searchQuery, setSearchQuery] = useState('');
   const deferredSearch = useDeferredValue(searchQuery);
   const [sortOrder, setSortOrder] = useState<'desc' | 'asc'>('desc');
@@ -291,10 +303,10 @@ export const AdminBackupVerificationModal: React.FC<AdminBackupVerificationModal
         const platEntry = cleanPlat ? knownPlatIndex.get(cleanPlat) : undefined;
         const isMbp = (prof?.subDivisi || '').trim().toUpperCase() === 'MBP';
         const resolvedVehicleType: BbmVehicleType =
-          isMbp && item.isGenset === false
-            ? 'Mobil'
-            : platEntry?.vehicleType === 'Mobil' || platEntry?.vehicleType === 'Sepeda Motor'
-              ? platEntry.vehicleType
+          platEntry?.vehicleType === 'Mobil' || platEntry?.vehicleType === 'Sepeda Motor'
+            ? platEntry.vehicleType
+            : isMbp && item.isGenset === false
+              ? 'Mobil'
               : '';
 
         return {
@@ -313,11 +325,31 @@ export const AdminBackupVerificationModal: React.FC<AdminBackupVerificationModal
       .sort((a, b) => (sortOrder === 'desc' ? b.sortMs - a.sortMs : a.sortMs - b.sortMs));
   }, [mergedBbmItems, requestMap, profileMap, knownPlatIndex, sortOrder]);
 
+  const unverifiedBbmCount = useMemo(
+    () => pendingBbmItems.filter(row => isBbmItemUnverified(row.item)).length,
+    [pendingBbmItems]
+  );
+
+  const failedBbmCount = useMemo(
+    () => pendingBbmItems.filter(row => isBbmItemFailedVerification(row.item)).length,
+    [pendingBbmItems]
+  );
+
   const filteredBbmItems = useMemo(() => {
+    const statusFiltered = pendingBbmItems.filter(row => {
+      if (bbmStatusFilter === 'UNVERIFIED') {
+        return isBbmItemUnverified(row.item);
+      }
+      if (bbmStatusFilter === 'FAILED') {
+        return isBbmItemFailedVerification(row.item);
+      }
+      return true;
+    });
+
     const q = deferredSearch.trim().toLowerCase();
-    if (!q) return pendingBbmItems;
-    return pendingBbmItems.filter(row => {
-      const { item, userName, userDivisi, userSubDivisi, siteId, cleanPlat, vehicleType } = row;
+    if (!q) return statusFiltered;
+    return statusFiltered.filter(row => {
+      const { item, userName, userDivisi, userSubDivisi, isMbp, siteId, cleanPlat, vehicleType } = row;
       const haystack = [
         item.id,
         item.requestId,
@@ -331,14 +363,18 @@ export const AdminBackupVerificationModal: React.FC<AdminBackupVerificationModal
         item.tanggalPenggunaan,
         String(item.nominal),
         item.bbmVerified || 'belum diverifikasi',
-        item.isGenset === true ? 'bbm genset' : item.isGenset === false ? 'bbm pickup' : ''
+        item.isGenset === true
+          ? 'bbm genset'
+          : item.isGenset === false && !(isMbp && vehicleType === 'Sepeda Motor')
+            ? 'bbm pickup'
+            : ''
       ]
         .filter(Boolean)
         .join(' ')
         .toLowerCase();
       return haystack.includes(q);
     });
-  }, [pendingBbmItems, deferredSearch]);
+  }, [pendingBbmItems, bbmStatusFilter, deferredSearch]);
 
   const totalBbmItemsCount = mergedBbmItems.length;
   const totalVerifiedBbmCount = useMemo(
@@ -471,7 +507,7 @@ export const AdminBackupVerificationModal: React.FC<AdminBackupVerificationModal
           isGenset: item.isGenset,
           isMbpUser: isMbp
         },
-        { timeoutMs: 25000 }
+        { timeoutMs: 30000 }
       );
 
       if (!res.success || !res.bbmVerified) {
@@ -622,44 +658,118 @@ export const AdminBackupVerificationModal: React.FC<AdminBackupVerificationModal
         </div>
 
         {/* Filter & Search Bar */}
-        <div className="px-5 py-3 bg-slate-50 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center gap-2.5 shrink-0">
-          <div className="relative flex-1">
-            <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-            <input
-              type="text"
-              value={searchQuery}
-              onChange={e => setSearchQuery(e.target.value)}
-              placeholder={
-                activeTab === 'BBM'
-                  ? 'Cari UID, Site ID, petugas, plat nomor, nominal, status BBMVerified...'
-                  : 'Cari Site ID, nama site, petugas, plat nomor, atau keterangan...'
-              }
-              className="w-full pl-9 pr-8 py-2 text-xs bg-white border border-slate-200 rounded-xl text-slate-800 placeholder:text-slate-400 focus:outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/15"
-            />
-            {searchQuery && (
+        <div className="px-5 py-3 bg-slate-50 border-b border-slate-200 flex flex-col gap-2.5 shrink-0">
+          {activeTab === 'BBM' && (
+            <div className="flex flex-wrap items-center gap-1.5">
               <button
                 type="button"
-                onClick={() => setSearchQuery('')}
-                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer"
-                aria-label="Hapus pencarian"
+                onClick={() => setBbmStatusFilter('ALL')}
+                title="Semua Item UID"
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold border transition-all cursor-pointer ${
+                  bbmStatusFilter === 'ALL'
+                    ? 'bg-slate-900 text-white border-slate-900 shadow-xs'
+                    : 'bg-white text-slate-600 border-slate-200 hover:border-slate-300 hover:text-slate-900'
+                }`}
               >
-                <X className="w-3.5 h-3.5" />
+                <span>Semua</span>
+                <span
+                  className={`text-[10px] font-bold px-1.5 py-0.5 rounded-md tabular-nums ${
+                    bbmStatusFilter === 'ALL'
+                      ? 'bg-white/20 text-white'
+                      : 'bg-slate-100 text-slate-700'
+                  }`}
+                >
+                  {pendingBbmItems.length}
+                </span>
               </button>
-            )}
-          </div>
 
-          <div className="flex items-center justify-between sm:justify-end gap-2">
-            <span className="text-[11px] font-medium text-slate-500 tabular-nums">
-              Menampilkan <strong className="text-slate-800">{displayedCount}</strong> data
-            </span>
-            <button
-              type="button"
-              onClick={() => setSortOrder(prev => (prev === 'desc' ? 'asc' : 'desc'))}
-              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-white border border-slate-200 hover:border-slate-300 text-xs font-semibold text-slate-700 transition-colors cursor-pointer"
-            >
-              <ArrowUpDown className="w-3.5 h-3.5 text-slate-500" />
-              {sortOrder === 'desc' ? 'Terbaru' : 'Terlama'}
-            </button>
+              <button
+                type="button"
+                onClick={() => setBbmStatusFilter('UNVERIFIED')}
+                title="Untuk yang belum ada status verifikasi"
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold border transition-all cursor-pointer ${
+                  bbmStatusFilter === 'UNVERIFIED'
+                    ? 'bg-amber-600 text-white border-amber-600 shadow-xs'
+                    : 'bg-white text-slate-600 border-slate-200 hover:border-amber-300 hover:text-amber-800'
+                }`}
+              >
+                <Clock className={`w-3.5 h-3.5 ${bbmStatusFilter === 'UNVERIFIED' ? 'text-amber-100' : 'text-amber-600'}`} />
+                <span>Belum verifikasi</span>
+                <span
+                  className={`text-[10px] font-bold px-1.5 py-0.5 rounded-md tabular-nums ${
+                    bbmStatusFilter === 'UNVERIFIED'
+                      ? 'bg-white/20 text-white'
+                      : 'bg-amber-100 text-amber-800'
+                  }`}
+                >
+                  {unverifiedBbmCount}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setBbmStatusFilter('FAILED')}
+                title="Untuk item yang sudah verifikasi namun tidak Verified"
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold border transition-all cursor-pointer ${
+                  bbmStatusFilter === 'FAILED'
+                    ? 'bg-rose-600 text-white border-rose-600 shadow-xs'
+                    : 'bg-white text-slate-600 border-slate-200 hover:border-rose-300 hover:text-rose-800'
+                }`}
+              >
+                <AlertTriangle className={`w-3.5 h-3.5 ${bbmStatusFilter === 'FAILED' ? 'text-rose-100' : 'text-rose-600'}`} />
+                <span>Gagal verifikasi</span>
+                <span
+                  className={`text-[10px] font-bold px-1.5 py-0.5 rounded-md tabular-nums ${
+                    bbmStatusFilter === 'FAILED'
+                      ? 'bg-white/20 text-white'
+                      : 'bg-rose-100 text-rose-800'
+                  }`}
+                >
+                  {failedBbmCount}
+                </span>
+              </button>
+            </div>
+          )}
+
+          <div className="flex flex-col sm:flex-row sm:items-center gap-2.5">
+            <div className="relative flex-1">
+              <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={e => setSearchQuery(e.target.value)}
+                placeholder={
+                  activeTab === 'BBM'
+                    ? 'Cari UID, Site ID, petugas, plat nomor, nominal, status BBMVerified...'
+                    : 'Cari Site ID, nama site, petugas, plat nomor, atau keterangan...'
+                }
+                className="w-full pl-9 pr-8 py-2 text-xs bg-white border border-slate-200 rounded-xl text-slate-800 placeholder:text-slate-400 focus:outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/15"
+              />
+              {searchQuery && (
+                <button
+                  type="button"
+                  onClick={() => setSearchQuery('')}
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer"
+                  aria-label="Hapus pencarian"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+
+            <div className="flex items-center justify-between sm:justify-end gap-2">
+              <span className="text-[11px] font-medium text-slate-500 tabular-nums">
+                Menampilkan <strong className="text-slate-800">{displayedCount}</strong> data
+              </span>
+              <button
+                type="button"
+                onClick={() => setSortOrder(prev => (prev === 'desc' ? 'asc' : 'desc'))}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-white border border-slate-200 hover:border-slate-300 text-xs font-semibold text-slate-700 transition-colors cursor-pointer"
+              >
+                <ArrowUpDown className="w-3.5 h-3.5 text-slate-500" />
+                {sortOrder === 'desc' ? 'Terbaru' : 'Terlama'}
+              </button>
+            </div>
           </div>
         </div>
 
@@ -714,12 +824,20 @@ export const AdminBackupVerificationModal: React.FC<AdminBackupVerificationModal
                 <h3 className="font-display font-bold text-sm text-slate-800">
                   {pendingBbmItems.length === 0
                     ? 'Semua Pengisian BBM Terverifikasi'
-                    : 'Tidak Ada Data yang Cocok'}
+                    : bbmStatusFilter === 'UNVERIFIED' && !searchQuery
+                      ? 'Tidak Ada Item Belum Verifikasi'
+                      : bbmStatusFilter === 'FAILED' && !searchQuery
+                        ? 'Tidak Ada Item Gagal Verifikasi'
+                        : 'Tidak Ada Data yang Cocok'}
                 </h3>
                 <p className="text-xs text-slate-500 mt-1">
                   {pendingBbmItems.length === 0
                     ? 'Seluruh laporan pengisian BBM pada UID yang belum CLOSED sudah berstatus Verified.'
-                    : 'Coba ubah kata kunci pencarian untuk menemukan laporan pengisian BBM.'}
+                    : bbmStatusFilter === 'UNVERIFIED' && !searchQuery
+                      ? 'Seluruh item pengisian BBM sudah pernah diperiksa status verifikasinya.'
+                      : bbmStatusFilter === 'FAILED' && !searchQuery
+                        ? 'Tidak ada item pengisian BBM yang gagal verifikasi.'
+                        : 'Coba ubah filter atau kata kunci pencarian untuk menemukan laporan pengisian BBM.'}
                 </p>
               </div>
             ) : (
@@ -743,6 +861,7 @@ export const AdminBackupVerificationModal: React.FC<AdminBackupVerificationModal
                           userName,
                           userDivisi,
                           userSubDivisi,
+                          isMbp,
                           siteId,
                           cleanPlat,
                           vehicleType
@@ -801,7 +920,8 @@ export const AdminBackupVerificationModal: React.FC<AdminBackupVerificationModal
                                     {vehicleType}
                                   </span>
                                 )}
-                                {typeof item.isGenset === 'boolean' && (
+                                {(item.isGenset === true ||
+                                  (item.isGenset === false && !(isMbp && vehicleType === 'Sepeda Motor'))) && (
                                   <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200">
                                     {item.isGenset ? 'BBM Genset' : 'BBM Pickup'}
                                   </span>
@@ -919,6 +1039,7 @@ export const AdminBackupVerificationModal: React.FC<AdminBackupVerificationModal
                       userName,
                       userDivisi,
                       userSubDivisi,
+                      isMbp,
                       siteId,
                       cleanPlat,
                       vehicleType
@@ -974,7 +1095,8 @@ export const AdminBackupVerificationModal: React.FC<AdminBackupVerificationModal
                                 {vehicleType}
                               </span>
                             )}
-                            {typeof item.isGenset === 'boolean' && (
+                            {(item.isGenset === true ||
+                              (item.isGenset === false && !(isMbp && vehicleType === 'Sepeda Motor'))) && (
                               <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200">
                                 {item.isGenset ? 'BBM Genset' : 'BBM Pickup'}
                               </span>

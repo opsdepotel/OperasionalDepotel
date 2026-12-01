@@ -22,6 +22,7 @@ import {
 } from '../lib/bbmReceiptVerificationLogic';
 import {
   verifyBbmReceiptOnServer,
+  triggerPostSaveBbmVerification,
   getFileFingerprint,
 } from '../lib/bbmReceiptVerifier';
 import { OfflineUsageItem } from '../lib/offlineReportStorage';
@@ -93,6 +94,7 @@ interface UsageReportFormProps {
   onRefreshOfflineQueues?: () => void;
   onSyncOffline?: () => Promise<void>;
   isSyncingOffline?: boolean;
+  onPostSaveBbmVerified?: (item: UsageReportItem, bbmVerified: string, persistedToSheet: boolean) => void;
 }
 
 export const UsageReportForm: React.FC<UsageReportFormProps> = ({
@@ -118,7 +120,8 @@ export const UsageReportForm: React.FC<UsageReportFormProps> = ({
   offlineUsageItems = [],
   onRefreshOfflineQueues,
   onSyncOffline,
-  isSyncingOffline = false
+  isSyncingOffline = false,
+  onPostSaveBbmVerified
 }) => {
   const isUserRole = role === Role.USER;
   const normalizedUserSubDivisi = (userProfile?.subDivisi || '').trim().toUpperCase();
@@ -449,7 +452,6 @@ export const UsageReportForm: React.FC<UsageReportFormProps> = ({
 
   const resolvedBbmVehicleType: BbmVehicleType = useMemo(() => {
     try {
-      if (isMbpUser && bbmMbpType === 'PICKUP') return 'Mobil';
       const cleaned = sanitizePlatNomor(platNomorKendaraan);
       if (!cleaned) return '';
       const found = knownPlatIndex instanceof Map ? knownPlatIndex.get(cleaned) : undefined;
@@ -461,7 +463,7 @@ export const UsageReportForm: React.FC<UsageReportFormProps> = ({
       console.warn('[UsageReportForm] Failed to resolve vehicle type from plat:', err);
       return '';
     }
-  }, [isMbpUser, bbmMbpType, platNomorKendaraan, knownPlatIndex]);
+  }, [platNomorKendaraan, knownPlatIndex]);
 
   const currentFileKey = getFileFingerprint(selectedFile);
 
@@ -657,7 +659,7 @@ export const UsageReportForm: React.FC<UsageReportFormProps> = ({
       return;
     }
     if (isMbpUser && isBBM && !bbmMbpType) {
-      setActionError('Wajib memilih salah satu opsi: BBM Genset atau BBM Pickup.');
+      setActionError('Wajib memilih salah satu opsi: BBM Genset atau BBM Kendaraan.');
       return;
     }
     const cleanedPlatNomor = isBBM ? sanitizePlatNomor(platNomorKendaraan) : '';
@@ -697,51 +699,42 @@ export const UsageReportForm: React.FC<UsageReportFormProps> = ({
         ? Boolean(isBBM && bbmMbpType === 'GENSET')
         : editingItem?.isGenset;
 
-      // Resolve BBMVerified result non-blockingly (never throws or rejects submission)
+      // Resolve BBMVerified result: use instant in-memory cache if already ready, otherwise defer to Post-Save Background AI Verification
       let finalBbmVerified = '';
+      let needsPostSaveVerification = false;
+      const currentEvalInput = {
+        nominalInput: amount,
+        tanggalInput: tanggal,
+        platNomorInput: cleanedPlatNomor,
+        vehicleType: resolvedBbmVehicleType,
+        isGenset: resolvedIsGenset,
+        isMbpUser,
+      };
+
+      const isRejectedItemResubmitByUser = Boolean(
+        isUserRole &&
+        editingItem &&
+        (editingItem.statusManager === ItemStatus.REJECTED ||
+          editingItem.statusAdmin === ItemStatus.REJECTED)
+      );
+
       if (isBBM) {
         try {
-          const currentEvalInput = {
-            nominalInput: amount,
-            tanggalInput: tanggal,
-            platNomorInput: cleanedPlatNomor,
-            vehicleType: resolvedBbmVehicleType,
-            isGenset: resolvedIsGenset,
-            isMbpUser,
-          };
           const fileKey = getFileFingerprint(selectedFile);
 
-          if (selectedFile && bbmExtractedCache && bbmExtractedCache.fileKey === fileKey) {
+          if (isRejectedItemResubmitByUser) {
+            // ROLE USER: Item Laporan Anggaran & Dana Talangan yang Rejected dan di-resubmit oleh User
+            // wajib dikosongkan terlebih dahulu status BBMVerified-nya untuk dicek kembali pada saat submit.
+            finalBbmVerified = '';
+            needsPostSaveVerification = Boolean(finalBuktiFileId || finalBuktiUrl || selectedFile);
+          } else if (selectedFile && bbmExtractedCache && bbmExtractedCache.fileKey === fileKey) {
             finalBbmVerified = evaluateBbmReceiptVerification(
               bbmExtractedCache.extracted,
               currentEvalInput
             ).bbmVerified;
           } else if (selectedFile) {
-            setSavingStep('Memeriksa kesesuaian nota BBM...');
-            let extracted: ExtractedBbmReceiptData | null = null;
-            if (bbmInFlightRef.current && bbmInFlightRef.current.fileKey === fileKey) {
-              extracted = await bbmInFlightRef.current.promise.catch(() => null);
-            }
-            if (!extracted) {
-              const verifyRes = await verifyBbmReceiptOnServer(
-                {
-                  file: selectedFile,
-                  fileId: finalBuktiFileId || undefined,
-                  imageUrl: finalBuktiUrl || undefined,
-                  googleAccessToken: googleToken || undefined,
-                  ...currentEvalInput,
-                },
-                { timeoutMs: 18000 }
-              );
-              if (verifyRes.success && verifyRes.extracted) {
-                extracted = verifyRes.extracted;
-              } else if (verifyRes.success && verifyRes.bbmVerified) {
-                finalBbmVerified = verifyRes.bbmVerified;
-              }
-            }
-            if (extracted) {
-              finalBbmVerified = evaluateBbmReceiptVerification(extracted, currentEvalInput).bbmVerified;
-            }
+            finalBbmVerified = '';
+            needsPostSaveVerification = true;
           } else if (editingItem && !selectedFile) {
             const fieldsChanged =
               editingItem.nominal !== amount ||
@@ -749,31 +742,20 @@ export const UsageReportForm: React.FC<UsageReportFormProps> = ({
               sanitizePlatNomor(editingItem.platNomorKendaraan || '') !== cleanedPlatNomor ||
               !editingItem.isBBM ||
               !editingItem.bbmVerified;
+            finalBbmVerified = editingItem.bbmVerified || '';
             if (fieldsChanged && (finalBuktiFileId || finalBuktiUrl)) {
-              setSavingStep('Memeriksa kesesuaian nota BBM...');
-              const verifyRes = await verifyBbmReceiptOnServer(
-                {
-                  fileId: finalBuktiFileId,
-                  imageUrl: finalBuktiUrl,
-                  googleAccessToken: googleToken,
-                  ...currentEvalInput,
-                },
-                { timeoutMs: 15000 }
-              );
-              if (verifyRes.success && verifyRes.bbmVerified) {
-                finalBbmVerified = verifyRes.bbmVerified;
-              } else {
-                finalBbmVerified = editingItem.bbmVerified || '';
-              }
-            } else {
-              finalBbmVerified = editingItem.bbmVerified || '';
+              needsPostSaveVerification = true;
             }
           }
         } catch (verifyErr) {
-          console.warn('[UsageReportForm] Non-blocking BBM receipt verification error:', verifyErr);
-          finalBbmVerified = editingItem?.bbmVerified || '';
+          console.warn('[UsageReportForm] Non-blocking BBM receipt cache check error:', verifyErr);
+          finalBbmVerified = isRejectedItemResubmitByUser ? '' : (editingItem?.bbmVerified || '');
+          needsPostSaveVerification = true;
         }
       }
+
+      const fileSnapshotForPostSave = selectedFile;
+      let savedItemForPostSave: UsageReportItem;
 
       setSavingStep('Menyimpan item ke database...');
       if (editingItem) {
@@ -796,6 +778,7 @@ export const UsageReportForm: React.FC<UsageReportFormProps> = ({
           isGenset: resolvedIsGenset,
           bbmVerified: isBBM ? finalBbmVerified : ''
         };
+        savedItemForPostSave = updated;
         await onUpdateItem(updated);
         setEditingItem(null);
       } else {
@@ -818,7 +801,22 @@ export const UsageReportForm: React.FC<UsageReportFormProps> = ({
           isGenset: resolvedIsGenset,
           bbmVerified: isBBM ? finalBbmVerified : ''
         };
+        savedItemForPostSave = newItem;
         await onAddItem(newItem);
+      }
+
+      if (isBBM && needsPostSaveVerification) {
+        triggerPostSaveBbmVerification({
+          itemId: savedItemForPostSave.id,
+          file: fileSnapshotForPostSave,
+          fileId: finalBuktiFileId || undefined,
+          imageUrl: finalBuktiUrl || undefined,
+          googleAccessToken: googleToken || undefined,
+          ...currentEvalInput,
+          onVerified: (verifiedStatus, persistedToSheet) => {
+            onPostSaveBbmVerified?.(savedItemForPostSave, verifiedStatus, persistedToSheet);
+          },
+        });
       }
 
       setSavingStep('Item berhasil disimpan!');
@@ -1191,7 +1189,7 @@ export const UsageReportForm: React.FC<UsageReportFormProps> = ({
                           <span>Pengisian BBM</span>
                           {(role === Role.USER || role === Role.MANAGER || role === Role.FINANCE) && typeof item.isGenset === 'boolean' && (
                             <span className="bg-amber-100/80 text-amber-900 px-1.5 py-0.2 rounded border border-amber-200">
-                              {item.isGenset ? 'BBM Genset' : 'BBM Pickup'}
+                              {item.isGenset ? 'BBM Genset' : (isUserRole ? 'BBM Kendaraan' : 'BBM Pickup')}
                             </span>
                           )}
                           {item.platNomorKendaraan && (
@@ -1901,7 +1899,7 @@ export const UsageReportForm: React.FC<UsageReportFormProps> = ({
                           }}
                           className="w-4 h-4 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 cursor-pointer accent-indigo-600"
                         />
-                        <span className="text-xs font-bold">BBM Pickup</span>
+                        <span className="text-xs font-bold">BBM Kendaraan</span>
                       </label>
                     </div>
                   </div>
@@ -1916,8 +1914,6 @@ export const UsageReportForm: React.FC<UsageReportFormProps> = ({
                       onChange={setPlatNomorKendaraan}
                       activities={activities}
                       currentUserEmail={userProfile?.email || request.userEmail}
-                      selectedVehicleType={isMbpUser && bbmMbpType === 'PICKUP' ? 'Mobil' : ''}
-                      expectedVehicleLabel={isMbpUser && bbmMbpType === 'PICKUP' ? 'BBM Pickup (Mobil)' : undefined}
                       required
                       showRequirementBadge
                       requirementBadgeText="Wajib diisi"

@@ -69,6 +69,9 @@ import {
   syncDevicePermissionLogIfChanged
 } from './lib/googleApi';
 import { compressTransferReceiptFile } from './lib/imageCompression';
+import { triggerPostSaveBbmVerification } from './lib/bbmReceiptVerifier';
+import { BbmVehicleType } from './lib/bbmReceiptVerificationLogic';
+import { sanitizePlatNomor, buildKnownPlatIndex } from './lib/platNomorUtils';
 import { BudgetRequest, UsageReportItem, UserProfile, Role, RequestStatus, ItemStatus, SiteInfo, UserActivity, ResetDeviceLog, ItemReviewHistory, formatTimestamp } from './types';
 import { validateDeviceAccessAndBind, requestPersistentStorage, isMobileDevice, generateHardwareFingerprint, isCurrentDeviceValidForUserSync, getBrowserAgnosticHardwareSignature } from './lib/deviceUtils';
 import { safeSetItem, safeSetJson } from './lib/storage';
@@ -2684,6 +2687,40 @@ export default function App() {
           safeSetJson('op_app_cached_usage_items', next, 150);
           return next;
         });
+
+        // Post-Save Background AI Verification for Dana Talangan first item if BBM and not yet verified
+        if (savedItem.isBBM && !savedItem.bbmVerified && (savedItem.buktiFileId || savedItem.buktiUrl || itemFile)) {
+          const cleanedPlat = sanitizePlatNomor(savedItem.platNomorKendaraan || '');
+          let resolvedVehicleType: BbmVehicleType = '';
+          if (cleanedPlat && cleanedPlat !== 'GENSET') {
+            const knownPlats = buildKnownPlatIndex(activities, userProfile?.email);
+            const rec = knownPlats.find(p => p.plat === cleanedPlat);
+            if (rec?.vehicleType === 'Mobil' || rec?.vehicleType === 'Sepeda Motor') {
+              resolvedVehicleType = rec.vehicleType;
+            }
+          }
+          const isMbpUser =
+            (userProfile?.role || activeRole) === Role.USER &&
+            (userProfile?.subDivisi || '').trim().toUpperCase() === 'MBP';
+
+          triggerPostSaveBbmVerification({
+            itemId: savedItem.id,
+            spreadsheetId,
+            file: itemFile,
+            fileId: savedItem.buktiFileId || undefined,
+            imageUrl: savedItem.buktiUrl || undefined,
+            googleAccessToken: token || undefined,
+            nominalInput: Number(savedItem.nominal) || 0,
+            tanggalInput: savedItem.tanggalPenggunaan || '',
+            platNomorInput: cleanedPlat,
+            vehicleType: resolvedVehicleType,
+            isGenset: savedItem.isGenset,
+            isMbpUser,
+            onVerified: (verifiedStatus, persistedToSheet) => {
+              handlePostSaveBbmVerified(savedItem, verifiedStatus, persistedToSheet);
+            },
+          });
+        }
       }
       if (isReqTalangan) {
         setSelectedRequest(savedRequest);
@@ -3819,6 +3856,12 @@ export default function App() {
         return next;
       });
       safeSetJson('op_app_cached_usage_items', updatedUsageItems, 150);
+      if (updatedItem.isBBM) {
+        invalidateClosedUsageItemsCache();
+        if (currentSheetId && currentSheetId !== 'mock_sheet_id') {
+          fetchAllBbmUsageItems(currentSheetId, true).catch(() => {});
+        }
+      }
       if (updatedReq) {
         setRequests(prev => {
           const next = prev.map(r => r.id === updatedReq!.id ? updatedReq! : r);
@@ -4326,6 +4369,40 @@ export default function App() {
       throw err;
     }
   };
+
+  // Post-Save Background AI Verification callback (updates client state & ensures sheet persistence)
+  const handlePostSaveBbmVerified = useCallback(
+    async (item: UsageReportItem, nextBbmVerified: string, persistedToSheet: boolean) => {
+      if (!item?.id || !nextBbmVerified) return;
+      const targetIdUpper = item.id.trim().toUpperCase();
+
+      if (!persistedToSheet && token && spreadsheetId) {
+        try {
+          await updateUsageItem(token, spreadsheetId, {
+            ...item,
+            bbmVerified: nextBbmVerified,
+          });
+        } catch (err) {
+          console.warn('[handlePostSaveBbmVerified] Client fallback updateUsageItem failed:', err);
+        }
+      }
+
+      setUsageItems(prev => {
+        const next = prev.map(u =>
+          u.id.trim().toUpperCase() === targetIdUpper
+            ? { ...u, bbmVerified: nextBbmVerified }
+            : u
+        );
+        safeSetJson('op_app_cached_usage_items', next, 150);
+        return next;
+      });
+      invalidateClosedUsageItemsCache();
+      if (spreadsheetId && spreadsheetId !== 'mock_sheet_id') {
+        fetchAllBbmUsageItems(spreadsheetId, true).catch(() => {});
+      }
+    },
+    [token, spreadsheetId]
+  );
 
   // Workflow Action 5: Review Usage Items (Manager/Admin Action)
   const handleReviewUsageItems = async (
@@ -5536,6 +5613,7 @@ export default function App() {
               onRefreshOfflineQueues={refreshOfflineQueues}
               onSyncOffline={syncOfflineReports}
               isSyncingOffline={isSyncingOfflineReports}
+              onPostSaveBbmVerified={handlePostSaveBbmVerified}
             />
           </Suspense>
         ) : activeView === 'adjustment' && userProfile ? (

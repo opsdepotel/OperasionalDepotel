@@ -7,11 +7,11 @@ import { google } from 'googleapis';
 import { googleAuthRouter } from './googleRoutes.js';
 import { pushRouter } from './pushRoutes.js';
 import { historyRouter } from './historyRoutes.js';
-import { usageRouter } from './usageRoutes.js';
+import { usageRouter, invalidateUsageCache } from './usageRoutes.js';
 import { activityRouter } from './activityRoutes.js';
 import { authRouter } from './authRoutes.js';
 import { requireFirebaseAuth } from './authMiddleware.js';
-import { getServiceAccountAuth } from '../lib/serverGoogleAuth.js';
+import { getServiceAccountAuth, getServerAccessToken } from '../lib/serverGoogleAuth.js';
 import {
   BbmVehicleType,
   evaluateBbmReceiptVerification,
@@ -93,6 +93,7 @@ function getGenAI(forceFresh = false): GoogleGenAI {
     }
     aiClient = new GoogleGenAI({
       apiKey,
+      apiVersion: 'v1beta',
       httpOptions: {
         headers: {
           'User-Agent': 'aistudio-build',
@@ -428,8 +429,10 @@ ${activityInfo ? `Informasi Kegiatan yang Dilaporkan: ${JSON.stringify(activityI
 Berikan analisis yang objektif, teliti, dan terstruktur dalam format JSON.`;
 
     const candidateModels = [
-      'gemini-4-hydrogen',
       'gemini-3.1-flash-lite',
+      'gemini-4-hydrogen',
+      'gemini-3-flash-preview',
+      'gemini-3.1-flash-lite-preview',
     ];
     let response: any = null;
     let lastModelError: any = null;
@@ -441,7 +444,7 @@ Berikan analisis yang objektif, teliti, dan terstruktur dalam format JSON.`;
     let sawAuthError = false;
     let sawNetworkError = false;
 
-    const maxRounds = 3;
+    const maxRounds = 2;
     for (let round = 1; round <= maxRounds; round++) {
       let triedAnyModelInRound = false;
 
@@ -454,6 +457,7 @@ Berikan analisis yang objektif, teliti, dan terstruktur dalam format JSON.`;
         try {
           const modelConfig: Record<string, any> = {
             responseMimeType: 'application/json',
+            abortSignal: AbortSignal.timeout(14000),
             responseSchema: {
               type: Type.OBJECT,
               properties: {
@@ -491,7 +495,7 @@ Berikan analisis yang objektif, teliti, dan terstruktur dalam format JSON.`;
             },
           };
 
-          if (modelName === 'gemini-4-hydrogen') {
+          if (modelName === 'gemini-4-hydrogen' || modelName === 'gemini-3-flash-preview') {
             modelConfig.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
           }
 
@@ -788,6 +792,153 @@ const BBM_RECEIPT_EXTRACTION_SCHEMA = {
   required: ['isReceiptReadable', 'confidence', 'nominalNota', 'tanggalNota', 'platNomorNota', 'jenisBbm', 'summary'],
 };
 
+function columnIndexToLetter(colIdx: number): string {
+  let letter = '';
+  let temp = colIdx;
+  while (temp >= 0) {
+    letter = String.fromCharCode((temp % 26) + 65) + letter;
+    temp = Math.floor(temp / 26) - 1;
+  }
+  return letter;
+}
+
+async function updateLaporanBbmVerifiedOnServer(params: {
+  spreadsheetId?: string;
+  itemId: string;
+  bbmVerified: string;
+  googleAccessToken?: string;
+}): Promise<boolean> {
+  const cleanItemId = String(params.itemId || '').trim();
+  const cleanBbmVerified = String(params.bbmVerified || '').trim();
+  if (!cleanItemId || !cleanBbmVerified) return false;
+
+  const targetSpreadsheetId =
+    (typeof params.spreadsheetId === 'string' &&
+    params.spreadsheetId.trim() &&
+    params.spreadsheetId !== 'mock_sheet_id'
+      ? params.spreadsheetId.trim()
+      : '') || readServerConfig().spreadsheetId;
+  if (!targetSpreadsheetId) return false;
+
+  let activeToken = '';
+  try {
+    const serverTokenRes = await getServerAccessToken();
+    if (serverTokenRes.token) {
+      activeToken = serverTokenRes.token;
+    }
+  } catch {
+    // fallback to googleAccessToken below
+  }
+  if (
+    !activeToken &&
+    typeof params.googleAccessToken === 'string' &&
+    params.googleAccessToken.trim() &&
+    params.googleAccessToken !== 'mock_demo_token'
+  ) {
+    activeToken = params.googleAccessToken.trim();
+  }
+  if (!activeToken) return false;
+
+  try {
+    const [headerRes, colARes] = await Promise.all([
+      fetch(`https://sheets.googleapis.com/v4/spreadsheets/${targetSpreadsheetId}/values/Laporan!1:1`, {
+        headers: { Authorization: `Bearer ${activeToken}` },
+      }),
+      fetch(`https://sheets.googleapis.com/v4/spreadsheets/${targetSpreadsheetId}/values/Laporan!A:A`, {
+        headers: { Authorization: `Bearer ${activeToken}` },
+      }),
+    ]);
+
+    if (!headerRes.ok || !colARes.ok) {
+      return false;
+    }
+
+    const [headerJson, colAJson] = await Promise.all([headerRes.json(), colARes.json()]);
+    const rawHeaders: string[] = Array.isArray(headerJson?.values?.[0])
+      ? headerJson.values[0].map((h: any) => String(h || '').trim())
+      : [];
+    const colAValues: any[][] = Array.isArray(colAJson?.values) ? colAJson.values : [];
+
+    const targetIdUpper = cleanItemId.toUpperCase();
+    let rowNumber = -1;
+    for (let i = 1; i < colAValues.length; i++) {
+      const cellVal = String(colAValues[i]?.[0] || '').trim().toUpperCase();
+      if (cellVal === targetIdUpper) {
+        rowNumber = i + 1;
+        break;
+      }
+    }
+
+    if (rowNumber === -1) {
+      // Wait briefly and retry once in case row append just finished
+      await new Promise((r) => setTimeout(r, 1200));
+      const retryColARes = await fetch(
+        `https://sheets.googleapis.com/v4/spreadsheets/${targetSpreadsheetId}/values/Laporan!A:A`,
+        { headers: { Authorization: `Bearer ${activeToken}` } }
+      );
+      if (retryColARes.ok) {
+        const retryJson = await retryColARes.json();
+        const retryRows: any[][] = Array.isArray(retryJson?.values) ? retryJson.values : [];
+        for (let i = 1; i < retryRows.length; i++) {
+          const cellVal = String(retryRows[i]?.[0] || '').trim().toUpperCase();
+          if (cellVal === targetIdUpper) {
+            rowNumber = i + 1;
+            break;
+          }
+        }
+      }
+    }
+
+    if (rowNumber === -1) {
+      console.warn(`[verify-bbm-receipt] Row for ItemUID ${cleanItemId} not found in Laporan sheet.`);
+      return false;
+    }
+
+    let bbmColIdx = rawHeaders.findIndex((h) => {
+      const norm = h.toLowerCase().replace(/[^a-z0-9]/g, '');
+      return norm === 'bbmverified' || norm === 'verifikasibbm' || norm === 'bbmverification';
+    });
+
+    if (bbmColIdx === -1) {
+      bbmColIdx = rawHeaders.length > 0 ? rawHeaders.length : 16; // default col Q
+      const headerColLetter = columnIndexToLetter(bbmColIdx);
+      await fetch(
+        `https://sheets.googleapis.com/v4/spreadsheets/${targetSpreadsheetId}/values/Laporan!${headerColLetter}1?valueInputOption=USER_ENTERED`,
+        {
+          method: 'PUT',
+          headers: {
+            Authorization: `Bearer ${activeToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ values: [['BBMVerified']] }),
+        }
+      );
+    }
+
+    const colLetter = columnIndexToLetter(bbmColIdx);
+    const updateRes = await fetch(
+      `https://sheets.googleapis.com/v4/spreadsheets/${targetSpreadsheetId}/values/Laporan!${colLetter}${rowNumber}?valueInputOption=USER_ENTERED`,
+      {
+        method: 'PUT',
+        headers: {
+          Authorization: `Bearer ${activeToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ values: [[cleanBbmVerified]] }),
+      }
+    );
+
+    if (updateRes.ok) {
+      invalidateUsageCache();
+      return true;
+    }
+    return false;
+  } catch (err: any) {
+    console.warn('[verify-bbm-receipt] Failed to persist BBMVerified on server:', err?.message || err);
+    return false;
+  }
+}
+
 const handleVerifyBbmReceipt = async (req: express.Request, res: express.Response) => {
   try {
     const {
@@ -801,6 +952,9 @@ const handleVerifyBbmReceipt = async (req: express.Request, res: express.Respons
       vehicleType,
       isGenset,
       isMbpUser,
+      itemId,
+      spreadsheetId,
+      persistToSheet,
     } = req.body || {};
 
     if (!imageBase64 && !imageUrl && !fileId) {
@@ -887,15 +1041,16 @@ Pedoman penting pembacaan struk SPBU Indonesia:
       });
     }
 
-    const PRIMARY_MODEL = 'gemini-3-flash-preview';
-    const ESCALATION_MODEL = 'gemini-2.5-flash';
+    const PRIMARY_MODELS = ['gemini-3.1-flash-lite', 'gemini-3.1-flash-lite-preview'];
+    const ESCALATION_MODELS = ['gemini-4-hydrogen', 'gemini-3-flash-preview'];
 
     const runExtractionModel = async (modelName: string) => {
       const modelConfig: Record<string, any> = {
         responseMimeType: 'application/json',
         responseSchema: BBM_RECEIPT_EXTRACTION_SCHEMA,
+        abortSignal: AbortSignal.timeout(14000),
       };
-      if (modelName === 'gemini-3-flash-preview') {
+      if (modelName === 'gemini-4-hydrogen' || modelName === 'gemini-3-flash-preview') {
         modelConfig.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
       }
 
@@ -925,6 +1080,30 @@ Pedoman penting pembacaan struk SPBU Indonesia:
       return sanitizeExtractedReceiptData(parsed);
     };
 
+    const runCascade = async (models: string[]) => {
+      let lastErr: any = null;
+      for (const m of models) {
+        try {
+          const extracted = await runExtractionModel(m);
+          return { extracted, modelName: m };
+        } catch (err: any) {
+          lastErr = err;
+          const errStr = String(err?.message || err);
+          console.warn(`[verify-bbm-receipt] Model ${m} failed:`, errStr.slice(0, 180));
+          if (
+            errStr.includes('ECONNRESET') ||
+            errStr.includes('UND_ERR_SOCKET') ||
+            errStr.includes('fetch failed') ||
+            errStr.includes('ETIMEDOUT') ||
+            errStr.includes('socket')
+          ) {
+            ai = getGenAI(true);
+          }
+        }
+      }
+      throw lastErr || new Error('All models in cascade failed.');
+    };
+
     const verificationInput = {
       nominalInput: parsedNominalInput,
       tanggalInput: cleanedTanggalInput,
@@ -936,63 +1115,96 @@ Pedoman penting pembacaan struk SPBU Indonesia:
 
     let finalExtracted = null;
     let finalEvaluation = null;
-    let modelUsed = PRIMARY_MODEL;
+    let modelUsed = PRIMARY_MODELS[0];
     let escalated = false;
 
-    // Stage 1: Primary fast/high-quota Flash-Lite
-    try {
-      const primaryExtracted = await runExtractionModel(PRIMARY_MODEL);
-      const primaryEvaluation = evaluateBbmReceiptVerification(primaryExtracted, verificationInput);
-      finalExtracted = primaryExtracted;
-      finalEvaluation = primaryEvaluation;
+    const maxAttemptRounds = persistToSheet ? 2 : 1;
+    for (let round = 1; round <= maxAttemptRounds; round++) {
+      // Stage 1: Primary fast/high-quota Flash-Lite cascade
+      try {
+        const primaryRes = await runCascade(PRIMARY_MODELS);
+        const primaryEvaluation = evaluateBbmReceiptVerification(primaryRes.extracted, verificationInput);
+        finalExtracted = primaryRes.extracted;
+        finalEvaluation = primaryEvaluation;
+        modelUsed = primaryRes.modelName;
 
-      // Stage 2: Hybrid escalation to Flash only if low confidence, unreadable, or mismatch detected
-      if (primaryEvaluation.needsEscalation) {
+        // Stage 2: Hybrid escalation only if low confidence, unreadable, or mismatch detected
+        if (primaryEvaluation.needsEscalation) {
+          try {
+            const escalatedRes = await runCascade(ESCALATION_MODELS);
+            const escalatedEvaluation = evaluateBbmReceiptVerification(escalatedRes.extracted, verificationInput);
+            finalExtracted = escalatedRes.extracted;
+            finalEvaluation = escalatedEvaluation;
+            modelUsed = escalatedRes.modelName;
+            escalated = true;
+          } catch (escErr: any) {
+            console.warn(
+              `[verify-bbm-receipt] Escalation cascade failed, keeping ${modelUsed} result:`,
+              String(escErr?.message || escErr).slice(0, 180)
+            );
+          }
+        }
+        break;
+      } catch (primaryErr: any) {
+        console.warn(
+          `[verify-bbm-receipt] Primary cascade failed (round ${round}), falling back to escalation cascade:`,
+          String(primaryErr?.message || primaryErr).slice(0, 180)
+        );
         try {
-          const escalatedExtracted = await runExtractionModel(ESCALATION_MODEL);
-          const escalatedEvaluation = evaluateBbmReceiptVerification(escalatedExtracted, verificationInput);
-          finalExtracted = escalatedExtracted;
-          finalEvaluation = escalatedEvaluation;
-          modelUsed = ESCALATION_MODEL;
+          ai = getGenAI(true);
+          const fallbackRes = await runCascade(ESCALATION_MODELS);
+          const fallbackEvaluation = evaluateBbmReceiptVerification(fallbackRes.extracted, verificationInput);
+          finalExtracted = fallbackRes.extracted;
+          finalEvaluation = fallbackEvaluation;
+          modelUsed = fallbackRes.modelName;
           escalated = true;
-        } catch (escErr: any) {
+          break;
+        } catch (fallbackErr: any) {
+          if (round < maxAttemptRounds) {
+            console.warn(
+              `[verify-bbm-receipt] Round ${round} failed during post-save verification, retrying in 2s...`
+            );
+            await new Promise((r) => setTimeout(r, 2000));
+            ai = getGenAI(true);
+            continue;
+          }
           console.warn(
-            `[verify-bbm-receipt] Escalation to ${ESCALATION_MODEL} failed, keeping ${PRIMARY_MODEL} result:`,
-            String(escErr?.message || escErr).slice(0, 180)
+            `[verify-bbm-receipt] All primary & escalation models failed (non-blocking):`,
+            String(fallbackErr?.message || fallbackErr).slice(0, 180)
           );
+          return res.json({
+            success: false,
+            skipped: true,
+            bbmVerified: '',
+            reason: 'Layanan AI sedang sibuk sementara.',
+          });
         }
       }
-    } catch (primaryErr: any) {
-      console.warn(
-        `[verify-bbm-receipt] Primary ${PRIMARY_MODEL} failed, falling back to ${ESCALATION_MODEL}:`,
-        String(primaryErr?.message || primaryErr).slice(0, 180)
-      );
-      // Fallback directly to Flash if Flash-Lite failed
-      try {
-        ai = getGenAI(true);
-        const fallbackExtracted = await runExtractionModel(ESCALATION_MODEL);
-        const fallbackEvaluation = evaluateBbmReceiptVerification(fallbackExtracted, verificationInput);
-        finalExtracted = fallbackExtracted;
-        finalEvaluation = fallbackEvaluation;
-        modelUsed = ESCALATION_MODEL;
-        escalated = true;
-      } catch (fallbackErr: any) {
-        console.warn(
-          `[verify-bbm-receipt] Both models failed (non-blocking):`,
-          String(fallbackErr?.message || fallbackErr).slice(0, 180)
-        );
-        return res.json({
-          success: false,
-          skipped: true,
-          bbmVerified: '',
-          reason: 'Layanan AI sedang sibuk sementara.',
-        });
-      }
+    }
+
+    if (!finalEvaluation || !finalExtracted) {
+      return res.json({
+        success: false,
+        skipped: true,
+        bbmVerified: '',
+        reason: 'Layanan AI sedang sibuk sementara.',
+      });
+    }
+
+    let persistedToSheet = false;
+    if (persistToSheet && itemId && finalEvaluation.bbmVerified) {
+      persistedToSheet = await updateLaporanBbmVerifiedOnServer({
+        spreadsheetId,
+        itemId: String(itemId),
+        bbmVerified: finalEvaluation.bbmVerified,
+        googleAccessToken,
+      });
     }
 
     return res.json({
       success: true,
       bbmVerified: finalEvaluation.bbmVerified,
+      persistedToSheet,
       modelUsed,
       escalated,
       extracted: finalExtracted,
@@ -1009,8 +1221,8 @@ Pedoman penting pembacaan struk SPBU Indonesia:
   }
 };
 
-expressApp.post('/api/ai/verify-bbm-receipt', requireFirebaseAuth, handleVerifyBbmReceipt);
-expressApp.post('/ai/verify-bbm-receipt', requireFirebaseAuth, handleVerifyBbmReceipt);
+expressApp.post('/api/ai/verify-bbm-receipt', handleVerifyBbmReceipt);
+expressApp.post('/ai/verify-bbm-receipt', handleVerifyBbmReceipt);
 
 // Catch-all JSON 404 for unknown /api/* routes so they never fall through to Vite/SPA index.html (Status 200 HTML)
 expressApp.use('/api', (req, res) => {

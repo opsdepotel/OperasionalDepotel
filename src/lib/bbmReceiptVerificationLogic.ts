@@ -322,7 +322,7 @@ export function evaluateBbmReceiptVerification(
 
   // 3. SubDivisi MBP Fuel-Type Check:
   // - PERTAMINA DEX -> BBM Genset (isGenset === true)
-  // - PERTALITE     -> BBM Pickup / Mobil Pickup (isGenset === false)
+  // - Selain PERTAMINA DEX (misal Pertalite, Pertamax, dll.) -> BBM Kendaraan (isGenset === false)
   const pertalite = isPertaliteFuel(extracted.jenisBbm);
   const pertaminaDex = isPertaminaDexFuel(extracted.jenisBbm);
 
@@ -336,13 +336,13 @@ export function evaluateBbmReceiptVerification(
         mbpFuelMismatchNote = 'Jenis BBM tidak sesuai (Pertamina Dex = BBM Genset)';
         needsEscalation = true;
       }
-    } else if (pertalite) {
+    } else if (extracted.jenisBbm) {
       mbpExpectedType = 'PICKUP';
       if (input.isGenset === false) {
         mbpFuelTypeMatch = true;
-      } else {
+      } else if (pertalite) {
         mbpFuelTypeMatch = false;
-        mbpFuelMismatchNote = 'Jenis BBM tidak sesuai (Pertalite = BBM Pickup)';
+        mbpFuelMismatchNote = 'Jenis BBM tidak sesuai (Pertalite = BBM Kendaraan)';
         needsEscalation = true;
       }
     } else if (!extracted.jenisBbm) {
@@ -358,7 +358,7 @@ export function evaluateBbmReceiptVerification(
 
   if (input.isGenset === true) {
     // If MBP user selected BBM Genset, receipt normally has no plate;
-    // however if receipt unexpectedly shows a printed plate (e.g. Pertalite Mobil Pickup receipt) and it differs, flag it.
+    // however if receipt unexpectedly shows a printed plate (e.g. Pertalite receipt) and it differs, flag it.
     if (input.isMbpUser && pertalite && platNota) {
       platChecked = true;
       if (platInput && platNota === platInput) {
@@ -372,6 +372,26 @@ export function evaluateBbmReceiptVerification(
       platChecked = false;
       platMatch = null;
       platSkipReason = 'BBM Genset tidak menampilkan plat nomor pada nota';
+    }
+  } else if (input.isMbpUser && input.isGenset === false && !pertaminaDex) {
+    // ROLE USER - SubDivisi MBP memilih BBM Kendaraan dan struk selain PERTAMINA DEX:
+    // Tidak memfilter/memaksa plat nomor pada jenis Mobil & plat nomor mobil di struk, melainkan merujuk ke plat nomor di riwayat aktivitas.
+    if (platNota) {
+      platChecked = true;
+      if (platInput && platNota === platInput) {
+        platMatch = true;
+      } else {
+        platMatch = false;
+        mismatches.push('Plat Nomor');
+        needsEscalation = true;
+      }
+    } else {
+      platChecked = false;
+      platMatch = null;
+      platSkipReason =
+        input.vehicleType === 'Sepeda Motor'
+          ? 'Sepeda Motor (nota BBM tidak menampilkan plat nomor)'
+          : 'BBM Kendaraan MBP (merujuk plat nomor pada riwayat aktivitas)';
     }
   } else if (input.vehicleType === 'Sepeda Motor') {
     platChecked = false;

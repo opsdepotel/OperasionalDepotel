@@ -184,7 +184,6 @@ export const BudgetRequestForm: React.FC<BudgetRequestFormProps> = ({
 
   const resolvedItemVehicleType: BbmVehicleType = useMemo(() => {
     try {
-      if (isMbpUser && itemBbmMbpType === 'PICKUP') return 'Mobil';
       const cleaned = sanitizePlatNomor(itemPlatNomorKendaraan);
       if (!cleaned) return '';
       const found = knownPlatIndex instanceof Map ? knownPlatIndex.get(cleaned) : undefined;
@@ -196,7 +195,7 @@ export const BudgetRequestForm: React.FC<BudgetRequestFormProps> = ({
       console.warn('[BudgetRequestForm] Failed to resolve vehicle type from plat:', err);
       return '';
     }
-  }, [isMbpUser, itemBbmMbpType, itemPlatNomorKendaraan, knownPlatIndex]);
+  }, [itemPlatNomorKendaraan, knownPlatIndex]);
 
   const currentFileKey = getFileFingerprint(selectedFile);
 
@@ -413,7 +412,7 @@ export const BudgetRequestForm: React.FC<BudgetRequestFormProps> = ({
         let reasons: string[] = [];
         if (!hasNominal) reasons.push('Nominal pengeluaran (> Rp 0)');
         if (!hasKeterangan) reasons.push('Keterangan / Uraian nota');
-        if (!hasBbmMbpTypeIfNeeded) reasons.push('Jenis BBM (wajib pilih salah satu: BBM Genset atau BBM Pickup)');
+        if (!hasBbmMbpTypeIfNeeded) reasons.push('Jenis BBM (wajib pilih salah satu: BBM Genset atau BBM Kendaraan)');
         if (!hasPlatIfBbm) reasons.push('Plat Nomor Kendaraan (wajib karena Pengisian BBM dicentang)');
         if (!hasProof) reasons.push('Foto bukti nota / kuitansi pembayaran');
 
@@ -497,32 +496,9 @@ export const BudgetRequestForm: React.FC<BudgetRequestFormProps> = ({
                 bbmExtractedCache.extracted,
                 currentEvalInput
               ).bbmVerified;
-            } else {
-              setSubmitStep('Memeriksa kesesuaian nota BBM...');
-              let extracted: ExtractedBbmReceiptData | null = null;
-              if (bbmInFlightRef.current && bbmInFlightRef.current.fileKey === fileKey) {
-                extracted = await bbmInFlightRef.current.promise.catch(() => null);
-              }
-              if (!extracted) {
-                const verifyRes = await verifyBbmReceiptOnServer(
-                  {
-                    file: selectedFile,
-                    ...currentEvalInput,
-                  },
-                  { timeoutMs: 18000 }
-                );
-                if (verifyRes.success && verifyRes.extracted) {
-                  extracted = verifyRes.extracted;
-                } else if (verifyRes.success && verifyRes.bbmVerified) {
-                  finalBbmVerified = verifyRes.bbmVerified;
-                }
-              }
-              if (extracted) {
-                finalBbmVerified = evaluateBbmReceiptVerification(extracted, currentEvalInput).bbmVerified;
-              }
             }
           } catch (verifyErr) {
-            console.warn('[BudgetRequestForm] Non-blocking BBM receipt verification error:', verifyErr);
+            console.warn('[BudgetRequestForm] Non-blocking BBM receipt cache check error:', verifyErr);
             finalBbmVerified = '';
           }
         }
@@ -1090,7 +1066,7 @@ export const BudgetRequestForm: React.FC<BudgetRequestFormProps> = ({
                           }}
                           className="w-4 h-4 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 cursor-pointer accent-indigo-600"
                         />
-                        <span className="text-xs font-bold">BBM Pickup</span>
+                        <span className="text-xs font-bold">BBM Kendaraan</span>
                       </label>
                     </div>
                   </div>
@@ -1105,8 +1081,6 @@ export const BudgetRequestForm: React.FC<BudgetRequestFormProps> = ({
                       onChange={setItemPlatNomorKendaraan}
                       activities={activities}
                       currentUserEmail={userEmail}
-                      selectedVehicleType={isMbpUser && itemBbmMbpType === 'PICKUP' ? 'Mobil' : ''}
-                      expectedVehicleLabel={isMbpUser && itemBbmMbpType === 'PICKUP' ? 'BBM Pickup (Mobil)' : undefined}
                       required
                       requiredMarkClassName="text-rose-500"
                       showRequirementBadge
