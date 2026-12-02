@@ -15,7 +15,7 @@ import { parseNumericValue } from '../lib/googleApi';
 import {
   Shield, ShieldCheck, Check, X, AlertCircle, Info, ExternalLink,
   MessageSquare, Send, CheckCircle2, AlertTriangle, HelpCircle, Eye,
-  Compass, ClipboardList, MapPin, Fuel, Camera, History, Calendar
+  Compass, ClipboardList, MapPin, Fuel, Camera, History, Calendar, Car
 } from 'lucide-react';
 
 // Helper to parse coordinate string and calculate Haversine distance
@@ -778,10 +778,33 @@ export const ReviewReportModal: React.FC<ReviewReportModalProps> = ({
                 return matchedActivities.map((act, i) => (
                   <div key={act.id || i} className="border border-slate-150 rounded-2xl p-4 bg-slate-50/50 space-y-3 shadow-xs">
                     <div className="flex items-start justify-between gap-2">
-                      <div>
-                        <span className="inline-block bg-indigo-50 text-indigo-700 text-[9px] font-bold px-2 py-0.5 rounded-full mb-1">
-                          SITE: {act.siteId}
-                        </span>
+                      <div className="space-y-1">
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span className="inline-block bg-indigo-50 text-indigo-700 text-[9px] font-bold px-2 py-0.5 rounded-full">
+                            SITE: {act.siteId}
+                          </span>
+                          {(role === Role.FINANCE || role === Role.MANAGER) && (
+                            <>
+                              <span
+                                className="inline-flex items-center gap-1 bg-slate-100 text-slate-700 border border-slate-200 text-[9px] font-bold px-2 py-0.5 rounded-full"
+                                title="Jenis Kendaraan"
+                              >
+                                <Car className="w-3 h-3 text-indigo-600 shrink-0" />
+                                <span>{act.jenisKendaraan || '-'}</span>
+                              </span>
+                              <span
+                                className={`inline-flex items-center font-mono text-[9px] font-bold px-2 py-0.5 rounded-full tracking-wide ${
+                                  act.platNomor
+                                    ? 'bg-slate-900 text-amber-300'
+                                    : 'bg-slate-100 text-slate-500 border border-slate-200 font-sans'
+                                }`}
+                                title="Plat Nomor Kendaraan"
+                              >
+                                {act.platNomor ? act.platNomor : 'Plat: -'}
+                              </span>
+                            </>
+                          )}
+                        </div>
                         <h4 className="text-xs font-bold text-slate-800 leading-snug">{act.siteName}</h4>
                       </div>
 
