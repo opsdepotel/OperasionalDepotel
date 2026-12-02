@@ -105,7 +105,7 @@ export async function verifyBbmReceiptOnServer(
   params: VerifyBbmReceiptClientRequest,
   options?: { timeoutMs?: number; signal?: AbortSignal }
 ): Promise<VerifyBbmReceiptClientResult> {
-  const timeoutMs = options?.timeoutMs ?? 28000;
+  const timeoutMs = options?.timeoutMs ?? 55000;
 
   try {
     if (typeof navigator !== 'undefined' && !navigator.onLine) {
@@ -198,6 +198,12 @@ export async function verifyBbmReceiptOnServer(
       }
 
       const extracted = sanitizeExtractedReceiptData(json.extracted || {});
+      const duplicateOfRequestUid =
+        typeof json?.evaluation?.duplicateOfRequestUid === 'string'
+          ? json.evaluation.duplicateOfRequestUid
+          : typeof json?.duplicateOfRequestUid === 'string'
+            ? json.duplicateOfRequestUid
+            : '';
       const evaluation = evaluateBbmReceiptVerification(extracted, {
         nominalInput: params.nominalInput,
         tanggalInput: params.tanggalInput,
@@ -205,6 +211,8 @@ export async function verifyBbmReceiptOnServer(
         vehicleType: params.vehicleType,
         isGenset: params.isGenset,
         isMbpUser: params.isMbpUser,
+        duplicateOfRequestUid: duplicateOfRequestUid || undefined,
+        duplicateNoTransaksi: extracted.noTransaksiNota || undefined,
       });
 
       return {
@@ -236,14 +244,14 @@ export async function verifyBbmReceiptOnServer(
 /**
  * Post-Save Background AI Verification:
  * Runs strictly AFTER the receipt photo and UsageReportItem row are already saved to Google Drive & Sheets.
- * Persists the resulting BBMVerified value directly to the Laporan sheet on the server and invokes onVerified
+ * Persists the resulting BBMVerified and NoTransaksiBBM values directly to the Laporan sheet on the server and invokes onVerified
  * to synchronize client state without blocking the user interface.
  */
 export function triggerPostSaveBbmVerification(
   params: VerifyBbmReceiptClientRequest & {
     itemId: string;
     spreadsheetId?: string;
-    onVerified?: (bbmVerified: string, persistedToSheet: boolean) => void;
+    onVerified?: (bbmVerified: string, persistedToSheet: boolean, noTransaksiBBM?: string) => void;
   }
 ): void {
   void (async () => {
@@ -264,7 +272,11 @@ export function triggerPostSaveBbmVerification(
       }
 
       if (res.success && res.bbmVerified) {
-        params.onVerified?.(res.bbmVerified, Boolean(res.persistedToSheet));
+        params.onVerified?.(
+          res.bbmVerified,
+          Boolean(res.persistedToSheet),
+          res.extracted?.noTransaksiNota || ''
+        );
       }
     } catch (err) {
       console.warn('[triggerPostSaveBbmVerification] Background verification error:', err);

@@ -65,6 +65,7 @@ import {
   invalidateClientActiveHistoriesCache,
   invalidateUidReviewHistoryCache,
   invalidateClosedUsageItemsCache,
+  updateCachedBbmUsageItemInPlace,
   fetchAllBbmUsageItems,
   syncDevicePermissionLogIfChanged
 } from './lib/googleApi';
@@ -2716,8 +2717,8 @@ export default function App() {
             vehicleType: resolvedVehicleType,
             isGenset: savedItem.isGenset,
             isMbpUser,
-            onVerified: (verifiedStatus, persistedToSheet) => {
-              handlePostSaveBbmVerified(savedItem, verifiedStatus, persistedToSheet);
+            onVerified: (verifiedStatus, persistedToSheet, noTransaksiBBM) => {
+              handlePostSaveBbmVerified(savedItem, verifiedStatus, persistedToSheet, noTransaksiBBM);
             },
           });
         }
@@ -4334,32 +4335,49 @@ export default function App() {
     safeSetJson('op_app_cached_activities', allActs, 30);
   };
 
-  // Administrator-only BBM Verification handler (updates BBMVerified column in Laporan sheet)
-  const handleUpdateBbmVerified = async (item: UsageReportItem, nextBbmVerified: string) => {
+  // Administrator-only BBM Verification handler (updates BBMVerified & NoTransaksiBBM columns in Laporan sheet)
+  const handleUpdateBbmVerified = async (
+    item: UsageReportItem,
+    nextBbmVerified: string,
+    nextNoTransaksiBBM?: string,
+    alreadyPersistedOnServer?: boolean
+  ) => {
     if (activeRole !== Role.ADMINISTRATOR) {
       throw new Error('Hanya Administrator yang memiliki izin memverifikasi Pengisian BBM.');
     }
     const currentToken = token || 'mock_demo_token';
     const currentSheetId = spreadsheetId || 'mock_sheet_id';
+    const resolvedNoTransaksi =
+      nextNoTransaksiBBM !== undefined && nextNoTransaksiBBM !== ''
+        ? nextNoTransaksiBBM
+        : item.noTransaksiBBM;
     const updatedItem: UsageReportItem = {
       ...item,
-      bbmVerified: nextBbmVerified
+      bbmVerified: nextBbmVerified,
+      ...(resolvedNoTransaksi ? { noTransaksiBBM: resolvedNoTransaksi } : {})
     };
 
     try {
-      await updateUsageItem(currentToken, currentSheetId, updatedItem);
+      if (!alreadyPersistedOnServer) {
+        await updateUsageItem(currentToken, currentSheetId, updatedItem);
+      }
       setUsageItems(prev => {
         const next = prev.map(u =>
           u.id.toUpperCase() === updatedItem.id.toUpperCase()
-            ? { ...u, bbmVerified: nextBbmVerified }
+            ? {
+                ...u,
+                bbmVerified: nextBbmVerified,
+                ...(resolvedNoTransaksi ? { noTransaksiBBM: resolvedNoTransaksi } : {})
+              }
             : u
         );
         safeSetJson('op_app_cached_usage_items', next, 40);
         return next;
       });
-      invalidateClosedUsageItemsCache();
-      // Refresh server-side /api/laporan?allBbm=true cache in background so reopening modal reflects update immediately
-      fetchAllBbmUsageItems(currentSheetId, true).catch(() => {});
+      updateCachedBbmUsageItemInPlace(updatedItem.id, {
+        bbmVerified: nextBbmVerified,
+        noTransaksiBBM: resolvedNoTransaksi
+      });
     } catch (err: any) {
       const msg = String(err?.message || '');
       if (msg.includes('401') || msg.toLowerCase().includes('authentication credentials') || msg.toLowerCase().includes('unauthorized')) {
@@ -4372,15 +4390,25 @@ export default function App() {
 
   // Post-Save Background AI Verification callback (updates client state & ensures sheet persistence)
   const handlePostSaveBbmVerified = useCallback(
-    async (item: UsageReportItem, nextBbmVerified: string, persistedToSheet: boolean) => {
+    async (
+      item: UsageReportItem,
+      nextBbmVerified: string,
+      persistedToSheet: boolean,
+      nextNoTransaksiBBM?: string
+    ) => {
       if (!item?.id || !nextBbmVerified) return;
       const targetIdUpper = item.id.trim().toUpperCase();
+      const resolvedNoTransaksi =
+        nextNoTransaksiBBM !== undefined && nextNoTransaksiBBM !== ''
+          ? nextNoTransaksiBBM
+          : item.noTransaksiBBM;
 
       if (!persistedToSheet && token && spreadsheetId) {
         try {
           await updateUsageItem(token, spreadsheetId, {
             ...item,
             bbmVerified: nextBbmVerified,
+            ...(resolvedNoTransaksi ? { noTransaksiBBM: resolvedNoTransaksi } : {}),
           });
         } catch (err) {
           console.warn('[handlePostSaveBbmVerified] Client fallback updateUsageItem failed:', err);
@@ -4390,16 +4418,20 @@ export default function App() {
       setUsageItems(prev => {
         const next = prev.map(u =>
           u.id.trim().toUpperCase() === targetIdUpper
-            ? { ...u, bbmVerified: nextBbmVerified }
+            ? {
+                ...u,
+                bbmVerified: nextBbmVerified,
+                ...(resolvedNoTransaksi ? { noTransaksiBBM: resolvedNoTransaksi } : {}),
+              }
             : u
         );
         safeSetJson('op_app_cached_usage_items', next, 150);
         return next;
       });
-      invalidateClosedUsageItemsCache();
-      if (spreadsheetId && spreadsheetId !== 'mock_sheet_id') {
-        fetchAllBbmUsageItems(spreadsheetId, true).catch(() => {});
-      }
+      updateCachedBbmUsageItemInPlace(item.id, {
+        bbmVerified: nextBbmVerified,
+        noTransaksiBBM: resolvedNoTransaksi
+      });
     },
     [token, spreadsheetId]
   );

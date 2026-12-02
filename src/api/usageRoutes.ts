@@ -20,6 +20,26 @@ export function invalidateUsageCache(): void {
   cache = null;
 }
 
+export function updateUsageCacheItemInPlace(
+  itemId: string,
+  updates: { bbmVerified?: string; noTransaksiBBM?: string }
+): void {
+  if (!cache || !itemId) return;
+  const targetIdUpper = itemId.trim().toUpperCase();
+  if (!targetIdUpper) return;
+
+  for (const item of cache.all) {
+    if (item.id.trim().toUpperCase() === targetIdUpper) {
+      if (updates.bbmVerified !== undefined) {
+        item.bbmVerified = updates.bbmVerified;
+      }
+      if (updates.noTransaksiBBM !== undefined && updates.noTransaksiBBM !== '') {
+        item.noTransaksiBBM = updates.noTransaksiBBM;
+      }
+    }
+  }
+}
+
 const LAPORAN_HEADERS = [
   'itemuid',
   'uid',
@@ -37,7 +57,8 @@ const LAPORAN_HEADERS = [
   'isbbm',
   'platnomorkendaraan',
   'isgenset',
-  'bbmverified'
+  'bbmverified',
+  'notransaksibbm'
 ];
 
 function parseNumericServer(val: any): number {
@@ -147,6 +168,9 @@ function mapRowToUsageItem(row: any[], colMap: Map<string, number>): UsageReport
   const bbmVerified = String(
     getColCell(row, colMap, ['bbmverified', 'verifikasibbm', 'bbmverification'], -1) || ''
   ).trim();
+  const noTransaksiBBM = String(
+    getColCell(row, colMap, ['notransaksibbm', 'notransaksi', 'nomortransaksibbm'], -1) || ''
+  ).trim();
 
   const updatedAt = String(getColCell(row, colMap, ['updatedat'], 11) || '').trim();
   const timestamp = String(getColCell(row, colMap, ['timestamp', 'createdat'], 12) || updatedAt).trim();
@@ -168,7 +192,8 @@ function mapRowToUsageItem(row: any[], colMap: Map<string, number>): UsageReport
     isBBM,
     platNomorKendaraan,
     isGenset,
-    bbmVerified
+    bbmVerified,
+    noTransaksiBBM
   };
 }
 

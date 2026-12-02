@@ -42,7 +42,12 @@ interface AdminBackupVerificationModalProps {
   spreadsheetId?: string;
   googleToken?: string;
   onVerifyActivity: (activity: UserActivity) => Promise<void>;
-  onUpdateBbmVerified?: (item: UsageReportItem, nextBbmVerified: string) => Promise<void>;
+  onUpdateBbmVerified?: (
+    item: UsageReportItem,
+    nextBbmVerified: string,
+    nextNoTransaksiBBM?: string,
+    alreadyPersistedOnServer?: boolean
+  ) => Promise<void>;
   onRefresh?: () => Promise<void>;
   onPreviewDocument?: (doc: { url: string; fileId?: string; title: string }) => void;
 }
@@ -192,8 +197,9 @@ export const AdminBackupVerificationModal: React.FC<AdminBackupVerificationModal
   // All BBM usage items fetched from server (/api/laporan?allBbm=true) so CLOSED requests are also included
   const [serverBbmItems, setServerBbmItems] = useState<UsageReportItem[]>([]);
   const [isLoadingBbmItems, setIsLoadingBbmItems] = useState(false);
-  // Optimistic local overrides for bbmVerified by uppercase ItemUID
+  // Optimistic local overrides for bbmVerified and noTransaksiBBM by uppercase ItemUID
   const [localBbmOverrides, setLocalBbmOverrides] = useState<Record<string, string>>({});
+  const [localNoTransOverrides, setLocalNoTransOverrides] = useState<Record<string, string>>({});
 
   const effectiveSpreadsheetId = spreadsheetId || SPREADSHEET_ID;
 
@@ -285,12 +291,15 @@ export const AdminBackupVerificationModal: React.FC<AdminBackupVerificationModal
         continue;
       }
       const overrideVal = localBbmOverrides[key];
-      result.push(
-        overrideVal !== undefined ? { ...item, bbmVerified: overrideVal } : item
-      );
+      const overrideNoTrans = localNoTransOverrides[key];
+      result.push({
+        ...item,
+        ...(overrideVal !== undefined ? { bbmVerified: overrideVal } : {}),
+        ...(overrideNoTrans !== undefined ? { noTransaksiBBM: overrideNoTrans } : {})
+      });
     }
     return result;
-  }, [serverBbmItems, usageItems, requestMap, localBbmOverrides]);
+  }, [serverBbmItems, usageItems, requestMap, localBbmOverrides, localNoTransOverrides]);
 
   const pendingBbmItems = useMemo(() => {
     return mergedBbmItems
@@ -363,6 +372,7 @@ export const AdminBackupVerificationModal: React.FC<AdminBackupVerificationModal
         item.tanggalPenggunaan,
         String(item.nominal),
         item.bbmVerified || 'belum diverifikasi',
+        item.noTransaksiBBM || '',
         item.isGenset === true
           ? 'bbm genset'
           : item.isGenset === false && !(isMbp && vehicleType === 'Sepeda Motor')
@@ -505,9 +515,12 @@ export const AdminBackupVerificationModal: React.FC<AdminBackupVerificationModal
           platNomorInput: cleanPlat,
           vehicleType,
           isGenset: item.isGenset,
-          isMbpUser: isMbp
+          isMbpUser: isMbp,
+          itemId: item.id,
+          spreadsheetId: effectiveSpreadsheetId,
+          persistToSheet: true
         },
-        { timeoutMs: 30000 }
+        { timeoutMs: 55000 }
       );
 
       if (!res.success || !res.bbmVerified) {
@@ -517,10 +530,31 @@ export const AdminBackupVerificationModal: React.FC<AdminBackupVerificationModal
         return;
       }
 
-      await onUpdateBbmVerified(item, res.bbmVerified);
-      setLocalBbmOverrides(prev => ({ ...prev, [item.id.trim().toUpperCase()]: res.bbmVerified }));
+      const detectedNoTrans = res.extracted?.noTransaksiNota || '';
+      await onUpdateBbmVerified(
+        item,
+        res.bbmVerified,
+        detectedNoTrans || undefined,
+        Boolean(res.persistedToSheet)
+      );
+      const itemKey = item.id.trim().toUpperCase();
+      setLocalBbmOverrides(prev => ({ ...prev, [itemKey]: res.bbmVerified }));
+      if (detectedNoTrans) {
+        setLocalNoTransOverrides(prev => ({ ...prev, [itemKey]: detectedNoTrans }));
+      }
+      setServerBbmItems(prev =>
+        prev.map(u =>
+          u.id.trim().toUpperCase() === itemKey
+            ? {
+                ...u,
+                bbmVerified: res.bbmVerified,
+                ...(detectedNoTrans ? { noTransaksiBBM: detectedNoTrans } : {})
+              }
+            : u
+        )
+      );
       setLastVerifiedInfo(
-        `Hasil AI untuk ${item.requestId} (${formatDisplayDate(item.tanggalPenggunaan)}): "${res.bbmVerified}" telah disimpan ke kolom BBMVerified.`
+        `Hasil AI untuk ${item.requestId} (${formatDisplayDate(item.tanggalPenggunaan)}): "${res.bbmVerified}"${detectedNoTrans ? ` (No. Trans: ${detectedNoTrans})` : ''} telah disimpan.`
       );
     } catch (err: any) {
       setErrorMessage(err?.message || 'Gagal menyimpan hasil cek AI ke Google Sheets.');
@@ -542,6 +576,7 @@ export const AdminBackupVerificationModal: React.FC<AdminBackupVerificationModal
       if (onRefresh) tasks.push(onRefresh());
       await Promise.all(tasks);
       setLocalBbmOverrides({});
+      setLocalNoTransOverrides({});
     } catch (err: any) {
       setErrorMessage(err?.message || 'Gagal menyegarkan data dari Google Sheets.');
     } finally {
@@ -948,6 +983,14 @@ export const AdminBackupVerificationModal: React.FC<AdminBackupVerificationModal
                                     <span>Belum Diverifikasi</span>
                                   </span>
                                 )}
+                                {item.noTransaksiBBM && (
+                                  <span
+                                    className="inline-flex items-center gap-1 text-[10px] font-mono font-semibold text-slate-600 bg-slate-100 border border-slate-200 px-1.5 py-0.5 rounded"
+                                    title={`Nomor Transaksi Struk BBM: ${item.noTransaksiBBM}`}
+                                  >
+                                    No. Trans: {item.noTransaksiBBM}
+                                  </span>
+                                )}
                               </div>
                               {item.keterangan && (
                                 <p
@@ -1109,7 +1152,7 @@ export const AdminBackupVerificationModal: React.FC<AdminBackupVerificationModal
                             </p>
                           )}
 
-                          <div>
+                          <div className="flex flex-wrap items-center gap-1.5">
                             {currentStatus ? (
                               <span className="inline-flex items-center gap-1.5 text-[11px] font-bold text-rose-700 bg-rose-50 border border-rose-200 px-2 py-0.5 rounded-lg">
                                 <AlertTriangle className="w-3 h-3 text-rose-600 shrink-0" />
@@ -1119,6 +1162,14 @@ export const AdminBackupVerificationModal: React.FC<AdminBackupVerificationModal
                               <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-amber-800 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded-lg">
                                 <Clock className="w-3 h-3 text-amber-600 shrink-0" />
                                 <span>Belum Diverifikasi (Kosong)</span>
+                              </span>
+                            )}
+                            {item.noTransaksiBBM && (
+                              <span
+                                className="inline-flex items-center gap-1 text-[10px] font-mono font-semibold text-slate-600 bg-slate-100 border border-slate-200 px-2 py-0.5 rounded-lg"
+                                title={`Nomor Transaksi Struk BBM: ${item.noTransaksiBBM}`}
+                              >
+                                No. Trans: {item.noTransaksiBBM}
                               </span>
                             )}
                           </div>

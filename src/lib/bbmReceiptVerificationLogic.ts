@@ -12,6 +12,9 @@ export interface ExtractedBbmReceiptData {
   tanggalNota: string; // YYYY-MM-DD or ''
   platNomorNota: string; // sanitized uppercase alphanumeric e.g. 'B1234XYZ' or ''
   jenisBbm: string; // e.g. 'Pertalite', 'Pertamax', 'Solar', 'Dexlite', etc.
+  noTransaksiNota: string; // sanitized receipt transaction number e.g. '045812' or ''
+  kodeSpbu?: string; // optional SPBU code e.g. '34.134.08' or ''
+  isNonStandardHandwritten?: boolean; // true if receipt is handwritten / non-standard SPBU receipt
   summary: string;
 }
 
@@ -22,6 +25,8 @@ export interface BbmVerificationInput {
   vehicleType: BbmVehicleType;
   isGenset?: boolean;
   isMbpUser?: boolean;
+  duplicateOfRequestUid?: string;
+  duplicateNoTransaksi?: string;
 }
 
 export interface BbmVerificationEvaluation {
@@ -36,6 +41,10 @@ export interface BbmVerificationEvaluation {
   platSkipReason?: string;
   mbpFuelTypeMatch: boolean | null;
   mbpExpectedType?: 'GENSET' | 'PICKUP' | null;
+  noTransaksiNota?: string;
+  isDuplicateReceipt?: boolean;
+  duplicateOfRequestUid?: string;
+  isNonStandardHandwritten?: boolean;
   needsEscalation: boolean;
 }
 
@@ -221,6 +230,42 @@ export function isNonPertaliteKnownFuel(jenisBbm?: string | null): boolean {
   );
 }
 
+export function sanitizeNoTransaksiBbm(raw?: string | null): string {
+  const str = String(raw || '').trim();
+  if (!str) return '';
+
+  // Remove common prefixes like "No. Trans:", "No. Struk:", "Trans No.", "Receipt No.", "No. Bon:", "#"
+  const stripped = str
+    .replace(/^(?:no\.?\s*(?:trans(?:aksi)?|struk|bon|nota|urut|ref)|trans(?:action)?\s*(?:no\.?|id|#)|receipt\s*(?:no\.?|id|#)|trx\s*(?:no\.?|id|#)?)\s*[:#\-=]?\s*/i, '')
+    .trim();
+
+  // Keep uppercase alphanumeric and internal hyphen/dot/slash, strip spaces
+  const cleaned = stripped
+    .toUpperCase()
+    .replace(/\s+/g, '')
+    .replace(/^[^A-Z0-9]+|[^A-Z0-9]+$/g, '');
+
+  if (!cleaned || cleaned.length < 3) return '';
+  if (['NULL', 'NONE', 'UNDEFINED', 'TIDAKADA', 'NA', 'N/A', '000', '0000'].includes(cleaned)) {
+    return '';
+  }
+  return cleaned;
+}
+
+export function normalizeNoTransaksiForComparison(raw?: string | null): string {
+  const sanitized = sanitizeNoTransaksiBbm(raw);
+  if (!sanitized) return '';
+  const alnum = sanitized.replace(/[^A-Z0-9]/g, '');
+  if (!alnum || alnum.length < 3) return '';
+  // If purely numeric, strip leading zeros (while keeping at least 3 chars) so "0045812" matches "45812"
+  if (/^\d+$/.test(alnum)) {
+    const noLeadingZeros = alnum.replace(/^0+/, '');
+    if (!noLeadingZeros) return '';
+    return noLeadingZeros.length >= 3 ? noLeadingZeros : alnum;
+  }
+  return alnum;
+}
+
 function joinIndonesianList(parts: string[]): string {
   if (parts.length === 0) return '';
   if (parts.length === 1) return parts[0];
@@ -241,12 +286,17 @@ export function sanitizeExtractedReceiptData(raw: any): ExtractedBbmReceiptData 
     tanggalNota: normalizeReceiptDateToYmd(raw?.tanggalNota),
     platNomorNota: normalizePlatForBbmCheck(raw?.platNomorNota),
     jenisBbm: String(raw?.jenisBbm || '').trim(),
+    noTransaksiNota: sanitizeNoTransaksiBbm(raw?.noTransaksiNota),
+    kodeSpbu: String(raw?.kodeSpbu || '').trim(),
+    isNonStandardHandwritten: Boolean(raw?.isNonStandardHandwritten),
     summary: String(raw?.summary || '').trim(),
   };
 }
 
 /**
  * Deterministic verification rules:
+ * - Nota Non-Standard / Tulisan Tangan: jika nota BBM menggunakan tulisan tangan / bon manual (bukan struk cetak mesin SPBU),
+ *   langsung ditandai Gagal Verifikasi dengan catatan "Nota tidak standard nota BBM".
  * - Sepeda Motor: nota BBM tidak menampilkan Plat Nomor -> cek Nominal & Tanggal saja.
  * - Mobil: nota BBM menampilkan Plat Nomor saat pengisian BBM Pertalite -> cek Nominal, Tanggal, dan Plat Nomor.
  *   Untuk Mobil non-Pertalite (Pertamax/Solar/Dexlite/dll.): jika plat tidak tercetak pada nota, tidak dianggap mismatch;
@@ -254,6 +304,8 @@ export function sanitizeExtractedReceiptData(raw: any): ExtractedBbmReceiptData 
  * - BBM Genset (MBP): pengisian jerigen tidak wajib plat nomor pada nota -> cek Nominal & Tanggal saja.
  * - Kendaraan belum teridentifikasi: jika plat tercetak pada nota dan berbeda, ditandai Plat Nomor tidak sesuai;
  *   jika tidak tercetak, tidak memicu false mismatch.
+ * - Deteksi Nota Duplikat: jika No. Transaksi pada nota sudah pernah digunakan pada item laporan lain yang aktif,
+ *   ditandai "Nota Duplikat (No. Trans: ... sudah dipakai di ...)".
  */
 export function evaluateBbmReceiptVerification(
   extracted: ExtractedBbmReceiptData,
@@ -266,6 +318,30 @@ export function evaluateBbmReceiptVerification(
   const nominalNota = extracted.nominalNota;
   const tanggalNota = normalizeReceiptDateToYmd(extracted.tanggalNota);
   const platNota = normalizePlatForBbmCheck(extracted.platNomorNota);
+  const noTransaksiNota = sanitizeNoTransaksiBbm(extracted.noTransaksiNota);
+
+  // Non-standard / handwritten receipt check
+  if (extracted.isNonStandardHandwritten) {
+    return {
+      bbmVerified: 'Nota tidak standard nota BBM',
+      isVerified: false,
+      mismatches: ['Nota tidak standard nota BBM'],
+      unreadableFields: [],
+      nominalMatch:
+        nominalNota !== null && nominalNota > 0 && nominalInput > 0
+          ? Math.abs(nominalNota - nominalInput) <= 5
+          : null,
+      tanggalMatch: tanggalNota && tanggalInput ? tanggalNota === tanggalInput : null,
+      platMatch: null,
+      platChecked: false,
+      mbpFuelTypeMatch: null,
+      mbpExpectedType: null,
+      noTransaksiNota: '',
+      isDuplicateReceipt: false,
+      isNonStandardHandwritten: true,
+      needsEscalation: extracted.confidence < 80,
+    };
+  }
 
   // Completely unreadable image / not a fuel receipt
   if (!extracted.isReceiptReadable || (nominalNota === null && !tanggalNota)) {
@@ -280,6 +356,9 @@ export function evaluateBbmReceiptVerification(
       platChecked: false,
       mbpFuelTypeMatch: null,
       mbpExpectedType: null,
+      noTransaksiNota: '',
+      isDuplicateReceipt: false,
+      isNonStandardHandwritten: false,
       needsEscalation: true,
     };
   }
@@ -290,7 +369,7 @@ export function evaluateBbmReceiptVerification(
   let mbpFuelMismatchNote = '';
   let mbpFuelTypeMatch: boolean | null = null;
   let mbpExpectedType: 'GENSET' | 'PICKUP' | null = null;
-  let needsEscalation = extracted.confidence < 75;
+  let needsEscalation = extracted.confidence < 80;
 
   // 1. Nominal Check (small Rp 5 tolerance for SPBU dispenser decimal rounding)
   let nominalMatch: boolean | null = null;
@@ -298,7 +377,6 @@ export function evaluateBbmReceiptVerification(
     nominalMatch = Math.abs(nominalNota - nominalInput) <= 5;
     if (!nominalMatch) {
       mismatches.push('Nominal');
-      needsEscalation = true;
     }
   } else {
     nominalMatch = null;
@@ -312,7 +390,6 @@ export function evaluateBbmReceiptVerification(
     tanggalMatch = tanggalNota === tanggalInput;
     if (!tanggalMatch) {
       mismatches.push('Tanggal');
-      needsEscalation = true;
     }
   } else if (!tanggalNota) {
     tanggalMatch = null;
@@ -334,7 +411,6 @@ export function evaluateBbmReceiptVerification(
       } else {
         mbpFuelTypeMatch = false;
         mbpFuelMismatchNote = 'Jenis BBM tidak sesuai (Pertamina Dex = BBM Genset)';
-        needsEscalation = true;
       }
     } else if (extracted.jenisBbm) {
       mbpExpectedType = 'PICKUP';
@@ -343,7 +419,6 @@ export function evaluateBbmReceiptVerification(
       } else if (pertalite) {
         mbpFuelTypeMatch = false;
         mbpFuelMismatchNote = 'Jenis BBM tidak sesuai (Pertalite = BBM Kendaraan)';
-        needsEscalation = true;
       }
     } else if (!extracted.jenisBbm) {
       // Fuel name unreadable on MBP receipt: escalate to Flash so it tries harder to read Pertalite vs Pertamina Dex
@@ -366,7 +441,6 @@ export function evaluateBbmReceiptVerification(
       } else {
         platMatch = false;
         mismatches.push('Plat Nomor');
-        needsEscalation = true;
       }
     } else {
       platChecked = false;
@@ -383,7 +457,6 @@ export function evaluateBbmReceiptVerification(
       } else {
         platMatch = false;
         mismatches.push('Plat Nomor');
-        needsEscalation = true;
       }
     } else {
       platChecked = false;
@@ -411,7 +484,6 @@ export function evaluateBbmReceiptVerification(
       } else {
         platMatch = false;
         mismatches.push('Plat Nomor');
-        needsEscalation = true;
       }
     } else if (platNota) {
       // Non-Pertalite or unspecified fuel, but receipt DOES print a plate number -> verify it
@@ -421,7 +493,6 @@ export function evaluateBbmReceiptVerification(
       } else {
         platMatch = false;
         mismatches.push('Plat Nomor');
-        needsEscalation = true;
       }
     } else if (nonPertaliteKnown) {
       // Mobil filling Pertamax/Solar/Dexlite/Pertamina Dex without plate on receipt -> valid
@@ -445,7 +516,6 @@ export function evaluateBbmReceiptVerification(
       } else {
         platMatch = false;
         mismatches.push('Plat Nomor');
-        needsEscalation = true;
       }
     } else {
       platChecked = false;
@@ -454,12 +524,21 @@ export function evaluateBbmReceiptVerification(
     }
   }
 
+  // 5. Duplicate Transaction Number Check (if provided from database lookup)
+  const duplicateOfRequestUid = String(input.duplicateOfRequestUid || '').trim();
+  const duplicateNoTransaksi = sanitizeNoTransaksiBbm(input.duplicateNoTransaksi || noTransaksiNota);
+  const isDuplicateReceipt = Boolean(duplicateOfRequestUid && duplicateNoTransaksi);
+  const duplicateReceiptNote = isDuplicateReceipt
+    ? `Nota Duplikat (No. Trans: ${duplicateNoTransaksi} sudah dipakai di ${duplicateOfRequestUid})`
+    : '';
+
   // Build final BBMVerified string
   if (
     mismatches.length === 0 &&
     unreadableFields.length === 0 &&
     !missingPlatOnMobilPertalite &&
-    !mbpFuelMismatchNote
+    !mbpFuelMismatchNote &&
+    !duplicateReceiptNote
   ) {
     return {
       bbmVerified: 'Verified',
@@ -473,11 +552,16 @@ export function evaluateBbmReceiptVerification(
       platSkipReason,
       mbpFuelTypeMatch,
       mbpExpectedType,
+      noTransaksiNota,
+      isDuplicateReceipt: false,
       needsEscalation,
     };
   }
 
   const segments: string[] = [];
+  if (duplicateReceiptNote) {
+    segments.push(duplicateReceiptNote);
+  }
   if (mismatches.length > 0) {
     segments.push(`${joinIndonesianList(mismatches)} tidak sesuai`);
   }
@@ -492,6 +576,7 @@ export function evaluateBbmReceiptVerification(
   }
 
   const allMismatches = [...mismatches];
+  if (duplicateReceiptNote) allMismatches.push('Nota Duplikat');
   if (mbpFuelMismatchNote) allMismatches.push('Jenis BBM');
   if (missingPlatOnMobilPertalite) allMismatches.push('Plat Nomor');
 
@@ -507,6 +592,9 @@ export function evaluateBbmReceiptVerification(
     platSkipReason,
     mbpFuelTypeMatch,
     mbpExpectedType,
-    needsEscalation: true,
+    noTransaksiNota,
+    isDuplicateReceipt,
+    duplicateOfRequestUid: duplicateOfRequestUid || undefined,
+    needsEscalation,
   };
 }

@@ -7,7 +7,7 @@ import { google } from 'googleapis';
 import { googleAuthRouter } from './googleRoutes.js';
 import { pushRouter } from './pushRoutes.js';
 import { historyRouter } from './historyRoutes.js';
-import { usageRouter, invalidateUsageCache } from './usageRoutes.js';
+import { usageRouter, invalidateUsageCache, updateUsageCacheItemInPlace } from './usageRoutes.js';
 import { activityRouter } from './activityRoutes.js';
 import { authRouter } from './authRoutes.js';
 import { requireFirebaseAuth } from './authMiddleware.js';
@@ -15,7 +15,11 @@ import { getServiceAccountAuth, getServerAccessToken } from '../lib/serverGoogle
 import {
   BbmVehicleType,
   evaluateBbmReceiptVerification,
+  normalizeNoTransaksiForComparison,
+  normalizeReceiptDateToYmd,
+  parseReceiptNominal,
   sanitizeExtractedReceiptData,
+  sanitizeNoTransaksiBbm,
 } from '../lib/bbmReceiptVerificationLogic.js';
 
 dotenv.config({ override: true });
@@ -118,15 +122,32 @@ async function fetchImageAsBase64(
     }
   }
 
-  // 1. If user provided a valid OAuth access token, try lightweight thumbnailLink first, then fallback to alt=media
-  if (fileId && !fileId.includes('/') && googleAccessToken) {
+  // 1. Resolve active token (Service Account token first, or valid user OAuth token) so Drive API succeeds on the first try
+  let effectiveDriveToken =
+    typeof googleAccessToken === 'string' &&
+    googleAccessToken.trim() &&
+    googleAccessToken !== 'mock_demo_token'
+      ? googleAccessToken.trim()
+      : '';
+  if (!effectiveDriveToken) {
+    try {
+      const saTokenRes = await getServerAccessToken();
+      if (saTokenRes.token) {
+        effectiveDriveToken = saTokenRes.token;
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  if (fileId && !fileId.includes('/') && effectiveDriveToken) {
     try {
       // 1a. Try thumbnail link for smaller payload & fast AI processing
       const metaRes = await fetch(`https://www.googleapis.com/drive/v3/files/${fileId}?fields=thumbnailLink`, {
         headers: {
-          Authorization: `Bearer ${googleAccessToken}`,
+          Authorization: `Bearer ${effectiveDriveToken}`,
         },
-        signal: AbortSignal.timeout(8000),
+        signal: AbortSignal.timeout(5000),
       });
       if (metaRes.ok) {
         const metaData = await metaRes.json().catch(() => null);
@@ -134,9 +155,9 @@ async function fetchImageAsBase64(
           const thumbUrl = metaData.thumbnailLink.replace(/=s\d+/, '=s1024');
           const thumbRes = await fetch(thumbUrl, {
             headers: {
-              Authorization: `Bearer ${googleAccessToken}`,
+              Authorization: `Bearer ${effectiveDriveToken}`,
             },
-            signal: AbortSignal.timeout(8000),
+            signal: AbortSignal.timeout(6000),
           });
           if (thumbRes.ok) {
             const contentType = (thumbRes.headers.get('content-type') || '').toLowerCase();
@@ -155,9 +176,9 @@ async function fetchImageAsBase64(
       // 1b. Fallback to full binary media
       const driveRes = await fetch(`https://www.googleapis.com/drive/v3/files/${fileId}?alt=media`, {
         headers: {
-          Authorization: `Bearer ${googleAccessToken}`,
+          Authorization: `Bearer ${effectiveDriveToken}`,
         },
-        signal: AbortSignal.timeout(10000),
+        signal: AbortSignal.timeout(8000),
       });
       if (driveRes.ok) {
         const contentType = (driveRes.headers.get('content-type') || '').toLowerCase();
@@ -171,7 +192,7 @@ async function fetchImageAsBase64(
         }
       }
     } catch (tokenErr) {
-      console.warn('OAuth token fetch on server failed:', tokenErr);
+      console.warn('Drive API token fetch on server failed:', tokenErr);
     }
   }
 
@@ -429,10 +450,9 @@ ${activityInfo ? `Informasi Kegiatan yang Dilaporkan: ${JSON.stringify(activityI
 Berikan analisis yang objektif, teliti, dan terstruktur dalam format JSON.`;
 
     const candidateModels = [
-      'gemini-3.1-flash-lite',
-      'gemini-4-hydrogen',
-      'gemini-3-flash-preview',
       'gemini-3.1-flash-lite-preview',
+      'gemini-3-flash-preview',
+      'gemini-2.5-flash',
     ];
     let response: any = null;
     let lastModelError: any = null;
@@ -784,12 +804,34 @@ const BBM_RECEIPT_EXTRACTION_SCHEMA = {
       type: Type.STRING,
       description: 'Jenis atau nama produk BBM yang tertera pada struk (misal "Pertalite", "Pertamax", "Bio Solar", "Dexlite", "Pertamina Dex", "Pertamax Turbo", "Shell Super", dll). Kosongkan ("") jika tidak tertera.',
     },
+    noTransaksiNota: {
+      type: Type.STRING,
+      description: 'Nomor Transaksi / No. Trans / No. Struk / Trans No. / Receipt No. / No. Bon yang tercetak pada struk SPBU (misal "104829", "000045812", dll). Hanya ambil kode/angka nomor transaksinya saja tanpa label "No. Trans:". Kosongkan ("") jika tidak ada atau tidak terbaca.',
+    },
+    kodeSpbu: {
+      type: Type.STRING,
+      description: 'Nomor atau kode identitas SPBU yang tercetak pada struk (misal "34.134.08" atau "31.123.01"). Kosongkan ("") jika tidak terbaca.',
+    },
+    isNonStandardHandwritten: {
+      type: Type.BOOLEAN,
+      description: 'Bernilai true JIKA nota BBM merupakan nota non-standar yang menggunakan tulisan tangan (misal bon kontan tulis tangan, kuitansi manual, nota eceran/pertamini tulis tangan, atau struk yang nominal/tanggal/rincian BBM-nya ditulis dengan tangan/pulpen, bukan tercetak otomatis dari mesin printer SPBU). Bernilai false jika merupakan struk cetak mesin printer SPBU resmi.',
+    },
     summary: {
       type: Type.STRING,
       description: 'Ringkasan sangat singkat (maks 1 kalimat bahasa Indonesia) mengenai informasi yang terbaca di nota BBM.',
     },
   },
-  required: ['isReceiptReadable', 'confidence', 'nominalNota', 'tanggalNota', 'platNomorNota', 'jenisBbm', 'summary'],
+  required: [
+    'isReceiptReadable',
+    'confidence',
+    'nominalNota',
+    'tanggalNota',
+    'platNomorNota',
+    'jenisBbm',
+    'noTransaksiNota',
+    'isNonStandardHandwritten',
+    'summary',
+  ],
 };
 
 function columnIndexToLetter(colIdx: number): string {
@@ -802,14 +844,291 @@ function columnIndexToLetter(colIdx: number): string {
   return letter;
 }
 
+async function resolveActiveSheetsToken(googleAccessToken?: string): Promise<string> {
+  try {
+    const serverTokenRes = await getServerAccessToken();
+    if (serverTokenRes.token) {
+      return serverTokenRes.token;
+    }
+  } catch {
+    // fallback to googleAccessToken below
+  }
+  if (
+    typeof googleAccessToken === 'string' &&
+    googleAccessToken.trim() &&
+    googleAccessToken !== 'mock_demo_token'
+  ) {
+    return googleAccessToken.trim();
+  }
+  return '';
+}
+
+async function expandLaporanGridColumnsIfNeededOnServer(
+  activeToken: string,
+  spreadsheetId: string,
+  minColumns: number
+): Promise<boolean> {
+  try {
+    const metaRes = await fetch(
+      `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}?fields=sheets.properties(sheetId,title,gridProperties.columnCount)`,
+      { headers: { Authorization: `Bearer ${activeToken}` } }
+    );
+    if (!metaRes.ok) return false;
+    const meta = await metaRes.json();
+    const targetSheet = (meta?.sheets || []).find(
+      (s: any) => String(s?.properties?.title || '').trim().toLowerCase() === 'laporan'
+    );
+    if (!targetSheet) return false;
+
+    const currentCols = Number(targetSheet.properties?.gridProperties?.columnCount || 0);
+    const sheetId = targetSheet.properties?.sheetId;
+    if (typeof sheetId !== 'number' || currentCols >= minColumns) return false;
+
+    const addCols = Math.max(minColumns - currentCols, 4);
+    const batchRes = await fetch(
+      `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}:batchUpdate`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${activeToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          requests: [
+            {
+              appendDimension: {
+                sheetId,
+                dimension: 'COLUMNS',
+                length: addCols,
+              },
+            },
+          ],
+        }),
+      }
+    );
+    return batchRes.ok;
+  } catch {
+    return false;
+  }
+}
+
+interface DuplicateCheckCacheEntry {
+  spreadsheetId: string;
+  timestamp: number;
+  laporanRows: any[][];
+  cancelledUids: Set<string>;
+}
+
+let duplicateCheckMemoryCache: DuplicateCheckCacheEntry | null = null;
+const DUPLICATE_CHECK_CACHE_TTL_MS = 90 * 1000; // 90 seconds in-memory cache for rapid batch AI checks
+
+function updateDuplicateCheckCacheInPlace(
+  spreadsheetId: string,
+  itemId: string,
+  bbmVerified: string,
+  noTransaksiBBM?: string
+): void {
+  if (!duplicateCheckMemoryCache || duplicateCheckMemoryCache.spreadsheetId !== spreadsheetId) {
+    return;
+  }
+  const rows = duplicateCheckMemoryCache.laporanRows;
+  if (!rows || rows.length <= 1) return;
+
+  const lHeaders = (rows[0] || []).map((h: any) =>
+    String(h || '').trim().toLowerCase().replace(/[^a-z0-9]/g, '')
+  );
+  let itemUidIdx = lHeaders.findIndex((h: string) => h === 'itemuid' || h === 'itemid' || h === 'id');
+  if (itemUidIdx === -1) itemUidIdx = 0;
+  const bbmVerIdx = lHeaders.findIndex(
+    (h: string) => h === 'bbmverified' || h === 'verifikasibbm' || h === 'bbmverification'
+  );
+  const noTransIdx = lHeaders.findIndex(
+    (h: string) => h === 'notransaksibbm' || h === 'notransaksi' || h === 'nomortransaksibbm'
+  );
+
+  const targetUpper = itemId.trim().toUpperCase();
+  for (let i = 1; i < rows.length; i++) {
+    const row = rows[i];
+    if (!Array.isArray(row)) continue;
+    if (String(row[itemUidIdx] || '').trim().toUpperCase() === targetUpper) {
+      if (bbmVerIdx !== -1) row[bbmVerIdx] = bbmVerified;
+      if (noTransIdx !== -1 && noTransaksiBBM) row[noTransIdx] = noTransaksiBBM;
+      break;
+    }
+  }
+}
+
+async function findDuplicateBbmTransactionOnServer(params: {
+  spreadsheetId?: string;
+  currentItemId?: string;
+  noTransaksiNota: string;
+  tanggalNota?: string;
+  tanggalInput?: string;
+  nominalNota?: number | null;
+  nominalInput?: number;
+  googleAccessToken?: string;
+}): Promise<{ duplicateOfRequestUid: string; duplicateOfItemId: string } | null> {
+  const targetNorm = normalizeNoTransaksiForComparison(params.noTransaksiNota);
+  if (!targetNorm) return null;
+
+  const targetSpreadsheetId =
+    (typeof params.spreadsheetId === 'string' &&
+    params.spreadsheetId.trim() &&
+    params.spreadsheetId !== 'mock_sheet_id'
+      ? params.spreadsheetId.trim()
+      : '') || readServerConfig().spreadsheetId;
+  if (!targetSpreadsheetId) return null;
+
+  try {
+    let laporanRows: any[][] = [];
+    let cancelledUids = new Set<string>();
+    const now = Date.now();
+
+    if (
+      duplicateCheckMemoryCache &&
+      duplicateCheckMemoryCache.spreadsheetId === targetSpreadsheetId &&
+      now - duplicateCheckMemoryCache.timestamp < DUPLICATE_CHECK_CACHE_TTL_MS
+    ) {
+      laporanRows = duplicateCheckMemoryCache.laporanRows;
+      cancelledUids = duplicateCheckMemoryCache.cancelledUids;
+    } else {
+      const activeToken = await resolveActiveSheetsToken(params.googleAccessToken);
+      if (!activeToken) return null;
+
+      const batchRes = await fetch(
+        `https://sheets.googleapis.com/v4/spreadsheets/${targetSpreadsheetId}/values:batchGet?ranges=Laporan&ranges=Pengajuan!A:I`,
+        {
+          headers: { Authorization: `Bearer ${activeToken}` },
+          signal: AbortSignal.timeout(6000),
+        }
+      );
+      if (!batchRes.ok) return null;
+
+      const batchJson = await batchRes.json();
+      const valueRanges: any[] = Array.isArray(batchJson?.valueRanges) ? batchJson.valueRanges : [];
+      laporanRows = Array.isArray(valueRanges[0]?.values) ? valueRanges[0].values : [];
+      const pengajuanRows: any[][] = Array.isArray(valueRanges[1]?.values) ? valueRanges[1].values : [];
+
+      if (pengajuanRows.length > 1) {
+        const pHeaders = (pengajuanRows[0] || []).map((h: any) =>
+          String(h || '').trim().toLowerCase().replace(/[^a-z0-9]/g, '')
+        );
+        let pUidIdx = pHeaders.findIndex((h: string) => h === 'uid' || h === 'requestid');
+        if (pUidIdx === -1) pUidIdx = 0;
+        let pStatusIdx = pHeaders.findIndex((h: string) => h === 'status');
+        if (pStatusIdx === -1) pStatusIdx = 7;
+
+        for (let i = 1; i < pengajuanRows.length; i++) {
+          const pRow = pengajuanRows[i] || [];
+          const pUid = String(pRow[pUidIdx] || '').trim().toUpperCase();
+          const pStatus = String(pRow[pStatusIdx] || '').trim().toUpperCase();
+          if (pUid && pStatus === 'CANCELLED') {
+            cancelledUids.add(pUid);
+          }
+        }
+      }
+
+      duplicateCheckMemoryCache = {
+        spreadsheetId: targetSpreadsheetId,
+        timestamp: now,
+        laporanRows,
+        cancelledUids,
+      };
+    }
+
+    if (laporanRows.length <= 1) return null;
+
+    const lHeaders = (laporanRows[0] || []).map((h: any) =>
+      String(h || '').trim().toLowerCase().replace(/[^a-z0-9]/g, '')
+    );
+    let itemUidIdx = lHeaders.findIndex((h: string) => h === 'itemuid' || h === 'itemid' || h === 'id');
+    if (itemUidIdx === -1) itemUidIdx = 0;
+    let reqUidIdx = lHeaders.findIndex((h: string) => h === 'uid' || h === 'requestid' || h === 'requestuid');
+    if (reqUidIdx === -1) reqUidIdx = 1;
+    let tanggalIdx = lHeaders.findIndex(
+      (h: string) => h === 'tanggalpenggunaan' || h === 'tanggalnota' || h === 'tanggal'
+    );
+    if (tanggalIdx === -1) tanggalIdx = 2;
+    let nominalIdx = lHeaders.findIndex((h: string) => h === 'nominal' || h === 'nominalrp' || h === 'jumlah');
+    if (nominalIdx === -1) nominalIdx = 3;
+    const noTransIdx = lHeaders.findIndex(
+      (h: string) => h === 'notransaksibbm' || h === 'notransaksi' || h === 'nomortransaksibbm'
+    );
+    const bbmVerifiedIdx = lHeaders.findIndex(
+      (h: string) => h === 'bbmverified' || h === 'verifikasibbm' || h === 'bbmverification'
+    );
+
+    if (noTransIdx === -1 && bbmVerifiedIdx === -1) {
+      return null;
+    }
+
+    const currentItemUpper = String(params.currentItemId || '').trim().toUpperCase();
+    const targetDateNota = normalizeReceiptDateToYmd(params.tanggalNota);
+    const targetDateInput = normalizeReceiptDateToYmd(params.tanggalInput);
+    const targetNominalNota = params.nominalNota ?? null;
+    const targetNominalInput = Number(params.nominalInput) || 0;
+
+    for (let i = 1; i < laporanRows.length; i++) {
+      const row = laporanRows[i] || [];
+      const rowItemId = String(row[itemUidIdx] || '').trim();
+      const rowItemUpper = rowItemId.toUpperCase();
+      const rowReqUid = String(row[reqUidIdx] || '').trim();
+      if (!rowItemId || !rowReqUid) continue;
+      if (currentItemUpper && rowItemUpper === currentItemUpper) continue;
+      if (cancelledUids.has(rowReqUid.toUpperCase())) continue;
+
+      let candidateNoTrans = noTransIdx !== -1 ? String(row[noTransIdx] || '').trim() : '';
+      if (!candidateNoTrans && bbmVerifiedIdx !== -1) {
+        const bbmVerStr = String(row[bbmVerifiedIdx] || '').trim();
+        const matchFromVer = bbmVerStr.match(/No\.\s*Trans:\s*([A-Za-z0-9\-./]+)/i);
+        if (matchFromVer && matchFromVer[1]) {
+          candidateNoTrans = matchFromVer[1];
+        }
+      }
+      if (!candidateNoTrans) continue;
+
+      const rowNorm = normalizeNoTransaksiForComparison(candidateNoTrans);
+      if (!rowNorm || rowNorm !== targetNorm) continue;
+
+      // For short sequential numbers (< 6 chars), also verify that either date or nominal matches
+      // so two unrelated SPBUs with short receipt counter numbers on different days/amounts don't collide
+      if (targetNorm.length < 6) {
+        const rowDate = normalizeReceiptDateToYmd(String(row[tanggalIdx] || ''));
+        const rowNominal = parseReceiptNominal(row[nominalIdx]);
+        const dateMatches =
+          Boolean(targetDateNota && rowDate === targetDateNota) ||
+          Boolean(targetDateInput && rowDate === targetDateInput);
+        const nominalMatches =
+          Boolean(targetNominalNota && rowNominal && Math.abs(rowNominal - targetNominalNota) <= 5) ||
+          Boolean(targetNominalInput > 0 && rowNominal && Math.abs(rowNominal - targetNominalInput) <= 5);
+        if (!dateMatches && !nominalMatches) {
+          continue;
+        }
+      }
+
+      return {
+        duplicateOfRequestUid: rowReqUid,
+        duplicateOfItemId: rowItemId,
+      };
+    }
+
+    return null;
+  } catch (err: any) {
+    console.warn('[verify-bbm-receipt] Duplicate transaction check warning:', err?.message || err);
+    return null;
+  }
+}
+
 async function updateLaporanBbmVerifiedOnServer(params: {
   spreadsheetId?: string;
   itemId: string;
   bbmVerified: string;
+  noTransaksiBBM?: string;
   googleAccessToken?: string;
 }): Promise<boolean> {
   const cleanItemId = String(params.itemId || '').trim();
   const cleanBbmVerified = String(params.bbmVerified || '').trim();
+  const cleanNoTransaksi = sanitizeNoTransaksiBbm(params.noTransaksiBBM);
   if (!cleanItemId || !cleanBbmVerified) return false;
 
   const targetSpreadsheetId =
@@ -820,44 +1139,26 @@ async function updateLaporanBbmVerifiedOnServer(params: {
       : '') || readServerConfig().spreadsheetId;
   if (!targetSpreadsheetId) return false;
 
-  let activeToken = '';
-  try {
-    const serverTokenRes = await getServerAccessToken();
-    if (serverTokenRes.token) {
-      activeToken = serverTokenRes.token;
-    }
-  } catch {
-    // fallback to googleAccessToken below
-  }
-  if (
-    !activeToken &&
-    typeof params.googleAccessToken === 'string' &&
-    params.googleAccessToken.trim() &&
-    params.googleAccessToken !== 'mock_demo_token'
-  ) {
-    activeToken = params.googleAccessToken.trim();
-  }
+  const activeToken = await resolveActiveSheetsToken(params.googleAccessToken);
   if (!activeToken) return false;
 
   try {
-    const [headerRes, colARes] = await Promise.all([
-      fetch(`https://sheets.googleapis.com/v4/spreadsheets/${targetSpreadsheetId}/values/Laporan!1:1`, {
-        headers: { Authorization: `Bearer ${activeToken}` },
-      }),
-      fetch(`https://sheets.googleapis.com/v4/spreadsheets/${targetSpreadsheetId}/values/Laporan!A:A`, {
-        headers: { Authorization: `Bearer ${activeToken}` },
-      }),
-    ]);
+    // Combine Laporan!1:1 and Laporan!A:A into a single values:batchGet request (cuts 2 API calls into 1)
+    const batchReadRes = await fetch(
+      `https://sheets.googleapis.com/v4/spreadsheets/${targetSpreadsheetId}/values:batchGet?ranges=Laporan!1:1&ranges=Laporan!A:A`,
+      { headers: { Authorization: `Bearer ${activeToken}` } }
+    );
 
-    if (!headerRes.ok || !colARes.ok) {
+    if (!batchReadRes.ok) {
       return false;
     }
 
-    const [headerJson, colAJson] = await Promise.all([headerRes.json(), colARes.json()]);
-    const rawHeaders: string[] = Array.isArray(headerJson?.values?.[0])
-      ? headerJson.values[0].map((h: any) => String(h || '').trim())
+    const batchReadJson = await batchReadRes.json();
+    const readRanges: any[] = Array.isArray(batchReadJson?.valueRanges) ? batchReadJson.valueRanges : [];
+    const rawHeaders: string[] = Array.isArray(readRanges[0]?.values?.[0])
+      ? readRanges[0].values[0].map((h: any) => String(h || '').trim())
       : [];
-    const colAValues: any[][] = Array.isArray(colAJson?.values) ? colAJson.values : [];
+    const colAValues: any[][] = Array.isArray(readRanges[1]?.values) ? readRanges[1].values : [];
 
     const targetIdUpper = cleanItemId.toUpperCase();
     let rowNumber = -1;
@@ -901,6 +1202,8 @@ async function updateLaporanBbmVerifiedOnServer(params: {
 
     if (bbmColIdx === -1) {
       bbmColIdx = rawHeaders.length > 0 ? rawHeaders.length : 16; // default col Q
+      rawHeaders[bbmColIdx] = 'BBMVerified';
+      await expandLaporanGridColumnsIfNeededOnServer(activeToken, targetSpreadsheetId, bbmColIdx + 1);
       const headerColLetter = columnIndexToLetter(bbmColIdx);
       await fetch(
         `https://sheets.googleapis.com/v4/spreadsheets/${targetSpreadsheetId}/values/Laporan!${headerColLetter}1?valueInputOption=USER_ENTERED`,
@@ -915,21 +1218,114 @@ async function updateLaporanBbmVerifiedOnServer(params: {
       );
     }
 
+    let noTransColIdx = rawHeaders.findIndex((h) => {
+      const norm = h.toLowerCase().replace(/[^a-z0-9]/g, '');
+      return norm === 'notransaksibbm' || norm === 'notransaksi' || norm === 'nomortransaksibbm';
+    });
+
+    if (noTransColIdx === -1) {
+      noTransColIdx = Math.max(rawHeaders.length, bbmColIdx + 1); // default col R (17)
+      rawHeaders[noTransColIdx] = 'NoTransaksiBBM';
+      await expandLaporanGridColumnsIfNeededOnServer(activeToken, targetSpreadsheetId, noTransColIdx + 1);
+      const noTransHeaderLetter = columnIndexToLetter(noTransColIdx);
+      let hdrPutRes = await fetch(
+        `https://sheets.googleapis.com/v4/spreadsheets/${targetSpreadsheetId}/values/Laporan!${noTransHeaderLetter}1?valueInputOption=USER_ENTERED`,
+        {
+          method: 'PUT',
+          headers: {
+            Authorization: `Bearer ${activeToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ values: [['NoTransaksiBBM']] }),
+        }
+      );
+      if (hdrPutRes.status === 400) {
+        const expanded = await expandLaporanGridColumnsIfNeededOnServer(
+          activeToken,
+          targetSpreadsheetId,
+          noTransColIdx + 1
+        );
+        if (expanded) {
+          await fetch(
+            `https://sheets.googleapis.com/v4/spreadsheets/${targetSpreadsheetId}/values/Laporan!${noTransHeaderLetter}1?valueInputOption=USER_ENTERED`,
+            {
+              method: 'PUT',
+              headers: {
+                Authorization: `Bearer ${activeToken}`,
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify({ values: [['NoTransaksiBBM']] }),
+            }
+          );
+        }
+      }
+    }
+
     const colLetter = columnIndexToLetter(bbmColIdx);
-    const updateRes = await fetch(
-      `https://sheets.googleapis.com/v4/spreadsheets/${targetSpreadsheetId}/values/Laporan!${colLetter}${rowNumber}?valueInputOption=USER_ENTERED`,
+    const batchData: { range: string; values: string[][] }[] = [
       {
-        method: 'PUT',
+        range: `Laporan!${colLetter}${rowNumber}`,
+        values: [[cleanBbmVerified]],
+      },
+    ];
+
+    if (cleanNoTransaksi && noTransColIdx >= 0) {
+      const noTransLetter = columnIndexToLetter(noTransColIdx);
+      batchData.push({
+        range: `Laporan!${noTransLetter}${rowNumber}`,
+        values: [[cleanNoTransaksi]],
+      });
+    }
+
+    let updateRes = await fetch(
+      `https://sheets.googleapis.com/v4/spreadsheets/${targetSpreadsheetId}/values:batchUpdate`,
+      {
+        method: 'POST',
         headers: {
           Authorization: `Bearer ${activeToken}`,
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify({ values: [[cleanBbmVerified]] }),
+        body: JSON.stringify({
+          valueInputOption: 'USER_ENTERED',
+          data: batchData,
+        }),
       }
     );
 
+    if (updateRes.status === 400) {
+      await expandLaporanGridColumnsIfNeededOnServer(
+        activeToken,
+        targetSpreadsheetId,
+        Math.max(bbmColIdx, noTransColIdx) + 1
+      );
+      updateRes = await fetch(
+        `https://sheets.googleapis.com/v4/spreadsheets/${targetSpreadsheetId}/values:batchUpdate`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${activeToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            valueInputOption: 'USER_ENTERED',
+            data: batchData,
+          }),
+        }
+      );
+    }
+
     if (updateRes.ok) {
-      invalidateUsageCache();
+      // Update server memory caches in-place so we don't force a full Laporan sheet re-fetch on next read
+      updateUsageCacheItemInPlace(cleanItemId, {
+        bbmVerified: cleanBbmVerified,
+        noTransaksiBBM: cleanNoTransaksi || undefined,
+      });
+      updateDuplicateCheckCacheInPlace(
+        targetSpreadsheetId,
+        cleanItemId,
+        cleanBbmVerified,
+        cleanNoTransaksi || undefined
+      );
       return true;
     }
     return false;
@@ -1026,7 +1422,10 @@ Pedoman penting pembacaan struk SPBU Indonesia:
 2. **tanggalNota**: Konversi tanggal transaksi pada struk ke format YYYY-MM-DD. Struk SPBU di Indonesia umumnya memakai format DD/MM/YYYY, DD-MM-YYYY, atau DD/MM/YY (hari dulu, lalu bulan). Jangan tertukar dengan jam atau nomor struk.
 3. **jenisBbm**: Baca nama produk BBM secara persis seperti tertulis pada struk (misal "Pertalite", "Pertamina Dex", "Dexlite", "Bio Solar", "Solar", "Pertamax", "Pertamax Turbo", "Shell Super", dll.). Bedakan dengan sangat teliti antara **Pertamina Dex** (termasuk singkatan P.DEX / PERTADEX) dengan **Dexlite** maupun **Pertalite**.
 4. **platNomorNota**: Baca Nomor Polisi / Plat Nomor kendaraan HANYA JIKA benar-benar tercetak pada struk (umumnya tercetak pada struk BBM Pertalite mobil / MyPertamina, misal "No. Plat: B 1234 XYZ" atau "Nopol: D1234ABC"). Hapus spasi dan simbol. JIKA TIDAK ADA plat nomor tercetak pada struk (misalnya struk sepeda motor atau Pertamax tanpa plat), WAJIB kosongkan "". Jangan pernah mengarang plat nomor dan jangan mengambil nomor SPBU (misal 34.134.xx), nomor pompa/nozzle, nomor shift, atau nomor transaksi sebagai plat nomor.
-5. **confidence**: Berikan skor kejujuran 0–100. Turunkan di bawah 70 jika kertas thermal pudar, terlipat, buram, silau, atau angka sulit dipastikan.`;
+5. **noTransaksiNota**: Baca Nomor Transaksi / No. Trans / No. Struk / Trans No. / Receipt No. / No. Bon yang tercetak pada struk SPBU (misal "104829", "000045812", dll.). Ambil kode/angka nomor transaksinya saja tanpa kata "No. Trans:". Jangan tertukar dengan Nomor/Kode SPBU (misal 34.134.xx), Nomor Shift, Nomor Pompa/Nozzle, Jam, atau Plat Nomor. Jika tidak ada atau tidak terbaca jelas, kosongkan "".
+6. **kodeSpbu**: Baca Nomor/Kode SPBU jika tercetak pada header struk (misal "34.134.08" atau "31.123.01"). Kosongkan "" jika tidak terbaca.
+7. **isNonStandardHandwritten**: Isi **true** JIKA nota tersebut merupakan nota BBM non-standar yang ditulis tangan (misal bon kontan / kuitansi manual / nota warung atau eceran tulis tangan, atau kertas nota yang tanggal/nominal/jenis BBM-nya ditulis menggunakan pulpen/tulisan tangan, BUKAN hasil cetakan mesin printer SPBU). Isi **false** jika merupakan struk cetak mesin SPBU resmi (meskipun ada coretan kecil/paraf di tepi kertas, selama rincian transaksi utama seperti produk BBM, liter, tanggal, dan total harga tercetak oleh mesin printer SPBU).
+8. **confidence**: Berikan skor kejujuran 0–100. Turunkan di bawah 70 jika kertas thermal pudar, terlipat, buram, silau, atau angka sulit dipastikan.`;
 
     let ai: GoogleGenAI;
     try {
@@ -1041,16 +1440,16 @@ Pedoman penting pembacaan struk SPBU Indonesia:
       });
     }
 
-    const PRIMARY_MODELS = ['gemini-3.1-flash-lite', 'gemini-3.1-flash-lite-preview'];
-    const ESCALATION_MODELS = ['gemini-4-hydrogen', 'gemini-3-flash-preview'];
+    const PRIMARY_MODELS = ['gemini-3.1-flash-lite-preview'];
+    const ESCALATION_MODELS = ['gemini-3-flash-preview', 'gemini-2.5-flash'];
 
     const runExtractionModel = async (modelName: string) => {
       const modelConfig: Record<string, any> = {
         responseMimeType: 'application/json',
         responseSchema: BBM_RECEIPT_EXTRACTION_SCHEMA,
-        abortSignal: AbortSignal.timeout(14000),
+        abortSignal: AbortSignal.timeout(11000),
       };
-      if (modelName === 'gemini-4-hydrogen' || modelName === 'gemini-3-flash-preview') {
+      if (modelName === 'gemini-3-flash-preview') {
         modelConfig.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
       }
 
@@ -1191,12 +1590,35 @@ Pedoman penting pembacaan struk SPBU Indonesia:
       });
     }
 
+    // Check if the extracted transaction number has already been used in another active Laporan item
+    if (finalExtracted.noTransaksiNota) {
+      const duplicateMatch = await findDuplicateBbmTransactionOnServer({
+        spreadsheetId,
+        currentItemId: itemId ? String(itemId) : undefined,
+        noTransaksiNota: finalExtracted.noTransaksiNota,
+        tanggalNota: finalExtracted.tanggalNota,
+        tanggalInput: cleanedTanggalInput,
+        nominalNota: finalExtracted.nominalNota,
+        nominalInput: parsedNominalInput,
+        googleAccessToken,
+      });
+
+      if (duplicateMatch?.duplicateOfRequestUid) {
+        finalEvaluation = evaluateBbmReceiptVerification(finalExtracted, {
+          ...verificationInput,
+          duplicateOfRequestUid: duplicateMatch.duplicateOfRequestUid,
+          duplicateNoTransaksi: finalExtracted.noTransaksiNota,
+        });
+      }
+    }
+
     let persistedToSheet = false;
     if (persistToSheet && itemId && finalEvaluation.bbmVerified) {
       persistedToSheet = await updateLaporanBbmVerifiedOnServer({
         spreadsheetId,
         itemId: String(itemId),
         bbmVerified: finalEvaluation.bbmVerified,
+        noTransaksiBBM: finalExtracted.noTransaksiNota || '',
         googleAccessToken,
       });
     }
@@ -1204,6 +1626,7 @@ Pedoman penting pembacaan struk SPBU Indonesia:
     return res.json({
       success: true,
       bbmVerified: finalEvaluation.bbmVerified,
+      noTransaksiBBM: finalExtracted.noTransaksiNota || '',
       persistedToSheet,
       modelUsed,
       escalated,

@@ -94,7 +94,12 @@ interface UsageReportFormProps {
   onRefreshOfflineQueues?: () => void;
   onSyncOffline?: () => Promise<void>;
   isSyncingOffline?: boolean;
-  onPostSaveBbmVerified?: (item: UsageReportItem, bbmVerified: string, persistedToSheet: boolean) => void;
+  onPostSaveBbmVerified?: (
+    item: UsageReportItem,
+    bbmVerified: string,
+    persistedToSheet: boolean,
+    noTransaksiBBM?: string
+  ) => void;
 }
 
 export const UsageReportForm: React.FC<UsageReportFormProps> = ({
@@ -776,7 +781,11 @@ export const UsageReportForm: React.FC<UsageReportFormProps> = ({
           isBBM,
           platNomorKendaraan: cleanedPlatNomor,
           isGenset: resolvedIsGenset,
-          bbmVerified: isBBM ? finalBbmVerified : ''
+          bbmVerified: isBBM ? finalBbmVerified : '',
+          noTransaksiBBM:
+            !isBBM || isRejectedItemResubmitByUser || Boolean(selectedFile)
+              ? ''
+              : editingItem.noTransaksiBBM || ''
         };
         savedItemForPostSave = updated;
         await onUpdateItem(updated);
@@ -799,7 +808,8 @@ export const UsageReportForm: React.FC<UsageReportFormProps> = ({
           isBBM,
           platNomorKendaraan: cleanedPlatNomor,
           isGenset: resolvedIsGenset,
-          bbmVerified: isBBM ? finalBbmVerified : ''
+          bbmVerified: isBBM ? finalBbmVerified : '',
+          noTransaksiBBM: ''
         };
         savedItemForPostSave = newItem;
         await onAddItem(newItem);
@@ -813,8 +823,8 @@ export const UsageReportForm: React.FC<UsageReportFormProps> = ({
           imageUrl: finalBuktiUrl || undefined,
           googleAccessToken: googleToken || undefined,
           ...currentEvalInput,
-          onVerified: (verifiedStatus, persistedToSheet) => {
-            onPostSaveBbmVerified?.(savedItemForPostSave, verifiedStatus, persistedToSheet);
+          onVerified: (verifiedStatus, persistedToSheet, noTransaksiBBM) => {
+            onPostSaveBbmVerified?.(savedItemForPostSave, verifiedStatus, persistedToSheet, noTransaksiBBM);
           },
         });
       }

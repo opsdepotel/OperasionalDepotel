@@ -72,6 +72,7 @@ export interface UsageReportItem {
   platNomorKendaraan?: string;
   isGenset?: boolean;
   bbmVerified?: string;
+  noTransaksiBBM?: string;
 }
 
 export interface UserProfile {

@@ -172,7 +172,7 @@ const LAPORAN_HEADERS = [
   'BuktiUrl', 'BuktiFileId', 'StatusManager', 'ManagerComment',
   'StatusAdmin', 'AdminComment', 'UpdatedAt',
   'Timestamp',
-  'IsBBM', 'PlatNomorKendaraan', 'IsGenset', 'BBMVerified'
+  'IsBBM', 'PlatNomorKendaraan', 'IsGenset', 'BBMVerified', 'NoTransaksiBBM'
 ];
 
 const USERS_HEADERS = [
@@ -372,6 +372,11 @@ function mapToUsageItem(row: Record<string, any>): UsageReportItem {
     (!hasSheetHeaders && Array.isArray(row._rawRow) && row._rawRow.length > 16 ? row._rawRow[16] : '');
   const bbmVerified = String(rawBbmVerified ?? '').trim();
 
+  const rawNoTransaksiBbm =
+    row.NoTransaksiBBM ?? row.noTransaksiBBM ?? row['No Transaksi BBM'] ?? row.NoTransaksi ?? row.noTransaksi ??
+    (!hasSheetHeaders && Array.isArray(row._rawRow) && row._rawRow.length > 17 ? row._rawRow[17] : '');
+  const noTransaksiBBM = String(rawNoTransaksiBbm ?? '').trim();
+
   return {
     id: String(row.ItemUID || row.itemUid || row.ItemID || row.id || '').trim(),
     requestId: String(row.UID || row.uid || row.requestId || '').trim(),
@@ -389,7 +394,8 @@ function mapToUsageItem(row: Record<string, any>): UsageReportItem {
     isBBM,
     platNomorKendaraan,
     isGenset,
-    bbmVerified
+    bbmVerified,
+    noTransaksiBBM
   };
 }
 
@@ -2121,6 +2127,44 @@ export function invalidateClosedUsageItemsCache(uid?: string): void {
   }
 }
 
+export function updateCachedBbmUsageItemInPlace(
+  itemId: string,
+  updates: { bbmVerified?: string; noTransaksiBBM?: string }
+): void {
+  const cleanId = (itemId || '').trim().toUpperCase();
+  if (!cleanId) return;
+
+  for (const [, entry] of allBbmUsageMemoryCache.entries()) {
+    if (!Array.isArray(entry.data)) continue;
+    for (let i = 0; i < entry.data.length; i++) {
+      if ((entry.data[i].id || '').trim().toUpperCase() === cleanId) {
+        entry.data[i] = {
+          ...entry.data[i],
+          ...(updates.bbmVerified !== undefined ? { bbmVerified: updates.bbmVerified } : {}),
+          ...(updates.noTransaksiBBM !== undefined && updates.noTransaksiBBM !== ''
+            ? { noTransaksiBBM: updates.noTransaksiBBM }
+            : {})
+        };
+      }
+    }
+  }
+
+  for (const [, items] of closedUsageItemsMemoryCache.entries()) {
+    if (!Array.isArray(items)) continue;
+    for (let i = 0; i < items.length; i++) {
+      if ((items[i].id || '').trim().toUpperCase() === cleanId) {
+        items[i] = {
+          ...items[i],
+          ...(updates.bbmVerified !== undefined ? { bbmVerified: updates.bbmVerified } : {}),
+          ...(updates.noTransaksiBBM !== undefined && updates.noTransaksiBBM !== ''
+            ? { noTransaksiBBM: updates.noTransaksiBBM }
+            : {})
+        };
+      }
+    }
+  }
+}
+
 /**
  * High-performance on-demand loader for a specific UID's usage report items (Laporan).
  * Checks in-memory cache first (0ms), then queries the fast server endpoint /api/laporan?uid=...,
@@ -2835,13 +2879,14 @@ async function getLiveLaporanHeaders(token: string, spreadsheetId: string): Prom
           const normalizeHeader = (h: string) => String(h || '').trim().toLowerCase().replace(/[^a-z0-9]/g, '');
           const existingNormSet = new Set(liveHeaders.map(normalizeHeader));
 
-          // Check for any missing required headers from LAPORAN_HEADERS (especially IsBBM, PlatNomorKendaraan, IsGenset, BBMVerified)
+          // Check for any missing required headers from LAPORAN_HEADERS (especially IsBBM, PlatNomorKendaraan, IsGenset, BBMVerified, NoTransaksiBBM)
           let headersUpdated = false;
           for (const reqHeader of LAPORAN_HEADERS) {
             const reqNorm = normalizeHeader(reqHeader);
             const hasAlias =
               existingNormSet.has(reqNorm) ||
               (reqNorm === 'bbmverified' && (existingNormSet.has('verifikasibbm') || existingNormSet.has('bbmverification'))) ||
+              (reqNorm === 'notransaksibbm' && (existingNormSet.has('notransaksi') || existingNormSet.has('nomortransaksibbm'))) ||
               (reqNorm === 'platnomorkendaraan' && existingNormSet.has('platnomor')) ||
               (reqNorm === 'isbbm' && existingNormSet.has('pengisianbbm'));
             if (!hasAlias) {
@@ -2880,6 +2925,7 @@ function buildLaporanRowForHeaders(
     ? String(item.platNomorKendaraan || '').toUpperCase().replace(/[^A-Z0-9]/g, '')
     : '';
   const cleanBbmVerified = item.isBBM ? String(item.bbmVerified || '').trim() : '';
+  const cleanNoTransaksiBbm = item.isBBM ? String(item.noTransaksiBBM || '').trim() : '';
 
   const canonicalValues: Record<string, any> = {
     itemuid: item.id,
@@ -2917,6 +2963,9 @@ function buildLaporanRowForHeaders(
     bbmverified: cleanBbmVerified,
     verifikasibbm: cleanBbmVerified,
     bbmverification: cleanBbmVerified,
+    notransaksibbm: cleanNoTransaksiBbm,
+    notransaksi: cleanNoTransaksiBbm,
+    nomortransaksibbm: cleanNoTransaksiBbm,
   };
 
   return sheetHeaders.map((header) => {
