@@ -12,6 +12,7 @@ import { ReviewBbmActivityModal } from './ReviewBbmActivityModal';
 import { ZoomableImage } from './ZoomableImage';
 import { FormProgressOverlay } from './FormProgressOverlay';
 import { parseNumericValue } from '../lib/googleApi';
+import { buildKnownPlatIndex, sanitizePlatNomor } from '../lib/platNomorUtils';
 import {
   Shield, ShieldCheck, Check, X, AlertCircle, Info, ExternalLink,
   MessageSquare, Send, CheckCircle2, AlertTriangle, HelpCircle, Eye,
@@ -94,9 +95,39 @@ export const ReviewReportModal: React.FC<ReviewReportModalProps> = ({
 
   const isTalangan = request.id.startsWith('OPT-') || request.id.startsWith('BBMDS') || request.id.startsWith('BBM_DurenSawit') || request.tipePengajuan === 'DANA_TALANGAN' || request.keterangan.startsWith('[DANA TALANGAN]');
   const userForRequest = profiles.find(p => p.email.toLowerCase() === request.userEmail.toLowerCase());
+  const isMbpRequester = (userForRequest?.subDivisi || '').trim().toUpperCase() === 'MBP';
   const hasBbmAccess = userForRequest?.aksesBBM === true || [
     'TRUE', 'YA', '1', 'BENAR', 'YES', 'Y', 'AKTIF', 'ACTIVE', 'CENTANG', 'V', '✓'
   ].includes(String(userForRequest?.aksesBBM ?? '').trim().toUpperCase());
+
+  const knownPlatVehicleMap = React.useMemo(() => {
+    const map = new Map<string, string>();
+    const records = buildKnownPlatIndex(activities, request.userEmail);
+    for (const rec of records) {
+      if (rec.plat && rec.vehicleType) {
+        map.set(rec.plat, rec.vehicleType);
+      }
+    }
+    return map;
+  }, [activities, request.userEmail]);
+
+  const resolveBbmNonGensetLabel = (platRaw?: string): string => {
+    if (!isMbpRequester) return 'BBM Pickup';
+    const cleanPlat = sanitizePlatNomor(platRaw || '');
+    if (!cleanPlat) return 'BBM Pickup';
+    const indexedVehicle = knownPlatVehicleMap.get(cleanPlat);
+    if (indexedVehicle) {
+      return `BBM ${indexedVehicle}`;
+    }
+    for (let i = activities.length - 1; i >= 0; i--) {
+      const act = activities[i];
+      if (!act) continue;
+      if (sanitizePlatNomor(act.platNomor || '') === cleanPlat && act.jenisKendaraan?.trim()) {
+        return `BBM ${act.jenisKendaraan.trim()}`;
+      }
+    }
+    return 'BBM Pickup';
+  };
 
   // Track BBM popup item view state
   const [viewingBbmItem, setViewingBbmItem] = useState<{ item: UsageReportItem; date: string; userEmail: string; userName: string } | null>(null);
@@ -334,7 +365,7 @@ export const ReviewReportModal: React.FC<ReviewReportModalProps> = ({
                       <span>Pengisian BBM</span>
                       {(role === Role.MANAGER || role === Role.FINANCE) && typeof item.isGenset === 'boolean' && (
                         <span className="bg-amber-100/80 text-amber-900 px-1.5 py-0.2 rounded border border-amber-200">
-                          {item.isGenset ? 'BBM Genset' : 'BBM Pickup'}
+                          {item.isGenset ? 'BBM Genset' : resolveBbmNonGensetLabel(item.platNomorKendaraan)}
                         </span>
                       )}
                       {item.platNomorKendaraan && (

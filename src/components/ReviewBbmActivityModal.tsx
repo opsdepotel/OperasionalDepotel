@@ -422,18 +422,31 @@ export const ReviewBbmActivityModal: React.FC<ReviewBbmActivityModalProps> = ({
                       {targetPlat}
                     </span>
                   )}
-                  {hasExplicitIsGenset && (
-                    <span
-                      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[10px] font-extrabold border ${
-                        targetIsGenset
-                          ? 'bg-amber-100 text-amber-900 border-amber-300'
-                          : 'bg-indigo-50 text-indigo-800 border-indigo-200'
-                      }`}
-                    >
-                      {targetIsGenset ? <Zap className="w-3 h-3 text-amber-600" /> : <Fuel className="w-3 h-3 text-indigo-600" />}
-                      {targetIsGenset ? 'BBM Genset (Backup Power)' : 'BBM Pickup'}
-                    </span>
-                  )}
+                  {hasExplicitIsGenset && (() => {
+                    const reqProfile = profileMap.get((request.userEmail || '').toLowerCase().trim());
+                    const isMbpReq = (reqProfile?.subDivisi || '').trim().toUpperCase() === 'MBP';
+                    let nonGensetLabel = 'BBM Pickup';
+                    if (isMbpReq && targetPlat) {
+                      const actWithVehicle =
+                        matchedActivities.find(a => a.jenisKendaraan?.trim()) ||
+                        activities.find(a => normalizePlat(a.platNomor) === targetPlat && a.jenisKendaraan?.trim());
+                      if (actWithVehicle?.jenisKendaraan?.trim()) {
+                        nonGensetLabel = `BBM ${actWithVehicle.jenisKendaraan.trim()}`;
+                      }
+                    }
+                    return (
+                      <span
+                        className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[10px] font-extrabold border ${
+                          targetIsGenset
+                            ? 'bg-amber-100 text-amber-900 border-amber-300'
+                            : 'bg-indigo-50 text-indigo-800 border-indigo-200'
+                        }`}
+                      >
+                        {targetIsGenset ? <Zap className="w-3 h-3 text-amber-600" /> : <Fuel className="w-3 h-3 text-indigo-600" />}
+                        {targetIsGenset ? 'BBM Genset (Backup Power)' : nonGensetLabel}
+                      </span>
+                    );
+                  })()}
                 </div>
                 <p className="text-[11px] text-slate-500 font-medium mt-0.5 truncate">
                   Pemohon: <span className="font-bold text-slate-700">{currentRequesterName}</span> •{' '}
