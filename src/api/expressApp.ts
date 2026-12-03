@@ -450,9 +450,9 @@ ${activityInfo ? `Informasi Kegiatan yang Dilaporkan: ${JSON.stringify(activityI
 Berikan analisis yang objektif, teliti, dan terstruktur dalam format JSON.`;
 
     const candidateModels = [
-      'gemini-3.1-flash-lite-preview',
-      'gemini-3-flash-preview',
       'gemini-2.5-flash',
+      'gemini-3-flash-preview',
+      'gemini-3.1-flash-lite-preview',
     ];
     let response: any = null;
     let lastModelError: any = null;
@@ -464,7 +464,7 @@ Berikan analisis yang objektif, teliti, dan terstruktur dalam format JSON.`;
     let sawAuthError = false;
     let sawNetworkError = false;
 
-    const maxRounds = 2;
+    const maxRounds = 1;
     for (let round = 1; round <= maxRounds; round++) {
       let triedAnyModelInRound = false;
 
@@ -515,7 +515,7 @@ Berikan analisis yang objektif, teliti, dan terstruktur dalam format JSON.`;
             },
           };
 
-          if (modelName === 'gemini-4-hydrogen' || modelName === 'gemini-3-flash-preview') {
+          if (modelName === 'gemini-3-flash-preview') {
             modelConfig.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
           }
 
@@ -1440,14 +1440,14 @@ Pedoman penting pembacaan struk SPBU Indonesia:
       });
     }
 
-    const PRIMARY_MODELS = ['gemini-3.1-flash-lite-preview'];
-    const ESCALATION_MODELS = ['gemini-3-flash-preview', 'gemini-2.5-flash'];
+    const PRIMARY_MODELS = ['gemini-2.5-flash'];
+    const FALLBACK_MODELS = ['gemini-3-flash-preview', 'gemini-3.1-flash-lite-preview'];
 
     const runExtractionModel = async (modelName: string) => {
       const modelConfig: Record<string, any> = {
         responseMimeType: 'application/json',
         responseSchema: BBM_RECEIPT_EXTRACTION_SCHEMA,
-        abortSignal: AbortSignal.timeout(11000),
+        abortSignal: AbortSignal.timeout(14000),
       };
       if (modelName === 'gemini-3-flash-preview') {
         modelConfig.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
@@ -1517,67 +1517,35 @@ Pedoman penting pembacaan struk SPBU Indonesia:
     let modelUsed = PRIMARY_MODELS[0];
     let escalated = false;
 
-    const maxAttemptRounds = persistToSheet ? 2 : 1;
-    for (let round = 1; round <= maxAttemptRounds; round++) {
-      // Stage 1: Primary fast/high-quota Flash-Lite cascade
+    // Stage 1: Primary production GA model (gemini-2.5-flash) — single call, high stability & OCR accuracy
+    try {
+      const primaryRes = await runCascade(PRIMARY_MODELS);
+      finalExtracted = primaryRes.extracted;
+      finalEvaluation = evaluateBbmReceiptVerification(primaryRes.extracted, verificationInput);
+      modelUsed = primaryRes.modelName;
+    } catch (primaryErr: any) {
+      console.warn(
+        `[verify-bbm-receipt] Primary model failed, trying fallback cascade:`,
+        String(primaryErr?.message || primaryErr).slice(0, 180)
+      );
       try {
-        const primaryRes = await runCascade(PRIMARY_MODELS);
-        const primaryEvaluation = evaluateBbmReceiptVerification(primaryRes.extracted, verificationInput);
-        finalExtracted = primaryRes.extracted;
-        finalEvaluation = primaryEvaluation;
-        modelUsed = primaryRes.modelName;
-
-        // Stage 2: Hybrid escalation only if low confidence, unreadable, or mismatch detected
-        if (primaryEvaluation.needsEscalation) {
-          try {
-            const escalatedRes = await runCascade(ESCALATION_MODELS);
-            const escalatedEvaluation = evaluateBbmReceiptVerification(escalatedRes.extracted, verificationInput);
-            finalExtracted = escalatedRes.extracted;
-            finalEvaluation = escalatedEvaluation;
-            modelUsed = escalatedRes.modelName;
-            escalated = true;
-          } catch (escErr: any) {
-            console.warn(
-              `[verify-bbm-receipt] Escalation cascade failed, keeping ${modelUsed} result:`,
-              String(escErr?.message || escErr).slice(0, 180)
-            );
-          }
-        }
-        break;
-      } catch (primaryErr: any) {
+        ai = getGenAI(true);
+        const fallbackRes = await runCascade(FALLBACK_MODELS);
+        finalExtracted = fallbackRes.extracted;
+        finalEvaluation = evaluateBbmReceiptVerification(fallbackRes.extracted, verificationInput);
+        modelUsed = fallbackRes.modelName;
+        escalated = true;
+      } catch (fallbackErr: any) {
         console.warn(
-          `[verify-bbm-receipt] Primary cascade failed (round ${round}), falling back to escalation cascade:`,
-          String(primaryErr?.message || primaryErr).slice(0, 180)
+          `[verify-bbm-receipt] All primary & fallback models failed (non-blocking):`,
+          String(fallbackErr?.message || fallbackErr).slice(0, 180)
         );
-        try {
-          ai = getGenAI(true);
-          const fallbackRes = await runCascade(ESCALATION_MODELS);
-          const fallbackEvaluation = evaluateBbmReceiptVerification(fallbackRes.extracted, verificationInput);
-          finalExtracted = fallbackRes.extracted;
-          finalEvaluation = fallbackEvaluation;
-          modelUsed = fallbackRes.modelName;
-          escalated = true;
-          break;
-        } catch (fallbackErr: any) {
-          if (round < maxAttemptRounds) {
-            console.warn(
-              `[verify-bbm-receipt] Round ${round} failed during post-save verification, retrying in 2s...`
-            );
-            await new Promise((r) => setTimeout(r, 2000));
-            ai = getGenAI(true);
-            continue;
-          }
-          console.warn(
-            `[verify-bbm-receipt] All primary & escalation models failed (non-blocking):`,
-            String(fallbackErr?.message || fallbackErr).slice(0, 180)
-          );
-          return res.json({
-            success: false,
-            skipped: true,
-            bbmVerified: '',
-            reason: 'Layanan AI sedang sibuk sementara.',
-          });
-        }
+        return res.json({
+          success: false,
+          skipped: true,
+          bbmVerified: '',
+          reason: 'Layanan AI sedang sibuk sementara.',
+        });
       }
     }
 

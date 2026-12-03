@@ -18,6 +18,10 @@ const IDEMPOTENCY_TTL_MS = 30 * 60 * 1000;
 const completedSubmissions = new Map<string, { activity: UserActivity; expiresAt: number }>();
 const inFlightSubmissions = new Map<string, Promise<UserActivity>>();
 
+// In-memory ActivityID set cache per spreadsheetId (15 min TTL) so warm requests only perform a 2-cell health check (Activity!A1:A2) instead of downloading thousands of rows of Activity!A:A
+const ACTIVITY_IDS_CACHE_TTL_MS = 15 * 60 * 1000;
+const knownActivityIdsCache = new Map<string, { ids: Set<string>; fetchedAt: number }>();
+
 function pruneIdempotencyCache(): void {
   const now = Date.now();
   for (const [key, entry] of completedSubmissions.entries()) {
@@ -120,10 +124,10 @@ async function uploadPhotoToDrive(
   saAuth: any,
   folderId: string,
   photo: { buffer: Buffer; mimeType: string; fileName: string }
-): Promise<{ fileId: string; viewUrl: string; driveClient: drive_v3.Drive }> {
+): Promise<{ fileId: string; viewUrl: string; driveClient: drive_v3.Drive; permissionPromise: Promise<any> }> {
   const attemptUpload = async (
     authClient: any
-  ): Promise<{ fileId: string; viewUrl: string; driveClient: drive_v3.Drive }> => {
+  ): Promise<{ fileId: string; viewUrl: string; driveClient: drive_v3.Drive; permissionPromise: Promise<any> }> => {
     const drive = google.drive({ version: 'v3', auth: authClient });
     const metadata: any = { name: photo.fileName };
     if (folderId) {
@@ -159,18 +163,18 @@ async function uploadPhotoToDrive(
     }
     const viewUrl = createdFile.data.webViewLink || `https://drive.google.com/file/d/${fileId}/view`;
 
-    // Best-effort public read permission so reviewers can inspect photo
-    try {
-      await drive.permissions.create({
+    // Return permission promise so caller can await it in parallel with Sheets append
+    const permissionPromise = drive.permissions
+      .create({
         fileId,
         supportsAllDrives: true,
         requestBody: { role: 'reader', type: 'anyone' }
+      })
+      .catch((permErr: any) => {
+        console.warn('[ActivityAPI] Could not set public permission on Drive file:', permErr?.message || permErr);
       });
-    } catch (permErr: any) {
-      console.warn('[ActivityAPI] Could not set public permission on Drive file:', permErr?.message || permErr);
-    }
 
-    return { fileId, viewUrl, driveClient: drive };
+    return { fileId, viewUrl, driveClient: drive, permissionPromise };
   };
 
   try {
@@ -341,13 +345,18 @@ activityRouter.post('/', requireFirebaseAuth, async (req, res) => {
       let activeSheetsAuth = primaryAuth;
       let sheetsClient: sheets_v4.Sheets = google.sheets({ version: 'v4', auth: activeSheetsAuth });
 
-      // STEP 1: Pre-verify Activity sheet accessibility & fetch existing IDs BEFORE touching Google Drive.
-      // If Sheets is down or quota-limited, we fail fast with ZERO orphan files created in Drive.
-      let existingIds = new Set<string>();
-      try {
-        const checkRes = await sheetsClient.spreadsheets.values.get({
+      // STEP 1: Pre-verify Activity sheet accessibility & obtain existing IDs BEFORE touching Google Drive.
+      // When knownActivityIdsCache is warm, we only read 2 cells (Activity!A1:A2) as a fast health check instead of downloading all thousands of rows.
+      const nowMs = Date.now();
+      const cachedIdEntry = knownActivityIdsCache.get(spreadsheetId);
+      const isIdCacheWarm = Boolean(cachedIdEntry && nowMs - cachedIdEntry.fetchedAt < ACTIVITY_IDS_CACHE_TTL_MS);
+      const checkRange = isIdCacheWarm ? 'Activity!A1:A2' : 'Activity!A:A';
+      let existingIds = isIdCacheWarm && cachedIdEntry ? cachedIdEntry.ids : new Set<string>();
+
+      const populateOrVerifyIds = async (client: sheets_v4.Sheets) => {
+        const checkRes = await client.spreadsheets.values.get({
           spreadsheetId,
-          range: 'Activity!A:A'
+          range: checkRange
         });
         const rows = checkRes.data.values || [];
         for (const row of rows) {
@@ -355,6 +364,13 @@ activityRouter.post('/', requireFirebaseAuth, async (req, res) => {
             existingIds.add(String(row[0]).trim().toUpperCase());
           }
         }
+        if (!isIdCacheWarm) {
+          knownActivityIdsCache.set(spreadsheetId, { ids: existingIds, fetchedAt: Date.now() });
+        }
+      };
+
+      try {
+        await populateOrVerifyIds(sheetsClient);
       } catch (primaryReadErr: any) {
         if (saAuth && activeSheetsAuth !== saAuth) {
           console.warn(
@@ -364,16 +380,7 @@ activityRouter.post('/', requireFirebaseAuth, async (req, res) => {
           activeSheetsAuth = saAuth;
           sheetsClient = google.sheets({ version: 'v4', auth: saAuth });
           try {
-            const checkRes = await sheetsClient.spreadsheets.values.get({
-              spreadsheetId,
-              range: 'Activity!A:A'
-            });
-            const rows = checkRes.data.values || [];
-            for (const row of rows) {
-              if (row && row[0]) {
-                existingIds.add(String(row[0]).trim().toUpperCase());
-              }
-            }
+            await populateOrVerifyIds(sheetsClient);
           } catch (saReadErr: any) {
             throw Object.assign(
               new Error(
@@ -392,7 +399,7 @@ activityRouter.post('/', requireFirebaseAuth, async (req, res) => {
         }
       }
 
-      // Generate unique ActivityID
+      // Generate unique ActivityID and register immediately in memory set
       const todayStr = tanggal.replace(/-/g, '');
       let activityId = `ACT-${todayStr}-${Math.floor(1000 + Math.random() * 9000)}`;
       let attempts = 0;
@@ -403,11 +410,13 @@ activityRouter.post('/', requireFirebaseAuth, async (req, res) => {
       if (existingIds.has(activityId.toUpperCase())) {
         activityId = `ACT-${todayStr}-${Date.now().toString().slice(-6)}`;
       }
+      existingIds.add(activityId.toUpperCase());
 
       // STEP 2: Upload photo to Google Drive (only after Sheets pre-check succeeded)
       let finalBuktiUrl = '';
       let finalBuktiFileId = '';
       let uploadedDriveClient: drive_v3.Drive | null = null;
+      let pendingPermissionPromise: Promise<any> | null = null;
 
       if (parsedPhoto) {
         try {
@@ -415,6 +424,7 @@ activityRouter.post('/', requireFirebaseAuth, async (req, res) => {
           finalBuktiFileId = uploadRes.fileId;
           finalBuktiUrl = uploadRes.viewUrl;
           uploadedDriveClient = uploadRes.driveClient;
+          pendingPermissionPromise = uploadRes.permissionPromise;
         } catch (upErr: any) {
           throw Object.assign(
             new Error(
@@ -513,6 +523,10 @@ activityRouter.post('/', requireFirebaseAuth, async (req, res) => {
 
       // STEP 4: Atomic Rollback — delete/trash uploaded Drive file if Sheet write failed (ZERO orphan files!)
       if (!sheetWriteSucceeded) {
+        existingIds.delete(activityId.toUpperCase());
+        if (pendingPermissionPromise) {
+          await pendingPermissionPromise.catch(() => {});
+        }
         const rolledBack = finalBuktiFileId
           ? await rollbackDriveFile(uploadedDriveClient, finalBuktiFileId)
           : false;
@@ -522,6 +536,10 @@ activityRouter.post('/', requireFirebaseAuth, async (req, res) => {
           ),
           { statusCode: 502, rolledBackDriveFile: rolledBack }
         );
+      }
+
+      if (pendingPermissionPromise) {
+        await pendingPermissionPromise.catch(() => {});
       }
 
       return newActivity;

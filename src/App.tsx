@@ -2338,19 +2338,13 @@ export default function App() {
 
       let syncedProfiles: UserProfile[] = updatedProfs;
       if (currentToken && sheetId) {
-        const syncedJustNow =
-          Date.now() - lastSyncCompletedAtRef.current < 5000 &&
-          updatedProfs.length > 0 &&
-          requests.length > 0;
-        if (!syncedJustNow) {
-          try {
-            const freshSyncedProfs = await syncAllData(currentToken, sheetId);
-            if (freshSyncedProfs && freshSyncedProfs.length > 0) {
-              syncedProfiles = freshSyncedProfs;
-            }
-          } catch (syncErr) {
-            console.warn('Background sync on login encountered an error, continuing locally:', syncErr);
+        try {
+          const freshSyncedProfs = await syncAllData(currentToken, sheetId);
+          if (freshSyncedProfs && freshSyncedProfs.length > 0) {
+            syncedProfiles = freshSyncedProfs;
           }
+        } catch (syncErr) {
+          console.warn('Background sync on login encountered an error, continuing locally:', syncErr);
         }
       }
 
@@ -2359,7 +2353,7 @@ export default function App() {
         (finalUser.userId && p.userId && p.userId.trim().toLowerCase() === finalUser.userId.trim().toLowerCase())
       );
       const mergedFinalUser: UserProfile = freshLoggedUser
-        ? { ...freshLoggedUser, deviceId: finalUser.deviceId || freshLoggedUser.deviceId }
+        ? { ...freshLoggedUser, mobile: finalUser.mobile, deviceId: finalUser.deviceId || freshLoggedUser.deviceId }
         : finalUser;
 
       handleAppLoginSuccess(mergedFinalUser, authData?.sessionToken, syncedProfiles);
@@ -3858,10 +3852,10 @@ export default function App() {
       });
       safeSetJson('op_app_cached_usage_items', updatedUsageItems, 150);
       if (updatedItem.isBBM) {
-        invalidateClosedUsageItemsCache();
-        if (currentSheetId && currentSheetId !== 'mock_sheet_id') {
-          fetchAllBbmUsageItems(currentSheetId, true).catch(() => {});
-        }
+        updateCachedBbmUsageItemInPlace(updatedItem.id, {
+          bbmVerified: updatedItem.bbmVerified || '',
+          noTransaksiBBM: updatedItem.noTransaksiBBM || ''
+        });
       }
       if (updatedReq) {
         setRequests(prev => {

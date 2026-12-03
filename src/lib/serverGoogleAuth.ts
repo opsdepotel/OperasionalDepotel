@@ -167,6 +167,9 @@ export async function getServerGoogleAuth(): Promise<{ auth: any; type: 'oauth' 
   };
 }
 
+let oauthFailureCooldownUntil = 0;
+const OAUTH_FAILURE_COOLDOWN_MS = 30 * 60 * 1000; // 30 minutes circuit breaker if OAuth Refresh Token fails
+
 /**
  * Gets a fresh access token using either Server OAuth Refresh Token or Service Account.
  */
@@ -175,30 +178,34 @@ export async function getServerAccessToken(): Promise<{
   type: 'oauth' | 'service_account' | 'none';
   error?: string;
 }> {
-  // 1. Primary: Try OAuth Refresh Token Auto-Renew
-  const oauthClient = getServerOAuthClient();
-  if (oauthClient) {
-    const now = Date.now();
-    if (cachedOAuthTokenInfo && cachedOAuthTokenInfo.expiresAt > now + 120000) {
-      return { token: cachedOAuthTokenInfo.token, type: 'oauth' };
-    }
+  const now = Date.now();
 
-    try {
-      const res = await oauthClient.getAccessToken();
-      const token = typeof res === 'string' ? res : res?.token;
-      if (token) {
-        cachedOAuthTokenInfo = {
-          token,
-          expiresAt: now + 3500 * 1000
-        };
-        return { token, type: 'oauth' };
+  // 1. Primary: Try OAuth Refresh Token Auto-Renew (unless circuit breaker is active)
+  if (now >= oauthFailureCooldownUntil) {
+    const oauthClient = getServerOAuthClient();
+    if (oauthClient) {
+      if (cachedOAuthTokenInfo && cachedOAuthTokenInfo.expiresAt > now + 120000) {
+        return { token: cachedOAuthTokenInfo.token, type: 'oauth' };
       }
-    } catch (error: any) {
-      const errMsg = error?.response?.data?.error_description || error?.message || String(error);
-      console.warn('Google OAuth Refresh Token token fetch failed:', errMsg);
-      // Invalidate cachedOAuthClient so we don't hold on to a broken client
-      cachedOAuthClient = null;
-      cachedOAuthTokenInfo = null;
+
+      try {
+        const res = await oauthClient.getAccessToken();
+        const token = typeof res === 'string' ? res : res?.token;
+        if (token) {
+          oauthFailureCooldownUntil = 0;
+          cachedOAuthTokenInfo = {
+            token,
+            expiresAt: now + 3500 * 1000
+          };
+          return { token, type: 'oauth' };
+        }
+      } catch (error: any) {
+        const errMsg = error?.response?.data?.error_description || error?.message || String(error);
+        console.warn('Google OAuth Refresh Token token fetch failed (activating 30m circuit breaker -> Service Account):', errMsg);
+        cachedOAuthClient = null;
+        cachedOAuthTokenInfo = null;
+        oauthFailureCooldownUntil = now + OAUTH_FAILURE_COOLDOWN_MS;
+      }
     }
   }
 
@@ -285,5 +292,6 @@ export function invalidateServerTokens(): void {
   cachedTokenInfo = null;
   cachedOAuthClient = null;
   cachedOAuthTokenInfo = null;
+  oauthFailureCooldownUntil = 0;
 }
 
