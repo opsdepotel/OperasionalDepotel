@@ -1114,6 +1114,12 @@ async function findDuplicateBbmTransactionOnServer(params: {
   }
 }
 
+const laporanBbmHeaderIndexCache = new Map<
+  string,
+  { bbmColIdx: number; noTransColIdx: number; cachedAt: number }
+>();
+const LAPORAN_BBM_HEADER_CACHE_TTL_MS = 30 * 60 * 1000;
+
 async function updateLaporanBbmVerifiedOnServer(params: {
   spreadsheetId?: string;
   itemId: string;
@@ -1138,30 +1144,102 @@ async function updateLaporanBbmVerifiedOnServer(params: {
   if (!activeToken) return false;
 
   try {
-    // Combine Laporan!1:1 and Laporan!A:A into a single values:batchGet request (cuts 2 API calls into 1)
-    const batchReadRes = await fetch(
-      `https://sheets.googleapis.com/v4/spreadsheets/${targetSpreadsheetId}/values:batchGet?ranges=Laporan!1:1&ranges=Laporan!A:A`,
-      { headers: { Authorization: `Bearer ${activeToken}` } }
-    );
-
-    if (!batchReadRes.ok) {
-      return false;
-    }
-
-    const batchReadJson = await batchReadRes.json();
-    const readRanges: any[] = Array.isArray(batchReadJson?.valueRanges) ? batchReadJson.valueRanges : [];
-    const rawHeaders: string[] = Array.isArray(readRanges[0]?.values?.[0])
-      ? readRanges[0].values[0].map((h: any) => String(h || '').trim())
-      : [];
-    const colAValues: any[][] = Array.isArray(readRanges[1]?.values) ? readRanges[1].values : [];
-
     const targetIdUpper = cleanItemId.toUpperCase();
     let rowNumber = -1;
-    for (let i = 1; i < colAValues.length; i++) {
-      const cellVal = String(colAValues[i]?.[0] || '').trim().toUpperCase();
-      if (cellVal === targetIdUpper) {
-        rowNumber = i + 1;
-        break;
+    let rawHeaders: string[] = [];
+    let bbmColIdx = -1;
+    let noTransColIdx = -1;
+
+    // 1. Check 30-min cached header indices first
+    const cachedHdr = laporanBbmHeaderIndexCache.get(targetSpreadsheetId);
+    if (cachedHdr && Date.now() - cachedHdr.cachedAt < LAPORAN_BBM_HEADER_CACHE_TTL_MS) {
+      bbmColIdx = cachedHdr.bbmColIdx;
+      noTransColIdx = cachedHdr.noTransColIdx;
+    }
+
+    // 2. Check warm duplicateCheckMemoryCache (populated moments earlier during duplicate check).
+    // Laporan rows are never physically deleted (:clear is used), so row indices stay stable.
+    if (
+      duplicateCheckMemoryCache &&
+      duplicateCheckMemoryCache.spreadsheetId === targetSpreadsheetId &&
+      Date.now() - duplicateCheckMemoryCache.timestamp < DUPLICATE_CHECK_CACHE_TTL_MS &&
+      duplicateCheckMemoryCache.laporanRows.length > 1
+    ) {
+      const memRows = duplicateCheckMemoryCache.laporanRows;
+      if (bbmColIdx === -1 || noTransColIdx === -1) {
+        const memHeaders = (memRows[0] || []).map((h: any) => String(h || '').trim());
+        const foundBbm = memHeaders.findIndex((h) => {
+          const norm = h.toLowerCase().replace(/[^a-z0-9]/g, '');
+          return norm === 'bbmverified' || norm === 'verifikasibbm' || norm === 'bbmverification';
+        });
+        const foundNoTrans = memHeaders.findIndex((h) => {
+          const norm = h.toLowerCase().replace(/[^a-z0-9]/g, '');
+          return norm === 'notransaksibbm' || norm === 'notransaksi' || norm === 'nomortransaksibbm';
+        });
+        if (foundBbm !== -1 && foundNoTrans !== -1) {
+          bbmColIdx = foundBbm;
+          noTransColIdx = foundNoTrans;
+          laporanBbmHeaderIndexCache.set(targetSpreadsheetId, {
+            bbmColIdx,
+            noTransColIdx,
+            cachedAt: Date.now(),
+          });
+        }
+      }
+
+      for (let i = 1; i < memRows.length; i++) {
+        const cellVal = String(memRows[i]?.[0] || '').trim().toUpperCase();
+        if (cellVal === targetIdUpper) {
+          rowNumber = i + 1;
+          break;
+        }
+      }
+    }
+
+    // 3. Only query Google Sheets when rowNumber or header indices aren't known yet
+    if (rowNumber === -1 || bbmColIdx === -1 || noTransColIdx === -1) {
+      if (bbmColIdx !== -1 && noTransColIdx !== -1) {
+        const colARes = await fetch(
+          `https://sheets.googleapis.com/v4/spreadsheets/${targetSpreadsheetId}/values/Laporan!A:A`,
+          { headers: { Authorization: `Bearer ${activeToken}` } }
+        );
+        if (!colARes.ok) return false;
+        const colAJson = await colARes.json();
+        const colAValues: any[][] = Array.isArray(colAJson?.values) ? colAJson.values : [];
+        for (let i = 1; i < colAValues.length; i++) {
+          const cellVal = String(colAValues[i]?.[0] || '').trim().toUpperCase();
+          if (cellVal === targetIdUpper) {
+            rowNumber = i + 1;
+            break;
+          }
+        }
+      } else {
+        // Combine Laporan!1:1 and Laporan!A:A into a single values:batchGet request
+        const batchReadRes = await fetch(
+          `https://sheets.googleapis.com/v4/spreadsheets/${targetSpreadsheetId}/values:batchGet?ranges=Laporan!1:1&ranges=Laporan!A:A`,
+          { headers: { Authorization: `Bearer ${activeToken}` } }
+        );
+
+        if (!batchReadRes.ok) {
+          return false;
+        }
+
+        const batchReadJson = await batchReadRes.json();
+        const readRanges: any[] = Array.isArray(batchReadJson?.valueRanges) ? batchReadJson.valueRanges : [];
+        rawHeaders = Array.isArray(readRanges[0]?.values?.[0])
+          ? readRanges[0].values[0].map((h: any) => String(h || '').trim())
+          : [];
+        const colAValues: any[][] = Array.isArray(readRanges[1]?.values) ? readRanges[1].values : [];
+
+        if (rowNumber === -1) {
+          for (let i = 1; i < colAValues.length; i++) {
+            const cellVal = String(colAValues[i]?.[0] || '').trim().toUpperCase();
+            if (cellVal === targetIdUpper) {
+              rowNumber = i + 1;
+              break;
+            }
+          }
+        }
       }
     }
 
@@ -1190,10 +1268,12 @@ async function updateLaporanBbmVerifiedOnServer(params: {
       return false;
     }
 
-    let bbmColIdx = rawHeaders.findIndex((h) => {
-      const norm = h.toLowerCase().replace(/[^a-z0-9]/g, '');
-      return norm === 'bbmverified' || norm === 'verifikasibbm' || norm === 'bbmverification';
-    });
+    if (bbmColIdx === -1) {
+      bbmColIdx = rawHeaders.findIndex((h) => {
+        const norm = h.toLowerCase().replace(/[^a-z0-9]/g, '');
+        return norm === 'bbmverified' || norm === 'verifikasibbm' || norm === 'bbmverification';
+      });
+    }
 
     if (bbmColIdx === -1) {
       bbmColIdx = rawHeaders.length > 0 ? rawHeaders.length : 16; // default col Q
@@ -1213,10 +1293,12 @@ async function updateLaporanBbmVerifiedOnServer(params: {
       );
     }
 
-    let noTransColIdx = rawHeaders.findIndex((h) => {
-      const norm = h.toLowerCase().replace(/[^a-z0-9]/g, '');
-      return norm === 'notransaksibbm' || norm === 'notransaksi' || norm === 'nomortransaksibbm';
-    });
+    if (noTransColIdx === -1) {
+      noTransColIdx = rawHeaders.findIndex((h) => {
+        const norm = h.toLowerCase().replace(/[^a-z0-9]/g, '');
+        return norm === 'notransaksibbm' || norm === 'notransaksi' || norm === 'nomortransaksibbm';
+      });
+    }
 
     if (noTransColIdx === -1) {
       noTransColIdx = Math.max(rawHeaders.length, bbmColIdx + 1); // default col R (17)
@@ -1255,6 +1337,12 @@ async function updateLaporanBbmVerifiedOnServer(params: {
         }
       }
     }
+
+    laporanBbmHeaderIndexCache.set(targetSpreadsheetId, {
+      bbmColIdx,
+      noTransColIdx,
+      cachedAt: Date.now(),
+    });
 
     const colLetter = columnIndexToLetter(bbmColIdx);
     const batchData: { range: string; values: string[][] }[] = [

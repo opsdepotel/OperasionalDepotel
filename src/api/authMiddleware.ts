@@ -129,9 +129,12 @@ interface CachedRole {
   cachedAt: number;
 }
 const roleCache = new Map<string, CachedRole>();
-const ROLE_CACHE_TTL_MS = 15 * 1000; // 15 seconds so Users sheet role changes take effect immediately
+const ROLE_CACHE_TTL_MS = 2 * 60 * 1000; // 2 minutes TTL (auto-invalidated when Admin updates Users)
+let roleTableCachedAt = 0;
+let inFlightRoleFetch: Promise<void> | null = null;
 
 export function invalidateServerRoleCache(email?: string) {
+  roleTableCachedAt = 0;
   if (email) {
     roleCache.delete(email.toLowerCase().trim());
   } else {
@@ -139,32 +142,25 @@ export function invalidateServerRoleCache(email?: string) {
   }
 }
 
-/**
- * Looks up the user's role from a trusted server-side source:
- * 1. Checks memory cache
- * 2. Checks default system administrators
- * 3. Queries Google Sheets Users!A1:N securely via server credentials
- */
-export async function resolveUserRole(email: string): Promise<Role> {
-  const cleanEmail = (email || '').toLowerCase().trim();
-  if (!cleanEmail) return Role.USER;
+function parseRoleValue(rawRole: string): Role {
+  const upper = String(rawRole || '').trim().toUpperCase();
+  if (upper === 'ADMINISTRATOR' || upper === 'ADMIN') return Role.ADMINISTRATOR;
+  if (upper === 'FINANCE') return Role.FINANCE;
+  if (upper === 'MANAGER') return Role.MANAGER;
+  if (upper === 'DIREKTUR' || upper === 'DIRECTOR') return Role.DIREKTUR;
+  return Role.USER;
+}
 
-  // 1. In-memory cache check
-  const cached = roleCache.get(cleanEmail);
-  if (cached && Date.now() - cached.cachedAt < ROLE_CACHE_TTL_MS) {
-    return cached.role;
+async function refreshAllRolesFromSheets(): Promise<void> {
+  if (inFlightRoleFetch) {
+    return inFlightRoleFetch;
   }
 
-  // 2. Primary Administrator safeguard for system admin email
-  if (cleanEmail === 'ops.depotel@gmail.com') {
-    roleCache.set(cleanEmail, { role: Role.ADMINISTRATOR, cachedAt: Date.now() });
-    return Role.ADMINISTRATOR;
-  }
+  inFlightRoleFetch = (async () => {
+    try {
+      const tokenRes = await getServerAccessToken();
+      if (!tokenRes.token) return;
 
-  // 3. Query Google Sheets Users table via Server Token
-  try {
-    const tokenRes = await getServerAccessToken();
-    if (tokenRes.token) {
       const serverConfig = readServerConfig();
       const spreadsheetId = serverConfig.spreadsheetId;
       const url = `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/Users!A1:N`;
@@ -176,6 +172,7 @@ export async function resolveUserRole(email: string): Promise<Role> {
       if (res.ok) {
         const data = await res.json();
         const rows = (data.values as any[][]) || [];
+        const fetchedAt = Date.now();
         if (rows.length > 1) {
           const headers = rows[0].map((h: any) => String(h || '').trim().toLowerCase());
           const emailIdx = headers.findIndex((h: string) => h === 'email');
@@ -186,28 +183,61 @@ export async function resolveUserRole(email: string): Promise<Role> {
           for (let i = 1; i < rows.length; i++) {
             const row = rows[i];
             const rowEmail = String(row[targetEmailCol] || '').trim().toLowerCase();
-            if (rowEmail === cleanEmail) {
-              const rawRole = String(row[targetRoleCol] || '').trim().toUpperCase();
-              let resolvedRole = Role.USER;
-              if (rawRole === 'ADMINISTRATOR' || rawRole === 'ADMIN') {
-                resolvedRole = Role.ADMINISTRATOR;
-              } else if (rawRole === 'FINANCE') {
-                resolvedRole = Role.FINANCE;
-              } else if (rawRole === 'MANAGER') {
-                resolvedRole = Role.MANAGER;
-              } else if (rawRole === 'DIREKTUR' || rawRole === 'DIRECTOR') {
-                resolvedRole = Role.DIREKTUR;
-              }
-
-              roleCache.set(cleanEmail, { role: resolvedRole, cachedAt: Date.now() });
-              return resolvedRole;
-            }
+            if (!rowEmail) continue;
+            const resolvedRole =
+              rowEmail === 'ops.depotel@gmail.com'
+                ? Role.ADMINISTRATOR
+                : parseRoleValue(row[targetRoleCol]);
+            roleCache.set(rowEmail, { role: resolvedRole, cachedAt: fetchedAt });
           }
+          roleTableCachedAt = fetchedAt;
         }
       }
+    } catch (err) {
+      console.warn('[AuthMiddleware] Error fetching roles from Google Sheets:', err);
+    } finally {
+      inFlightRoleFetch = null;
     }
-  } catch (err) {
-    console.warn('[AuthMiddleware] Error fetching role from Google Sheets:', err);
+  })();
+
+  return inFlightRoleFetch;
+}
+
+/**
+ * Looks up the user's role from a trusted server-side source:
+ * 1. Checks memory cache (populated for all users in a single Users!A1:N fetch)
+ * 2. Checks default system administrators
+ * 3. Queries Google Sheets Users!A1:N securely via server credentials (deduplicated)
+ */
+export async function resolveUserRole(email: string): Promise<Role> {
+  const cleanEmail = (email || '').toLowerCase().trim();
+  if (!cleanEmail) return Role.USER;
+
+  // 1. Primary Administrator safeguard for system admin email
+  if (cleanEmail === 'ops.depotel@gmail.com') {
+    roleCache.set(cleanEmail, { role: Role.ADMINISTRATOR, cachedAt: Date.now() });
+    return Role.ADMINISTRATOR;
+  }
+
+  // 2. In-memory cache check
+  const now = Date.now();
+  const cached = roleCache.get(cleanEmail);
+  if (cached && now - cached.cachedAt < ROLE_CACHE_TTL_MS) {
+    return cached.role;
+  }
+
+  // If the full Users table was just refreshed within TTL and this email wasn't present, default to USER without re-fetching
+  if (roleTableCachedAt > 0 && now - roleTableCachedAt < ROLE_CACHE_TTL_MS) {
+    roleCache.set(cleanEmail, { role: Role.USER, cachedAt: roleTableCachedAt });
+    return Role.USER;
+  }
+
+  // 3. Refresh all roles in a single deduplicated Google Sheets call
+  await refreshAllRolesFromSheets();
+
+  const refreshed = roleCache.get(cleanEmail);
+  if (refreshed) {
+    return refreshed.role;
   }
 
   // Fallback default role

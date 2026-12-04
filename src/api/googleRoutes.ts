@@ -810,14 +810,34 @@ googleAuthRouter.post('/photo-migration', async (req, res) => {
       return id && !id.startsWith('BBM_NOTA_') && !id.startsWith('MOCK_') && !id.startsWith('http') ? id : null;
     };
 
+    const fetchFourAuditRanges = async () => {
+      try {
+        const batchRes = await sheets.spreadsheets.values.batchGet({
+          spreadsheetId,
+          ranges: ['Pengajuan!N2:O', 'Laporan!F2:G', 'Activity!J2:K', 'ItemReviewHistory!N2:O']
+        });
+        const vr = batchRes.data.valueRanges || [];
+        return [
+          { data: { values: (vr[0]?.values || []) as any[][] } },
+          { data: { values: (vr[1]?.values || []) as any[][] } },
+          { data: { values: (vr[2]?.values || []) as any[][] } },
+          { data: { values: (vr[3]?.values || []) as any[][] } }
+        ] as const;
+      } catch {
+        // Fallback if any sheet tab is missing
+        const [p, l, a, h] = await Promise.all([
+          sheets.spreadsheets.values.get({ spreadsheetId, range: 'Pengajuan!N2:O' }).catch(() => ({ data: { values: [] as any[][] } })),
+          sheets.spreadsheets.values.get({ spreadsheetId, range: 'Laporan!F2:G' }).catch(() => ({ data: { values: [] as any[][] } })),
+          sheets.spreadsheets.values.get({ spreadsheetId, range: 'Activity!J2:K' }).catch(() => ({ data: { values: [] as any[][] } })),
+          sheets.spreadsheets.values.get({ spreadsheetId, range: 'ItemReviewHistory!N2:O' }).catch(() => ({ data: { values: [] as any[][] } }))
+        ]);
+        return [p, l, a, h] as const;
+      }
+    };
+
     if (action === 'scan') {
-      // 1. Fetch 4 sheets in parallel
-      const [pengajuanRes, laporanRes, actRes, histRes] = await Promise.all([
-        sheets.spreadsheets.values.get({ spreadsheetId, range: 'Pengajuan!N2:O' }).catch(() => ({ data: { values: [] as any[][] } })),
-        sheets.spreadsheets.values.get({ spreadsheetId, range: 'Laporan!F2:G' }).catch(() => ({ data: { values: [] as any[][] } })),
-        sheets.spreadsheets.values.get({ spreadsheetId, range: 'Activity!J2:K' }).catch(() => ({ data: { values: [] as any[][] } })),
-        sheets.spreadsheets.values.get({ spreadsheetId, range: 'ItemReviewHistory!N2:O' }).catch(() => ({ data: { values: [] as any[][] } }))
-      ]);
+      // 1. Fetch 4 sheets in 1 values.batchGet call (saves 3 Sheets API calls per scan)
+      const [pengajuanRes, laporanRes, actRes, histRes] = await fetchFourAuditRanges();
 
       const dbFileIdSet = new Set<string>();
       (pengajuanRes.data.values || []).forEach((r: any[]) => { const id = extractId(r[0], r[1]); if (id) dbFileIdSet.add(id); });
@@ -902,12 +922,7 @@ googleAuthRouter.post('/photo-migration', async (req, res) => {
     }
 
     if (action === 'verify-ownership') {
-      const [pengajuanRes, laporanRes, actRes, histRes] = await Promise.all([
-        sheets.spreadsheets.values.get({ spreadsheetId, range: 'Pengajuan!N2:O' }).catch(() => ({ data: { values: [] as any[][] } })),
-        sheets.spreadsheets.values.get({ spreadsheetId, range: 'Laporan!F2:G' }).catch(() => ({ data: { values: [] as any[][] } })),
-        sheets.spreadsheets.values.get({ spreadsheetId, range: 'Activity!J2:K' }).catch(() => ({ data: { values: [] as any[][] } })),
-        sheets.spreadsheets.values.get({ spreadsheetId, range: 'ItemReviewHistory!N2:O' }).catch(() => ({ data: { values: [] as any[][] } }))
-      ]);
+      const [pengajuanRes, laporanRes, actRes, histRes] = await fetchFourAuditRanges();
 
       const sheetFileEntries: Array<{ sheet: string; fileId: string }> = [];
       const dbFileIdSet = new Set<string>();
@@ -1059,13 +1074,8 @@ googleAuthRouter.post('/photo-migration', async (req, res) => {
         return res.json({ success: true, updatedCells: 0, movedFiles: 0, results: [] });
       }
 
-      // Fetch 4 sheets
-      const [pengajuanRes, laporanRes, actRes, histRes] = await Promise.all([
-        sheets.spreadsheets.values.get({ spreadsheetId, range: 'Pengajuan!N2:O' }).catch(() => ({ data: { values: [] as any[][] } })),
-        sheets.spreadsheets.values.get({ spreadsheetId, range: 'Laporan!F2:G' }).catch(() => ({ data: { values: [] as any[][] } })),
-        sheets.spreadsheets.values.get({ spreadsheetId, range: 'Activity!J2:K' }).catch(() => ({ data: { values: [] as any[][] } })),
-        sheets.spreadsheets.values.get({ spreadsheetId, range: 'ItemReviewHistory!N2:O' }).catch(() => ({ data: { values: [] as any[][] } }))
-      ]);
+      // Fetch 4 sheets in 1 batchGet call
+      const [pengajuanRes, laporanRes, actRes, histRes] = await fetchFourAuditRanges();
 
       const sheetUpdateRequests: any[] = [];
       const movedResults: any[] = [];

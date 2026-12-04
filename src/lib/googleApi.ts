@@ -991,12 +991,25 @@ async function putSheetRowSafe(
   return res;
 }
 
+const SHEETS_VERIFIED_LOCAL_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
+
 // Helper to ensure sheets exist and set headers/seeds
 export async function ensureSheetsAndHeaders(token: string, sheetId: string): Promise<void> {
   try {
     const sessionKey = `op_sheets_verified_${sheetId}`;
     if (typeof sessionStorage !== 'undefined' && sessionStorage.getItem(sessionKey) === 'true') {
       return;
+    }
+    const localKey = `op_sheets_verified_v2_${sheetId}`;
+    if (typeof localStorage !== 'undefined') {
+      const rawTs = localStorage.getItem(localKey);
+      const verifiedAt = rawTs ? Number(rawTs) : 0;
+      if (verifiedAt > 0 && Date.now() - verifiedAt < SHEETS_VERIFIED_LOCAL_TTL_MS) {
+        try {
+          sessionStorage.setItem(sessionKey, 'true');
+        } catch {}
+        return;
+      }
     }
   } catch {}
 
@@ -1088,6 +1101,7 @@ export async function ensureSheetsAndHeaders(token: string, sheetId: string): Pr
 
   try {
     sessionStorage.setItem(`op_sheets_verified_${sheetId}`, 'true');
+    localStorage.setItem(`op_sheets_verified_v2_${sheetId}`, String(Date.now()));
   } catch {}
 }
 
@@ -2498,6 +2512,8 @@ export async function fetchAllDatabaseTables(
       });
 
       const requests = parseSheetRows<BudgetRequest>(PENGAJUAN_HEADERS, rowsByKey.pengajuan, mapToBudgetRequest);
+      seedKnownPengajuanUids(spreadsheetId, requests.map(r => r.id));
+      seedLaporanHeadersFromSyncRow(spreadsheetId, rowsByKey.laporan?.[0]);
       const rawUsageItems = parseSheetRows<UsageReportItem>(LAPORAN_HEADERS, rowsByKey.laporan, mapToUsageItem).filter(
         item => Boolean(item.id && item.id.trim() !== '' && item.requestId && item.requestId.trim() !== '')
       );
@@ -2594,24 +2610,15 @@ export async function createBudgetRequest(
     return;
   }
 
-  // Note: Pengajuan!A1:append is atomic in Google Sheets API v4 and UIDs include timestamp+random suffix.
-  // Checking Pengajuan!A:A guarantees uniqueness without touching out-of-bounds Pengajuan!Z1 (HTTP 400).
-  const checkRes = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/Pengajuan!A:A`, {
-      headers: { Authorization: `Bearer ${token}` }
-    });
-    
-    let existingUIDs: string[] = [];
-    if (checkRes.ok) {
-      const data = await checkRes.json();
-      if (data.values) {
-        existingUIDs = data.values.map((v: any[]) => String(v[0]).trim().toUpperCase());
-      }
-    }
-    
-    const prefix = req.id.startsWith('BBMDS') ? 'BBMDS' : req.id.startsWith('BBM_DurenSawit') ? 'BBM_DurenSawit' : req.id.startsWith('OPT') ? 'OPT' : req.id.startsWith('ADJ') ? 'ADJ' : 'OP';
-    if (existingUIDs.includes(req.id.toUpperCase())) {
-      req.id = generateUniqueUID(prefix, req.tanggalPemakaian, existingUIDs);
-    }
+  // Pengajuan!A1:append is atomic in Google Sheets API v4 and generateUniqueUID includes Jakarta HHMMSS + 4-digit random suffix.
+  // Check collisions against our in-memory Pengajuan UID index (populated during sync and after each append) to save 1 GetValues(A:A) per new request.
+  const knownUids = knownPengajuanUidsBySheet.get(spreadsheetId) || new Set<string>();
+  const prefix = req.id.startsWith('BBMDS') ? 'BBMDS' : req.id.startsWith('BBM_DurenSawit') ? 'BBM_DurenSawit' : req.id.startsWith('OPT') ? 'OPT' : req.id.startsWith('ADJ') ? 'ADJ' : 'OP';
+  if (!req.id || knownUids.has(req.id.toUpperCase())) {
+    req.id = generateUniqueUID(prefix, req.tanggalPemakaian, Array.from(knownUids));
+  }
+  knownUids.add(req.id.toUpperCase());
+  knownPengajuanUidsBySheet.set(spreadsheetId, knownUids);
 
     // Convert base64 data URL to Google Drive link if needed
     if (req.buktiTransferUrl && req.buktiTransferUrl.startsWith('data:')) {
@@ -2848,8 +2855,64 @@ function colIndexToLetter(index: number): string {
   return letter;
 }
 
+const knownPengajuanUidsBySheet = new Map<string, Set<string>>();
+
+function seedKnownPengajuanUids(spreadsheetId: string, uids: string[]): void {
+  if (!spreadsheetId) return;
+  const set = new Set<string>();
+  for (const uid of uids) {
+    const clean = String(uid || '').trim().toUpperCase();
+    if (clean) set.add(clean);
+  }
+  knownPengajuanUidsBySheet.set(spreadsheetId, set);
+}
+
 const laporanHeadersCache = new Map<string, { headers: string[]; fetchedAt: number }>();
-const LAPORAN_HEADERS_CACHE_TTL_MS = 2 * 60 * 1000;
+const LAPORAN_HEADERS_CACHE_TTL_MS = 60 * 60 * 1000; // 60 minutes in-memory TTL
+const LAPORAN_HEADERS_LOCAL_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours localStorage TTL
+
+function hasAllRequiredLaporanHeaders(headers: string[]): boolean {
+  if (!Array.isArray(headers) || headers.length === 0) return false;
+  const normalizeHeader = (h: string) => String(h || '').trim().toLowerCase().replace(/[^a-z0-9]/g, '');
+  const existingNormSet = new Set(headers.map(normalizeHeader));
+  for (const reqHeader of LAPORAN_HEADERS) {
+    const reqNorm = normalizeHeader(reqHeader);
+    const hasAlias =
+      existingNormSet.has(reqNorm) ||
+      (reqNorm === 'bbmverified' && (existingNormSet.has('verifikasibbm') || existingNormSet.has('bbmverification'))) ||
+      (reqNorm === 'notransaksibbm' && (existingNormSet.has('notransaksi') || existingNormSet.has('nomortransaksibbm'))) ||
+      (reqNorm === 'platnomorkendaraan' && existingNormSet.has('platnomor')) ||
+      (reqNorm === 'isbbm' && existingNormSet.has('pengisianbbm'));
+    if (!hasAlias) return false;
+  }
+  return true;
+}
+
+function saveLaporanHeadersCache(spreadsheetId: string, headers: string[]): void {
+  const now = Date.now();
+  laporanHeadersCache.set(spreadsheetId, { headers, fetchedAt: now });
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(
+        `op_laporan_headers_v1_${spreadsheetId}`,
+        JSON.stringify({ headers, fetchedAt: now })
+      );
+    }
+  } catch {}
+}
+
+function seedLaporanHeadersFromSyncRow(spreadsheetId: string, headerRow?: any[]): void {
+  if (!spreadsheetId || !Array.isArray(headerRow) || headerRow.length === 0) return;
+  let lastNonEmpty = headerRow.length - 1;
+  while (lastNonEmpty >= 0 && !String(headerRow[lastNonEmpty] ?? '').trim()) {
+    lastNonEmpty--;
+  }
+  if (lastNonEmpty < 0) return;
+  const liveHeaders = headerRow.slice(0, lastNonEmpty + 1).map((h) => String(h ?? '').trim());
+  if (hasAllRequiredLaporanHeaders(liveHeaders)) {
+    saveLaporanHeadersCache(spreadsheetId, liveHeaders);
+  }
+}
 
 // Fetch actual Row 1 headers of Laporan sheet so writes always align with the live column order
 // (e.g. if BBMVerified is placed in Column O, P, Q, or elsewhere), and auto-append any missing
@@ -2859,6 +2922,26 @@ async function getLiveLaporanHeaders(token: string, spreadsheetId: string): Prom
   if (cached && Date.now() - cached.fetchedAt < LAPORAN_HEADERS_CACHE_TTL_MS) {
     return cached.headers;
   }
+
+  try {
+    if (typeof localStorage !== 'undefined') {
+      const raw = localStorage.getItem(`op_laporan_headers_v1_${spreadsheetId}`);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (
+          parsed &&
+          Array.isArray(parsed.headers) &&
+          parsed.headers.length > 0 &&
+          typeof parsed.fetchedAt === 'number' &&
+          Date.now() - parsed.fetchedAt < LAPORAN_HEADERS_LOCAL_TTL_MS &&
+          hasAllRequiredLaporanHeaders(parsed.headers)
+        ) {
+          laporanHeadersCache.set(spreadsheetId, { headers: parsed.headers, fetchedAt: Date.now() });
+          return parsed.headers;
+        }
+      }
+    }
+  } catch {}
 
   try {
     const res = await fetch(
@@ -2904,7 +2987,7 @@ async function getLiveLaporanHeaders(token: string, spreadsheetId: string): Prom
             }
           }
 
-          laporanHeadersCache.set(spreadsheetId, { headers: liveHeaders, fetchedAt: Date.now() });
+          saveLaporanHeadersCache(spreadsheetId, liveHeaders);
           return liveHeaders;
         }
       }

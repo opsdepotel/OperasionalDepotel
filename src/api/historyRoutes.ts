@@ -17,6 +17,7 @@ interface CachedHistoryData {
 
 let cache: CachedHistoryData | null = null;
 const CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutes TTL (invalidated immediately on /api/history/invalidate)
+const inFlightHistoryFetches = new Map<string, Promise<CachedHistoryData>>();
 
 export function invalidateHistoryCache(): void {
   cache = null;
@@ -28,6 +29,25 @@ async function getOrRefreshHistoryCache(spreadsheetId: string, force = false): P
     return cache;
   }
 
+  // Coalesce simultaneous requests for the same spreadsheetId into a single Google Sheets batchGet call
+  const forceKey = `${spreadsheetId}:force`;
+  const normalKey = `${spreadsheetId}:normal`;
+  const existingInFlight = force
+    ? inFlightHistoryFetches.get(forceKey)
+    : (inFlightHistoryFetches.get(forceKey) || inFlightHistoryFetches.get(normalKey));
+  if (existingInFlight) {
+    return existingInFlight;
+  }
+
+  const flightKey = force ? forceKey : normalKey;
+  const fetchPromise = fetchFreshHistoryCache(spreadsheetId).finally(() => {
+    inFlightHistoryFetches.delete(flightKey);
+  });
+  inFlightHistoryFetches.set(flightKey, fetchPromise);
+  return fetchPromise;
+}
+
+async function fetchFreshHistoryCache(spreadsheetId: string): Promise<CachedHistoryData> {
   const tokenRes = await getServerAccessToken();
   const token = tokenRes.token;
 
@@ -161,7 +181,7 @@ async function getOrRefreshHistoryCache(spreadsheetId: string, force = false): P
     active,
     byUid,
     uidToApplicantEmail,
-    timestamp: now,
+    timestamp: Date.now(),
     spreadsheetId
   };
 
