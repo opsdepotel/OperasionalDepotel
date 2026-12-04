@@ -234,7 +234,22 @@ export const getFirebaseIdToken = async (forceRefresh = false): Promise<string |
     if (auth && auth.currentUser) {
       return await auth.currentUser.getIdToken(forceRefresh);
     }
-  } catch (e) {
+  } catch (e: any) {
+    const code = String(e?.code || '');
+    const msg = String(e?.message || '');
+    const isPermanentTokenFailure =
+      code === 'auth/invalid-user-token' ||
+      code === 'auth/user-token-expired' ||
+      code === 'auth/user-disabled' ||
+      code === 'auth/user-not-found' ||
+      msg.includes('TOKEN_EXPIRED') ||
+      msg.includes('INVALID_REFRESH_TOKEN');
+
+    if (isPermanentTokenFailure && auth) {
+      try {
+        await auth.signOut();
+      } catch {}
+    }
     console.warn('Failed to get Firebase ID token:', e);
   }
   return cachedAccessToken;

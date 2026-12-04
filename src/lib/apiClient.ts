@@ -28,8 +28,7 @@ export async function apiFetch(
   if (!headers.has('Authorization')) {
     try {
       const sessionToken = getStoredSessionToken();
-      const firebaseToken = await getFirebaseIdToken();
-      const tokenToUse = sessionToken || firebaseToken;
+      const tokenToUse = sessionToken || (await getFirebaseIdToken());
       if (tokenToUse) {
         headers.set('Authorization', `Bearer ${tokenToUse}`);
       }
