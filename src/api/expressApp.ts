@@ -1,5 +1,5 @@
 import express from 'express';
-import { GoogleGenAI, Type, ThinkingLevel } from '@google/genai';
+import { GoogleGenAI, Type } from '@google/genai';
 import dotenv from 'dotenv';
 import fs from 'fs';
 import path from 'path';
@@ -451,7 +451,6 @@ Berikan analisis yang objektif, teliti, dan terstruktur dalam format JSON.`;
 
     const candidateModels = [
       'gemini-2.5-flash',
-      'gemini-3-flash-preview',
       'gemini-3.1-flash-lite-preview',
     ];
     let response: any = null;
@@ -514,10 +513,6 @@ Berikan analisis yang objektif, teliti, dan terstruktur dalam format JSON.`;
               required: ['isRecapture', 'confidence', 'verdict', 'summary', 'indicators', 'recommendation'],
             },
           };
-
-          if (modelName === 'gemini-3-flash-preview') {
-            modelConfig.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
-          }
 
           response = await ai.models.generateContent({
             model: modelName,
@@ -1440,8 +1435,8 @@ Pedoman penting pembacaan struk SPBU Indonesia:
       });
     }
 
-    const PRIMARY_MODELS = ['gemini-2.5-flash'];
-    const FALLBACK_MODELS = ['gemini-3-flash-preview', 'gemini-3.1-flash-lite-preview'];
+    const PRIMARY_MODELS = ['gemini-3.1-flash-lite-preview'];
+    const FALLBACK_MODELS = ['gemini-2.5-flash'];
 
     const runExtractionModel = async (modelName: string) => {
       const modelConfig: Record<string, any> = {
@@ -1449,9 +1444,6 @@ Pedoman penting pembacaan struk SPBU Indonesia:
         responseSchema: BBM_RECEIPT_EXTRACTION_SCHEMA,
         abortSignal: AbortSignal.timeout(14000),
       };
-      if (modelName === 'gemini-3-flash-preview') {
-        modelConfig.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
-      }
 
       const response = await ai.models.generateContent({
         model: modelName,
@@ -1517,7 +1509,7 @@ Pedoman penting pembacaan struk SPBU Indonesia:
     let modelUsed = PRIMARY_MODELS[0];
     let escalated = false;
 
-    // Stage 1: Primary production GA model (gemini-2.5-flash) — single call, high stability & OCR accuracy
+    // Stage 1: Primary high-quota Free Tier model (gemini-3.1-flash-lite-preview), fallback to gemini-2.5-flash only on error
     try {
       const primaryRes = await runCascade(PRIMARY_MODELS);
       finalExtracted = primaryRes.extracted;
