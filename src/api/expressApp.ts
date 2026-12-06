@@ -801,7 +801,7 @@ const BBM_RECEIPT_EXTRACTION_SCHEMA = {
     },
     noTransaksiNota: {
       type: Type.STRING,
-      description: 'Nomor Transaksi / No. Trans / No. Struk / Trans No. / Receipt No. / No. Bon yang tercetak pada struk SPBU (misal "104829", "000045812", dll). Hanya ambil kode/angka nomor transaksinya saja tanpa label "No. Trans:". Kosongkan ("") jika tidak ada atau tidak terbaca.',
+      description: 'Nomor atau ID Transaksi yang tercetak pada struk SPBU/POS/EDC, yang dapat berlabel: "Nomor Transaksi", "ID Transaksi", "No. Trans", "No.Trans", "No. Nota", "Nomor Nota", "No. Struk", "No. Bon", "No. Urut", "Urut", "Trans No.", "Trans ID", "Transaction ID", "Trx ID", "Trx No", "Receipt No.", "Receipt ID", "Bill No.", "Doc No.", "Invoice No.", "Inv No.", "Seq No.", "Ref No.", "No. Ref", "Reff No.", "Trace No.", atau "STAN" (misal "104829", "000045812", "42", dll). Hanya ambil kode/angka nomor transaksinya saja tanpa teks labelnya. Kosongkan ("") jika tidak ada atau tidak terbaca.',
     },
     kodeSpbu: {
       type: Type.STRING,
@@ -1505,7 +1505,14 @@ Pedoman penting pembacaan struk SPBU Indonesia:
 2. **tanggalNota**: Konversi tanggal transaksi pada struk ke format YYYY-MM-DD. Struk SPBU di Indonesia umumnya memakai format DD/MM/YYYY, DD-MM-YYYY, atau DD/MM/YY (hari dulu, lalu bulan). Jangan tertukar dengan jam atau nomor struk.
 3. **jenisBbm**: Baca nama produk BBM secara persis seperti tertulis pada struk (misal "Pertalite", "Pertamina Dex", "Dexlite", "Bio Solar", "Solar", "Pertamax", "Pertamax Turbo", "Shell Super", dll.). Bedakan dengan sangat teliti antara **Pertamina Dex** (termasuk singkatan P.DEX / PERTADEX) dengan **Dexlite** maupun **Pertalite**.
 4. **platNomorNota**: Baca Nomor Polisi / Plat Nomor kendaraan HANYA JIKA benar-benar tercetak pada struk (umumnya tercetak pada struk BBM Pertalite mobil / MyPertamina, misal "No. Plat: B 1234 XYZ" atau "Nopol: D1234ABC"). Hapus spasi dan simbol. JIKA TIDAK ADA plat nomor tercetak pada struk (misalnya struk sepeda motor atau Pertamax tanpa plat), WAJIB kosongkan "". Jangan pernah mengarang plat nomor dan jangan mengambil nomor SPBU (misal 34.134.xx), nomor pompa/nozzle, nomor shift, atau nomor transaksi sebagai plat nomor.
-5. **noTransaksiNota**: Baca Nomor Transaksi / No. Trans / No. Struk / Trans No. / Receipt No. / No. Bon yang tercetak pada struk SPBU (misal "104829", "000045812", dll.). Ambil kode/angka nomor transaksinya saja tanpa kata "No. Trans:". Jangan tertukar dengan Nomor/Kode SPBU (misal 34.134.xx), Nomor Shift, Nomor Pompa/Nozzle, Jam, atau Plat Nomor. Jika tidak ada atau tidak terbaca jelas, kosongkan "".
+5. **noTransaksiNota**: Baca Nomor/ID Transaksi yang tercetak pada struk SPBU. Periksa seluruh variasi label yang umum dipakai mesin printer SPBU (Pertamina, MyPertamina, Shell, BP, Vivo, AKR, maupun EDC/POS), antara lain:
+   - **No. Trans** / **No.Trans** / **Nomor Transaksi** / **ID Transaksi** / **Kode Transaksi**
+   - **No. Nota** / **Nomor Nota** / **No. Struk** / **Nomor Struk** / **No. Bon**
+   - **No. Urut** / **Urut** / **Seq No.** / **Sequence No.**
+   - **Trans No.** / **Trans ID** / **Transaction ID** / **Transaction No.** / **Trx ID** / **Trx No.**
+   - **Receipt No.** / **Receipt ID** / **Bill No.** / **Doc No.** / **No. Dokumen** / **Invoice No.** / **Inv No.**
+   - **Ref No.** / **No. Ref** / **Reff No.** / **Trace No.** / **STAN**
+   - *Petunjuk posisi*: Pada struk SPBU Pertamina/standar, baris nomor transaksi biasanya terletak di bagian atas struk (di bawah header nama/alamat SPBU, berdekatan dengan baris Tanggal, Jam, Shift, atau Operator) atau di bagian bawah pada struk MyPertamina/EDC. Jika huruf label di sebelah kiri agak pudar/terpotong (misal hanya tampak "...Trans : 104829" atau "No. ... : 0045812"), tetap ambil angka nomor transaksinya. Ambil kode/angkanya saja tanpa label. Jangan tertukar dengan Nomor/Kode SPBU (misal 34.134.xx), Nomor Shift (biasanya 1 digit di baris Shift), Nomor Pompa/Nozzle/Selang, Jam (HH:MM), atau Plat Nomor. Jika benar-benar tidak ada atau tidak terbaca, kosongkan "".
 6. **kodeSpbu**: Baca Nomor/Kode SPBU jika tercetak pada header struk (misal "34.134.08" atau "31.123.01"). Kosongkan "" jika tidak terbaca.
 7. **isNonStandardHandwritten**: Isi **true** JIKA nota tersebut merupakan nota BBM non-standar yang ditulis tangan (misal bon kontan / kuitansi manual / nota warung atau eceran tulis tangan, atau kertas nota yang tanggal/nominal/jenis BBM-nya ditulis menggunakan pulpen/tulisan tangan, BUKAN hasil cetakan mesin printer SPBU). Isi **false** jika merupakan struk cetak mesin SPBU resmi (meskipun ada coretan kecil/paraf di tepi kertas, selama rincian transaksi utama seperti produk BBM, liter, tanggal, dan total harga tercetak oleh mesin printer SPBU).
 8. **confidence**: Berikan skor kejujuran 0–100. Turunkan di bawah 70 jika kertas thermal pudar, terlipat, buram, silau, atau angka sulit dipastikan.`;
@@ -1597,12 +1604,48 @@ Pedoman penting pembacaan struk SPBU Indonesia:
     let modelUsed = PRIMARY_MODELS[0];
     let escalated = false;
 
-    // Stage 1: Primary high-quota Free Tier model (gemini-3.1-flash-lite-preview), fallback to gemini-2.5-flash only on error
+    // Stage 1: Primary high-quota model (gemini-3.1-flash-lite-preview), escalate to gemini-2.5-flash on error OR when noTransaksiNota is empty
     try {
       const primaryRes = await runCascade(PRIMARY_MODELS);
       finalExtracted = primaryRes.extracted;
       finalEvaluation = evaluateBbmReceiptVerification(primaryRes.extracted, verificationInput);
       modelUsed = primaryRes.modelName;
+
+      // Stage 2 (Conditional Escalation): If receipt is a readable machine-printed SPBU receipt
+      // but noTransaksiNota is still empty, escalate to gemini-2.5-flash for sharper micro-text OCR
+      if (
+        finalExtracted.isReceiptReadable &&
+        !finalExtracted.isNonStandardHandwritten &&
+        !finalExtracted.noTransaksiNota
+      ) {
+        try {
+          const fallbackRes = await runCascade(FALLBACK_MODELS);
+          const fbExt = fallbackRes.extracted;
+          if (fbExt.isReceiptReadable && fbExt.noTransaksiNota) {
+            finalExtracted = {
+              ...finalExtracted,
+              ...fbExt,
+              nominalNota: fbExt.nominalNota || finalExtracted.nominalNota,
+              tanggalNota: fbExt.tanggalNota || finalExtracted.tanggalNota,
+              platNomorNota: fbExt.platNomorNota || finalExtracted.platNomorNota,
+              jenisBbm: fbExt.jenisBbm || finalExtracted.jenisBbm,
+              kodeSpbu: fbExt.kodeSpbu || finalExtracted.kodeSpbu,
+              noTransaksiNota: fbExt.noTransaksiNota,
+            };
+            finalEvaluation = evaluateBbmReceiptVerification(finalExtracted, verificationInput);
+            modelUsed = fallbackRes.modelName;
+            escalated = true;
+          } else if (fbExt.isReceiptReadable) {
+            // Even if noTransaksiNota is genuinely absent on the physical receipt, record that escalation was attempted
+            escalated = true;
+          }
+        } catch (escalateErr: any) {
+          console.warn(
+            `[verify-bbm-receipt] Secondary escalation for missing noTransaksiNota skipped (keeping primary result):`,
+            String(escalateErr?.message || escalateErr).slice(0, 180)
+          );
+        }
+      }
     } catch (primaryErr: any) {
       console.warn(
         `[verify-bbm-receipt] Primary model failed, trying fallback cascade:`,

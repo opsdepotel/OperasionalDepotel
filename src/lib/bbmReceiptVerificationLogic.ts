@@ -234,9 +234,15 @@ export function sanitizeNoTransaksiBbm(raw?: string | null): string {
   const str = String(raw || '').trim();
   if (!str) return '';
 
-  // Remove common prefixes like "No. Trans:", "No. Struk:", "Trans No.", "Receipt No.", "No. Bon:", "#"
+  // Remove common prefixes across Indonesian SPBU / POS / EDC receipts:
+  // "No. Trans:", "Nomor Transaksi:", "ID Transaksi:", "No. Nota:", "Nomor Nota:", "No. Struk:",
+  // "No. Bon:", "No. Urut:", "Urut:", "Trans No.", "Transaction ID", "Trx ID", "Receipt No.",
+  // "Doc No.", "Bill No.", "Invoice No.", "Inv No.", "Seq No.", "Ref No.", "Reff No.", "Trace No.", "STAN:"
   const stripped = str
-    .replace(/^(?:no\.?\s*(?:trans(?:aksi)?|struk|bon|nota|urut|ref)|trans(?:action)?\s*(?:no\.?|id|#)|receipt\s*(?:no\.?|id|#)|trx\s*(?:no\.?|id|#)?)\s*[:#\-=]?\s*/i, '')
+    .replace(
+      /^(?:(?:no(?:mor)?|id|kode)\.?\s*(?:trans(?:aksi)?|struk|bon|nota|urut|ref(?:erensi|f)?|dok(?:umen)?|doc|bill|inv(?:oice)?|seq|trace|stan)|trans(?:action|aksi)?\s*(?:no\.?|id|#|number)?|receipt\s*(?:no\.?|id|#)?|trx\s*(?:no\.?|id|#)?|(?:doc|bill|inv(?:oice)?|seq|ref(?:f)?|trace|urut)\s*(?:no\.?|id|#)?|stan)\s*[:#\-=.]*\s*/i,
+      ''
+    )
     .trim();
 
   // Keep uppercase alphanumeric and internal hyphen/dot/slash, strip spaces
@@ -245,10 +251,33 @@ export function sanitizeNoTransaksiBbm(raw?: string | null): string {
     .replace(/\s+/g, '')
     .replace(/^[^A-Z0-9]+|[^A-Z0-9]+$/g, '');
 
-  if (!cleaned || cleaned.length < 3) return '';
-  if (['NULL', 'NONE', 'UNDEFINED', 'TIDAKADA', 'NA', 'N/A', '000', '0000'].includes(cleaned)) {
+  if (!cleaned) return '';
+  const isPureNumeric = /^\d+$/.test(cleaned);
+  // Allow 1-2 digit numeric sequential numbers (e.g., morning shift reset "8" or "42"), require >= 2 chars for non-numeric
+  if (!isPureNumeric && cleaned.length < 2) return '';
+  if (
+    [
+      'NULL',
+      'NONE',
+      'UNDEFINED',
+      'TIDAKADA',
+      'TIDAKTERBACA',
+      'NA',
+      'N/A',
+      'NIHIL',
+      'KOSONG',
+      '0',
+      '00',
+      '000',
+      '0000',
+      '00000',
+      '000000',
+    ].includes(cleaned)
+  ) {
     return '';
   }
+  // Reject strings that are only zeroes
+  if (/^0+$/.test(cleaned)) return '';
   return cleaned;
 }
 
