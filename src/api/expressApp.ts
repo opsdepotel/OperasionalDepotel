@@ -108,8 +108,45 @@ function getGenAI(forceFresh = false): GoogleGenAI {
   return aiClient;
 }
 
-// In-memory cooldown (circuit breaker) per Gemini model to avoid repeatedly hitting 429-exhausted models
+// In-memory + /tmp persisted cooldown (circuit breaker) per Gemini model to avoid repeatedly hitting 429/503 models
+const GEMINI_COOLDOWN_FILE = '/tmp/gemini_model_cooldown_v1.json';
 const geminiModelCooldownUntil = new Map<string, number>();
+let cooldownHydratedFromDisk = false;
+
+function hydrateCooldownFromDiskOnce(): void {
+  if (cooldownHydratedFromDisk) return;
+  cooldownHydratedFromDisk = true;
+  try {
+    if (fs.existsSync(GEMINI_COOLDOWN_FILE)) {
+      const raw = fs.readFileSync(GEMINI_COOLDOWN_FILE, 'utf-8');
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object') {
+        const now = Date.now();
+        for (const [model, until] of Object.entries(parsed)) {
+          const untilMs = Number(until);
+          if (Number.isFinite(untilMs) && untilMs > now) {
+            geminiModelCooldownUntil.set(model, untilMs);
+          }
+        }
+      }
+    }
+  } catch {
+    // ignore disk cache read errors
+  }
+}
+
+function persistCooldownToDisk(): void {
+  try {
+    const obj: Record<string, number> = {};
+    const now = Date.now();
+    for (const [model, until] of geminiModelCooldownUntil.entries()) {
+      if (until > now) obj[model] = until;
+    }
+    fs.writeFileSync(GEMINI_COOLDOWN_FILE, JSON.stringify(obj), 'utf-8');
+  } catch {
+    // ignore read-only fs errors
+  }
+}
 
 function isGeminiQuotaError(err: any): boolean {
   const status = String(err?.status || '');
@@ -125,30 +162,44 @@ function isGeminiQuotaError(err: any): boolean {
 }
 
 function isGeminiModelInCooldown(modelName: string): boolean {
+  hydrateCooldownFromDiskOnce();
   const until = geminiModelCooldownUntil.get(modelName);
   if (!until) return false;
   if (Date.now() >= until) {
     geminiModelCooldownUntil.delete(modelName);
+    persistCooldownToDisk();
     return false;
   }
   return true;
 }
 
-function markGeminiModelCooldown(modelName: string, err?: any): void {
+function markGeminiModelCooldown(modelName: string, err?: any, overrideCooldownMs?: number): void {
+  hydrateCooldownFromDiskOnce();
   const msg = `${String(err?.message || '')} ${String(err?.cause?.message || '')}`.toLowerCase();
   const isDailyLimit =
     msg.includes('per day') ||
     msg.includes('perday') ||
     msg.includes('rpd') ||
-    msg.includes('daily');
-  // 15 minutes cooldown for daily quota exhaustion; 65 seconds for per-minute RPM limit
-  const cooldownMs = isDailyLimit ? 15 * 60 * 1000 : 65 * 1000;
+    msg.includes('daily') ||
+    msg.includes('generate_content_free_tier_requests') ||
+    msg.includes('limit: 20') ||
+    msg.includes('limit: 0');
+  // 4 hours cooldown for Free Tier daily quota exhaustion; 75 seconds for per-minute RPM limit
+  const cooldownMs =
+    typeof overrideCooldownMs === 'number'
+      ? overrideCooldownMs
+      : isDailyLimit
+        ? 4 * 60 * 60 * 1000
+        : 75 * 1000;
   const nextUntil = Date.now() + cooldownMs;
   const existing = geminiModelCooldownUntil.get(modelName) || 0;
   if (nextUntil > existing) {
     geminiModelCooldownUntil.set(modelName, nextUntil);
+    persistCooldownToDisk();
     console.warn(
-      `[gemini-cooldown] Model ${modelName} paused for ${Math.round(cooldownMs / 1000)}s (${isDailyLimit ? 'daily quota' : 'RPM/429'}).`
+      `[gemini-cooldown] Model ${modelName} paused for ${Math.round(cooldownMs / 1000)}s (${
+        overrideCooldownMs ? '503/outage' : isDailyLimit ? 'daily quota' : 'RPM/429'
+      }).`
     );
   }
 }
@@ -247,7 +298,7 @@ async function fetchImageAsBase64(
       if (metaRes.ok) {
         const metaData = await metaRes.json().catch(() => null);
         if (metaData?.thumbnailLink) {
-          const thumbUrl = metaData.thumbnailLink.replace(/=s\d+/, '=s1024');
+          const thumbUrl = metaData.thumbnailLink.replace(/=s\d+/, '=s1280');
           const thumbRes = await fetch(thumbUrl, {
             headers: {
               Authorization: `Bearer ${effectiveDriveToken}`,
@@ -296,8 +347,8 @@ async function fetchImageAsBase64(
   const candidateUrls: string[] = [];
   if (fileId && !fileId.includes('/')) {
     candidateUrls.push(
-      `https://lh3.googleusercontent.com/d/${fileId}=w1024`,
-      `https://drive.google.com/thumbnail?sz=w1024&id=${fileId}`,
+      `https://lh3.googleusercontent.com/d/${fileId}=w1280`,
+      `https://drive.google.com/thumbnail?sz=w1280&id=${fileId}`,
       `https://drive.google.com/uc?export=download&id=${fileId}&confirm=t`
     );
   }
@@ -356,7 +407,7 @@ async function fetchImageAsBase64(
           const metaRes = await drive.files.get({ fileId, fields: 'thumbnailLink' });
           const rawThumb = metaRes.data?.thumbnailLink;
           if (rawThumb) {
-            const thumbUrl = rawThumb.replace(/=s\d+/, '=s1024');
+            const thumbUrl = rawThumb.replace(/=s\d+/, '=s1280');
             const saAccessToken = (await auth.getAccessToken())?.token;
             const thumbRes = await fetch(thumbUrl, {
               headers: saAccessToken ? { Authorization: `Bearer ${saAccessToken}` } : undefined,
@@ -558,10 +609,11 @@ ${activityInfo ? `Informasi Kegiatan yang Dilaporkan: ${JSON.stringify(activityI
 Berikan analisis yang objektif, teliti, dan terstruktur dalam format JSON.`;
 
     const candidateModels = [
-      'gemini-2.5-flash',
       'gemini-3.1-flash-lite-preview',
+      'gemini-3-flash-preview',
     ];
     let response: any = null;
+    let modelUsed = '';
     let lastModelError: any = null;
     const attemptErrors: string[] = [];
     const quotaExhaustedModels = new Set<string>();
@@ -579,9 +631,9 @@ Berikan analisis yang objektif, teliti, dan terstruktur dalam format JSON.`;
         if (quotaExhaustedModels.has(modelName) || nonRetryableModels.has(modelName)) {
           continue;
         }
-        // Circuit breaker: skip models currently in 429 cooldown so we don't generate repeated 429 errors
+        // Circuit breaker: skip models currently in 429/503/404 cooldown so we don't generate repeated errors
         if (isGeminiModelInCooldown(modelName)) {
-          sawQuotaExceeded = true;
+          attemptErrors.push(`${modelName}@skipped(cooldown)`);
           quotaExhaustedModels.add(modelName);
           continue;
         }
@@ -591,9 +643,6 @@ Berikan analisis yang objektif, teliti, dan terstruktur dalam format JSON.`;
           const modelConfig: Record<string, any> = {
             responseMimeType: 'application/json',
             abortSignal: AbortSignal.timeout(25000),
-            ...(modelName === 'gemini-2.5-flash'
-              ? { thinkingConfig: { thinkingBudget: 512 } }
-              : {}),
             responseSchema: {
               type: Type.OBJECT,
               properties: {
@@ -650,6 +699,7 @@ Berikan analisis yang objektif, teliti, dan terstruktur dalam format JSON.`;
           });
 
           if (response && response.text) {
+            modelUsed = modelName;
             break;
           }
         } catch (modelErr: any) {
@@ -708,8 +758,20 @@ Berikan analisis yang objektif, teliti, dan terstruktur dalam format JSON.`;
 
           if (isHighDemandErr) {
             sawHighDemand = true;
-          } else if (!isSocketReset) {
-            nonRetryableModels.add(modelName);
+            // Pause model briefly (3 minutes) during 503 High Demand / 504 outages so repeated calls route straight to fallback
+            markGeminiModelCooldown(modelName, modelErr, 3 * 60 * 1000);
+          } else {
+            const isModelUnavailable =
+              String(status) === '404' ||
+              errMsg.includes('404') ||
+              errMsg.includes('NOT_FOUND') ||
+              errLower.includes('no longer available');
+            if (isModelUnavailable) {
+              markGeminiModelCooldown(modelName, modelErr, 24 * 60 * 60 * 1000);
+            }
+            if (!isSocketReset) {
+              nonRetryableModels.add(modelName);
+            }
           }
         }
       }
@@ -812,9 +874,11 @@ Berikan analisis yang objektif, teliti, dan terstruktur dalam format JSON.`;
     }
 
     const resultText = response.text || '{}';
-    let parsedResult;
+    let parsedResult: any;
+    let parsedCleanly = false;
     try {
       parsedResult = JSON.parse(resultText);
+      parsedCleanly = true;
     } catch {
       parsedResult = {
         isRecapture: false,
@@ -826,8 +890,120 @@ Berikan analisis yang objektif, teliti, dan terstruktur dalam format JSON.`;
       };
     }
 
+    // Stage 2 (Conditional Escalation for Ambiguous Cases):
+    // If primary model (gemini-3.1-flash-lite-preview) returned SUSPICIOUS or confidence < 85%,
+    // perform a forensic second-opinion pass with gemini-3-flash-preview (when not in cooldown).
+    let escalated = false;
+    const ESCALATION_MODEL = 'gemini-3-flash-preview';
+    const primaryConfidence = Number(parsedResult?.confidence ?? 0);
+    const primaryVerdict = String(parsedResult?.verdict || '').toUpperCase();
+    const shouldEscalate =
+      modelUsed === 'gemini-3.1-flash-lite-preview' &&
+      !isGeminiModelInCooldown(ESCALATION_MODEL) &&
+      (!parsedCleanly || primaryVerdict === 'SUSPICIOUS' || primaryConfidence < 85);
+
+    if (shouldEscalate) {
+      try {
+        const escalationConfig: Record<string, any> = {
+          responseMimeType: 'application/json',
+          abortSignal: AbortSignal.timeout(25000),
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              isRecapture: {
+                type: Type.BOOLEAN,
+                description: 'True jika terindikasi kuat/sedang merupakan foto dari layar digital (recapture/spoofing). False jika foto langsung di objek fisik nyata.',
+              },
+              confidence: {
+                type: Type.NUMBER,
+                description: 'Tingkat keyakinan analisis dalam persentase (0 sampai 100).',
+              },
+              verdict: {
+                type: Type.STRING,
+                description: 'Status kesimpulan singkat: "AUTHENTIC" (Asli Langsung), "SCREEN_RECAPTURE_DETECTED" (Terdeteksi Foto Layar), atau "SUSPICIOUS" (Mencurigakan).',
+              },
+              summary: {
+                type: Type.STRING,
+                description: 'Penjelasan ringkas kesimpulan hasil analisis forensik dalam bahasa Indonesia yang profesional.',
+              },
+              indicators: {
+                type: Type.ARRAY,
+                items: { type: Type.STRING },
+                description: 'Daftar temuan atau bukti spesifik yang teramati (misal: "Terdeteksi pola Moiré pada area tengah", "Terlihat pantulan backlight LCD", dll).',
+              },
+              reasons: {
+                type: Type.STRING,
+                description: 'Ulasan detail kondisi visual dan karakteristik gambar yang mendukung kesimpulan.',
+              },
+              recommendation: {
+                type: Type.STRING,
+                description: 'Rekomendasi tindakan untuk Administrator/Auditor.',
+              },
+            },
+            required: ['isRecapture', 'confidence', 'verdict', 'summary', 'indicators', 'recommendation'],
+          },
+        };
+
+        const escalationRes = await ai.models.generateContent({
+          model: ESCALATION_MODEL,
+          contents: {
+            parts: [
+              {
+                inlineData: {
+                  data: base64Data,
+                  mimeType: mimeType || 'image/jpeg',
+                },
+              },
+              {
+                text: prompt,
+              },
+            ],
+          },
+          config: escalationConfig,
+        });
+
+        if (escalationRes?.text) {
+          const escalatedParsed = JSON.parse(escalationRes.text);
+          if (escalatedParsed && typeof escalatedParsed === 'object') {
+            parsedResult = escalatedParsed;
+            modelUsed = ESCALATION_MODEL;
+            escalated = true;
+          }
+        }
+      } catch (escalateErr: any) {
+        const escMsg = `${String(escalateErr?.message || '')} ${String(escalateErr?.cause?.message || '')}`;
+        const escLower = escMsg.toLowerCase();
+        const escStatus = String(escalateErr?.status || '');
+        if (isGeminiQuotaError(escalateErr)) {
+          markGeminiModelCooldown(ESCALATION_MODEL, escalateErr);
+        } else if (
+          escStatus === '404' ||
+          escMsg.includes('404') ||
+          escMsg.includes('NOT_FOUND') ||
+          escLower.includes('no longer available')
+        ) {
+          markGeminiModelCooldown(ESCALATION_MODEL, escalateErr, 24 * 60 * 60 * 1000);
+        } else if (
+          escStatus === '503' ||
+          escMsg.includes('503') ||
+          escMsg.includes('UNAVAILABLE') ||
+          escLower.includes('high demand')
+        ) {
+          markGeminiModelCooldown(ESCALATION_MODEL, escalateErr, 3 * 60 * 1000);
+        }
+        console.warn(
+          `[check-screen-recapture] Secondary escalation (${ESCALATION_MODEL}) skipped, keeping Stage 1 result:`,
+          escMsg.slice(0, 180)
+        );
+      }
+    }
+
     return res.json({
       success: true,
+      modelUsed,
+      fallbackUsed: modelUsed !== candidateModels[0],
+      escalated,
+      attemptErrors: attemptErrors.length > 0 ? attemptErrors : undefined,
       data: parsedResult,
     });
   } catch (error: any) {
@@ -1641,16 +1817,13 @@ Pedoman penting pembacaan struk SPBU Indonesia:
     }
 
     const PRIMARY_MODELS = ['gemini-3.1-flash-lite-preview'];
-    const FALLBACK_MODELS = ['gemini-2.5-flash'];
+    const FALLBACK_MODELS = ['gemini-3-flash-preview'];
 
     const runExtractionModel = async (modelName: string) => {
       const modelConfig: Record<string, any> = {
         responseMimeType: 'application/json',
         responseSchema: BBM_RECEIPT_EXTRACTION_SCHEMA,
         abortSignal: AbortSignal.timeout(20000),
-        ...(modelName === 'gemini-2.5-flash'
-          ? { thinkingConfig: { thinkingBudget: 0 } }
-          : {}),
       };
 
       const response = await ai.models.generateContent({
@@ -1692,9 +1865,23 @@ Pedoman penting pembacaan struk SPBU Indonesia:
         } catch (err: any) {
           lastErr = err;
           const errStr = String(err?.message || err);
+          const errLower = errStr.toLowerCase();
           console.warn(`[verify-bbm-receipt] Model ${m} failed:`, errStr.slice(0, 180));
           if (isGeminiQuotaError(err)) {
             markGeminiModelCooldown(m, err);
+          } else if (
+            String(err?.status || '') === '404' ||
+            errStr.includes('404') ||
+            errStr.includes('NOT_FOUND') ||
+            errLower.includes('no longer available')
+          ) {
+            markGeminiModelCooldown(m, err, 24 * 60 * 60 * 1000);
+          } else if (
+            errStr.includes('503') ||
+            errStr.includes('UNAVAILABLE') ||
+            errLower.includes('high demand')
+          ) {
+            markGeminiModelCooldown(m, err, 3 * 60 * 1000);
           } else if (
             errStr.includes('ECONNRESET') ||
             errStr.includes('UND_ERR_SOCKET') ||

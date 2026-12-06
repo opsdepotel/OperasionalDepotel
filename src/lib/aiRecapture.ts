@@ -105,14 +105,14 @@ async function downloadDriveFileAsBase64Client(
 /**
  * Compresses large base64 images before sending over network to avoid payload size limits & ECONNRESET
  */
-async function compressDataUrlIfNeeded(base64DataUrl: string, maxDim = 1024): Promise<string> {
+async function compressDataUrlIfNeeded(base64DataUrl: string, maxDim = 1280): Promise<string> {
   if (typeof window === 'undefined' || !base64DataUrl.startsWith('data:')) return base64DataUrl;
   return new Promise((resolve) => {
     const img = new Image();
     // Do NOT set crossOrigin on data: URIs as it causes load failures on some mobile browsers
     img.onload = () => {
       let { width, height } = img;
-      if (width <= maxDim && height <= maxDim && base64DataUrl.length < 350000) {
+      if (width <= maxDim && height <= maxDim && base64DataUrl.length < 450000) {
         return resolve(base64DataUrl);
       }
       if (width > height) {
@@ -132,7 +132,7 @@ async function compressDataUrlIfNeeded(base64DataUrl: string, maxDim = 1024): Pr
       const ctx = canvas.getContext('2d');
       if (ctx) {
         ctx.drawImage(img, 0, 0, width, height);
-        resolve(canvas.toDataURL('image/jpeg', 0.78));
+        resolve(canvas.toDataURL('image/jpeg', 0.85));
       } else {
         resolve(base64DataUrl);
       }
@@ -145,7 +145,7 @@ async function compressDataUrlIfNeeded(base64DataUrl: string, maxDim = 1024): Pr
 /**
  * Attempts to load an image URL into a client-side canvas to extract compressed Base64 data URL
  */
-async function urlToBase64Client(url: string, maxDim = 1024): Promise<string | null> {
+async function urlToBase64Client(url: string, maxDim = 1280): Promise<string | null> {
   if (typeof window === 'undefined' || !url || url.startsWith('data:')) return null;
   return new Promise((resolve) => {
     const img = new Image();
@@ -168,7 +168,7 @@ async function urlToBase64Client(url: string, maxDim = 1024): Promise<string | n
         const ctx = canvas.getContext('2d');
         if (ctx) {
           ctx.drawImage(img, 0, 0, width, height);
-          resolve(canvas.toDataURL('image/jpeg', 0.78));
+          resolve(canvas.toDataURL('image/jpeg', 0.85));
           return;
         }
       } catch {
