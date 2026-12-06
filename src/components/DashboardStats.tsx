@@ -3510,7 +3510,8 @@ export const DashboardStats: React.FC<DashboardStatsProps> = ({
             item =>
               item.isBBM === true &&
               activeNonClosedReqIds.has((item.requestId || '').trim().toUpperCase()) &&
-              String(item.bbmVerified || '').trim().toLowerCase() !== 'verified'
+              (String(item.bbmVerified || '').trim().toLowerCase() !== 'verified' ||
+                !String(item.noTransaksiBBM || '').trim())
           ).length;
           const pendingBackupCount = activities.filter(
             act => act.isBackup === true && act.backupVerified !== true

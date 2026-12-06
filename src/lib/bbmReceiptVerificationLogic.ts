@@ -286,6 +286,7 @@ export function normalizeNoTransaksiForComparison(raw?: string | null): string {
   if (!sanitized) return '';
   const alnum = sanitized.replace(/[^A-Z0-9]/g, '');
   if (!alnum || alnum.length < 3) return '';
+  if (['MANUAL', 'MANUALADMIN', 'VERIFIED', 'ADMIN'].includes(alnum)) return '';
   // If purely numeric, strip leading zeros (while keeping at least 3 chars) so "0045812" matches "45812"
   if (/^\d+$/.test(alnum)) {
     const noLeadingZeros = alnum.replace(/^0+/, '');
@@ -453,6 +454,12 @@ export function evaluateBbmReceiptVerification(
       // Fuel name unreadable on MBP receipt: escalate to Flash so it tries harder to read Pertalite vs Pertamina Dex
       needsEscalation = true;
     }
+  }
+
+  // 3b. Nomor Transaksi Check: jika No. Transaksi belum terbaca, tandai belum terverifikasi agar dapat diverifikasi ulang
+  if (!noTransaksiNota) {
+    unreadableFields.push('No. Transaksi');
+    needsEscalation = true;
   }
 
   // 4. Plat Nomor Check (Vehicle-type & Fuel-type aware)

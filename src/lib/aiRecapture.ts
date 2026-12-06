@@ -238,7 +238,8 @@ export async function requestAiScreenRecapture(
 
   let primaryError: string | null = null;
   let fetchAttempts = 0;
-  const maxFetchAttempts = 3;
+  // Server already handles multi-model fallback; allow max 2 client attempts ONLY for cold-start warmup or browser network drops
+  const maxFetchAttempts = 2;
 
   while (fetchAttempts < maxFetchAttempts) {
     try {
@@ -270,26 +271,8 @@ export async function requestAiScreenRecapture(
       if (isJson) {
         if (!res.ok || !data?.success) {
           const errorMsg = data?.error || `Gagal menjalankan analisis AI (Status: ${res.status})`;
-          const isRetryable =
-            data?.retryable === true ||
-            data?.upstreamStatus === 503 ||
-            data?.upstreamStatus === 504 ||
-            res.status === 503 ||
-            res.status === 504 ||
-            errorMsg.includes('High Demand') ||
-            errorMsg.includes('ECONNRESET') ||
-            errorMsg.includes('Network Reset') ||
-            errorMsg.includes('Timeout');
-
-          // Do not burn retries immediately on 429 quota exhaustion; let user retry after cooldown
-          const isQuotaLimit = res.status === 429 || data?.upstreamStatus === 429;
-
-          if (isRetryable && !isQuotaLimit && fetchAttempts < maxFetchAttempts) {
-            primaryError = errorMsg;
-            const backoffMs = 2000 * fetchAttempts + Math.floor(Math.random() * 600);
-            await new Promise((r) => setTimeout(r, backoffMs));
-            continue;
-          }
+          // Do not auto-retry server JSON errors here because server has already executed model fallback;
+          // retrying from client would multiply Gemini API error rate & quota usage.
           throw new Error(errorMsg);
         }
 
@@ -319,7 +302,7 @@ export async function requestAiScreenRecapture(
         primaryError = isWarmupPage
           ? 'Server AI sedang sibuk sementara atau dalam proses muat ulang. Silakan tunggu beberapa detik lalu klik "Coba Lagi".'
           : `Endpoint server /api/ai/check-screen-recapture tidak merespons JSON (Status: ${res.status}). Silakan muat ulang halaman lalu coba lagi.`;
-        if (fetchAttempts < maxFetchAttempts) {
+        if (isWarmupPage && fetchAttempts < maxFetchAttempts) {
           await new Promise((r) => setTimeout(r, 1500));
           continue;
         }
@@ -330,13 +313,11 @@ export async function requestAiScreenRecapture(
     } catch (apiErr: any) {
       console.warn(`API route call attempt ${fetchAttempts} error:`, apiErr);
       primaryError = apiErr?.message || 'Gagal menghubungi server AI.';
-      const isNetworkErr =
-        primaryError.includes('fetch failed') ||
+      const isBrowserNetworkErr =
         primaryError.includes('Failed to fetch') ||
-        primaryError.includes('NetworkError') ||
-        primaryError.includes('ECONNRESET');
-      if (fetchAttempts < maxFetchAttempts && isNetworkErr) {
-        await new Promise((r) => setTimeout(r, 1000));
+        primaryError.includes('NetworkError');
+      if (fetchAttempts < maxFetchAttempts && isBrowserNetworkErr) {
+        await new Promise((r) => setTimeout(r, 1200));
       } else {
         break;
       }

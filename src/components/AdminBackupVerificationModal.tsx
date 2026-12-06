@@ -153,17 +153,35 @@ function buildGoogleMapsUrl(coords: { lat: number; lng: number }): string {
   return `https://www.google.com/maps?q=${encodeURIComponent(`${coords.lat},${coords.lng}`)}`;
 }
 
+function hasBbmNoTransaksi(item: UsageReportItem): boolean {
+  return Boolean(String(item.noTransaksiBBM || '').trim());
+}
+
 function isBbmItemVerified(item: UsageReportItem): boolean {
-  return String(item.bbmVerified || '').trim().toLowerCase() === 'verified';
+  return (
+    String(item.bbmVerified || '').trim().toLowerCase() === 'verified' &&
+    hasBbmNoTransaksi(item)
+  );
 }
 
 function isBbmItemUnverified(item: UsageReportItem): boolean {
-  return String(item.bbmVerified || '').trim() === '';
+  return String(item.bbmVerified || '').trim() === '' && !hasBbmNoTransaksi(item);
 }
 
 function isBbmItemFailedVerification(item: UsageReportItem): boolean {
   const val = String(item.bbmVerified || '').trim();
-  return val !== '' && val.toLowerCase() !== 'verified';
+  if (!val) return false;
+  if (val.toLowerCase() !== 'verified') return true;
+  return !hasBbmNoTransaksi(item);
+}
+
+function getBbmFailureDisplayStatus(item: UsageReportItem): string {
+  const val = String(item.bbmVerified || '').trim();
+  if (!val) return '';
+  if (val.toLowerCase() === 'verified' && !hasBbmNoTransaksi(item)) {
+    return 'No. Transaksi tidak terbaca';
+  }
+  return val;
 }
 
 export type BbmVerificationStatusFilter = 'ALL' | 'UNVERIFIED' | 'FAILED';
@@ -275,7 +293,17 @@ export const AdminBackupVerificationModal: React.FC<AdminBackupVerificationModal
       if (item.isBBM && item.id) {
         const key = item.id.trim().toUpperCase();
         const existing = byId.get(key);
-        byId.set(key, existing ? { ...existing, ...item } : item);
+        byId.set(
+          key,
+          existing
+            ? {
+                ...existing,
+                ...item,
+                bbmVerified: existing.bbmVerified || item.bbmVerified,
+                noTransaksiBBM: existing.noTransaksiBBM || item.noTransaksiBBM,
+              }
+            : item
+        );
       }
     }
 
@@ -473,8 +501,18 @@ export const AdminBackupVerificationModal: React.FC<AdminBackupVerificationModal
     setErrorMessage(null);
     setVerifyingIds(prev => ({ ...prev, [item.id]: true }));
     try {
-      await onUpdateBbmVerified(item, 'Verified');
-      setLocalBbmOverrides(prev => ({ ...prev, [item.id.trim().toUpperCase()]: 'Verified' }));
+      const existingNoTrans = String(item.noTransaksiBBM || '').trim();
+      const manualNoTransFallback = existingNoTrans || 'MANUAL';
+      await onUpdateBbmVerified(
+        item,
+        'Verified',
+        existingNoTrans ? undefined : manualNoTransFallback
+      );
+      const itemKey = item.id.trim().toUpperCase();
+      setLocalBbmOverrides(prev => ({ ...prev, [itemKey]: 'Verified' }));
+      if (!existingNoTrans) {
+        setLocalNoTransOverrides(prev => ({ ...prev, [itemKey]: manualNoTransFallback }));
+      }
       setLastVerifiedInfo(
         `Pengisian BBM ${item.requestId} (${formatDisplayDate(item.tanggalPenggunaan)} · ${formatIDR(item.nominal)}) berhasil diverifikasi.`
       );
@@ -903,7 +941,7 @@ export const AdminBackupVerificationModal: React.FC<AdminBackupVerificationModal
                         } = row;
                         const isVerifying = Boolean(verifyingIds[item.id]);
                         const isAiChecking = Boolean(aiCheckingIds[item.id]);
-                        const currentStatus = String(item.bbmVerified || '').trim();
+                        const currentStatus = getBbmFailureDisplayStatus(item);
 
                         return (
                           <tr
@@ -1089,7 +1127,7 @@ export const AdminBackupVerificationModal: React.FC<AdminBackupVerificationModal
                     } = row;
                     const isVerifying = Boolean(verifyingIds[item.id]);
                     const isAiChecking = Boolean(aiCheckingIds[item.id]);
-                    const currentStatus = String(item.bbmVerified || '').trim();
+                    const currentStatus = getBbmFailureDisplayStatus(item);
 
                     return (
                       <div

@@ -108,6 +108,101 @@ function getGenAI(forceFresh = false): GoogleGenAI {
   return aiClient;
 }
 
+// In-memory cooldown (circuit breaker) per Gemini model to avoid repeatedly hitting 429-exhausted models
+const geminiModelCooldownUntil = new Map<string, number>();
+
+function isGeminiQuotaError(err: any): boolean {
+  const status = String(err?.status || '');
+  const msg = `${String(err?.message || '')} ${String(err?.cause?.message || '')}`;
+  const lower = msg.toLowerCase();
+  return (
+    status === '429' ||
+    msg.includes('429') ||
+    msg.includes('RESOURCE_EXHAUSTED') ||
+    lower.includes('quota') ||
+    lower.includes('rate limit')
+  );
+}
+
+function isGeminiModelInCooldown(modelName: string): boolean {
+  const until = geminiModelCooldownUntil.get(modelName);
+  if (!until) return false;
+  if (Date.now() >= until) {
+    geminiModelCooldownUntil.delete(modelName);
+    return false;
+  }
+  return true;
+}
+
+function markGeminiModelCooldown(modelName: string, err?: any): void {
+  const msg = `${String(err?.message || '')} ${String(err?.cause?.message || '')}`.toLowerCase();
+  const isDailyLimit =
+    msg.includes('per day') ||
+    msg.includes('perday') ||
+    msg.includes('rpd') ||
+    msg.includes('daily');
+  // 15 minutes cooldown for daily quota exhaustion; 65 seconds for per-minute RPM limit
+  const cooldownMs = isDailyLimit ? 15 * 60 * 1000 : 65 * 1000;
+  const nextUntil = Date.now() + cooldownMs;
+  const existing = geminiModelCooldownUntil.get(modelName) || 0;
+  if (nextUntil > existing) {
+    geminiModelCooldownUntil.set(modelName, nextUntil);
+    console.warn(
+      `[gemini-cooldown] Model ${modelName} paused for ${Math.round(cooldownMs / 1000)}s (${isDailyLimit ? 'daily quota' : 'RPM/429'}).`
+    );
+  }
+}
+
+/**
+ * Validates that a downloaded buffer is a genuine image and resolves a clean image/* MIME type.
+ * Prevents sending HTML login pages, PDFs, or corrupt binary payloads to Gemini API (which causes 400 errors).
+ */
+function detectValidImageMimeFromBuffer(buffer: Buffer, headerContentType?: string): string | null {
+  if (!buffer || buffer.length < 100) return null;
+
+  // Reject HTML / XML / JSON / PDF payloads regardless of HTTP Content-Type
+  const headText = buffer.subarray(0, 32).toString('utf8').trimStart().toLowerCase();
+  if (
+    headText.startsWith('<!doctype') ||
+    headText.startsWith('<html') ||
+    headText.startsWith('<?xml') ||
+    headText.startsWith('%pdf-') ||
+    headText.startsWith('{')
+  ) {
+    return null;
+  }
+
+  // Magic-byte detection for standard web/mobile image formats
+  if (buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) {
+    return 'image/jpeg';
+  }
+  if (buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4e && buffer[3] === 0x47) {
+    return 'image/png';
+  }
+  if (buffer[0] === 0x47 && buffer[1] === 0x49 && buffer[2] === 0x46 && buffer[3] === 0x38) {
+    return 'image/gif';
+  }
+  if (
+    buffer[0] === 0x52 &&
+    buffer[1] === 0x49 &&
+    buffer[2] === 0x46 &&
+    buffer[3] === 0x46 &&
+    buffer[8] === 0x57 &&
+    buffer[9] === 0x45 &&
+    buffer[10] === 0x42 &&
+    buffer[11] === 0x50
+  ) {
+    return 'image/webp';
+  }
+
+  const cleanHeader = String(headerContentType || '').split(';')[0].trim().toLowerCase();
+  if (cleanHeader.startsWith('image/') && !cleanHeader.includes('svg')) {
+    return cleanHeader;
+  }
+
+  return null;
+}
+
 async function fetchImageAsBase64(
   urlOrFileId: string,
   googleAccessToken?: string
@@ -163,10 +258,11 @@ async function fetchImageAsBase64(
             const contentType = (thumbRes.headers.get('content-type') || '').toLowerCase();
             const arrayBuffer = await thumbRes.arrayBuffer();
             const buffer = Buffer.from(arrayBuffer);
-            if (buffer.length > 200) {
+            const validMime = detectValidImageMimeFromBuffer(buffer, contentType);
+            if (validMime && buffer.length > 200) {
               return {
                 base64: buffer.toString('base64'),
-                mimeType: contentType.split(';')[0].trim() || 'image/jpeg',
+                mimeType: validMime,
               };
             }
           }
@@ -184,10 +280,11 @@ async function fetchImageAsBase64(
         const contentType = (driveRes.headers.get('content-type') || '').toLowerCase();
         const arrayBuffer = await driveRes.arrayBuffer();
         const buffer = Buffer.from(arrayBuffer);
-        if (buffer.length > 200) {
+        const validMime = detectValidImageMimeFromBuffer(buffer, contentType);
+        if (validMime && buffer.length > 200) {
           return {
             base64: buffer.toString('base64'),
-            mimeType: contentType.split(';')[0].trim() || 'image/jpeg',
+            mimeType: validMime,
           };
         }
       }
@@ -229,10 +326,11 @@ async function fetchImageAsBase64(
           if (contentType.includes('image/') && !contentType.includes('text/html')) {
             const arrayBuffer = await res.arrayBuffer();
             const buffer = Buffer.from(arrayBuffer);
-            if (buffer.length > 200) {
+            const validMime = detectValidImageMimeFromBuffer(buffer, contentType);
+            if (validMime && buffer.length > 200) {
               return {
                 base64: buffer.toString('base64'),
-                mimeType: contentType.split(';')[0].trim() || 'image/jpeg',
+                mimeType: validMime,
               };
             }
           }
@@ -268,10 +366,11 @@ async function fetchImageAsBase64(
               const contentType = (thumbRes.headers.get('content-type') || '').toLowerCase();
               const arrayBuffer = await thumbRes.arrayBuffer();
               const buffer = Buffer.from(arrayBuffer);
-              if (buffer.length > 200) {
+              const validMime = detectValidImageMimeFromBuffer(buffer, contentType);
+              if (validMime && buffer.length > 200) {
                 return {
                   base64: buffer.toString('base64'),
-                  mimeType: contentType.split(';')[0].trim() || 'image/jpeg',
+                  mimeType: validMime,
                 };
               }
             }
@@ -286,10 +385,11 @@ async function fetchImageAsBase64(
         );
         if (res.data) {
           const buffer = Buffer.from(res.data as ArrayBuffer);
-          if (buffer.length > 200) {
+          const validMime = detectValidImageMimeFromBuffer(buffer, res.headers['content-type'] as string);
+          if (validMime && buffer.length > 200) {
             return {
               base64: buffer.toString('base64'),
-              mimeType: (res.headers['content-type'] as string) || 'image/jpeg',
+              mimeType: validMime,
             };
           }
         }
@@ -420,7 +520,7 @@ const handleCheckScreenRecapture = async (req: express.Request, res: express.Res
         const parts = imageBase64.split(',');
         const mimeMatch = parts[0].match(/:(.*?);/);
         if (mimeMatch) mimeType = mimeMatch[1];
-        base64Data = parts[1];
+        base64Data = parts[1] || '';
       } else {
         base64Data = imageBase64;
       }
@@ -428,6 +528,14 @@ const handleCheckScreenRecapture = async (req: express.Request, res: express.Res
       const fetched = await fetchImageAsBase64(imageUrl || fileId, googleAccessToken);
       base64Data = fetched.base64;
       mimeType = fetched.mimeType;
+    }
+
+    if (!base64Data || base64Data.length < 100 || !mimeType.toLowerCase().startsWith('image/')) {
+      return res.status(400).json({
+        success: false,
+        retryable: false,
+        error: 'Berkas foto bukti tidak valid atau bukan format gambar (JPG/PNG/WebP).',
+      });
     }
 
     let ai = getGenAI();
@@ -471,12 +579,21 @@ Berikan analisis yang objektif, teliti, dan terstruktur dalam format JSON.`;
         if (quotaExhaustedModels.has(modelName) || nonRetryableModels.has(modelName)) {
           continue;
         }
+        // Circuit breaker: skip models currently in 429 cooldown so we don't generate repeated 429 errors
+        if (isGeminiModelInCooldown(modelName)) {
+          sawQuotaExceeded = true;
+          quotaExhaustedModels.add(modelName);
+          continue;
+        }
         triedAnyModelInRound = true;
 
         try {
           const modelConfig: Record<string, any> = {
             responseMimeType: 'application/json',
-            abortSignal: AbortSignal.timeout(14000),
+            abortSignal: AbortSignal.timeout(25000),
+            ...(modelName === 'gemini-2.5-flash'
+              ? { thinkingConfig: { thinkingBudget: 512 } }
+              : {}),
             responseSchema: {
               type: Type.OBJECT,
               properties: {
@@ -560,14 +677,9 @@ Berikan analisis yang objektif, teliti, dan terstruktur dalam format JSON.`;
             break;
           }
 
-          const isQuotaErr =
-            String(status) === '429' ||
-            errMsg.includes('429') ||
-            errMsg.includes('RESOURCE_EXHAUSTED') ||
-            errLower.includes('quota');
-
-          if (isQuotaErr) {
+          if (isGeminiQuotaError(modelErr)) {
             sawQuotaExceeded = true;
+            markGeminiModelCooldown(modelName, modelErr);
             // Skip immediately to fallback model instead of hammering an exhausted quota
             quotaExhaustedModels.add(modelName);
             continue;
@@ -649,18 +761,16 @@ Berikan analisis yang objektif, teliti, dan terstruktur dalam format JSON.`;
       }
 
       if (
-        (sawQuotaExceeded && !sawHighDemand) ||
-        (!sawHighDemand && (
-          lastErrMsg.includes('429') ||
-          lastErrMsg.includes('RESOURCE_EXHAUSTED') ||
-          lastErrMsg.toLowerCase().includes('quota')
-        ))
+        sawQuotaExceeded ||
+        lastErrMsg.includes('429') ||
+        lastErrMsg.includes('RESOURCE_EXHAUSTED') ||
+        lastErrMsg.toLowerCase().includes('quota')
       ) {
         return res.status(429).json({
           success: false,
-          retryable: true,
+          retryable: false,
           upstreamStatus: 429,
-          error: 'Batas kuota API Gemini tercapai (429). Silakan tunggu 30–45 detik lalu klik "Coba Lagi", atau gunakan API Key berbayar (billing enabled) di panel Settings > Secrets untuk kuota lebih tinggi.',
+          error: 'Batas kuota API Gemini tercapai (429). Silakan tunggu 60 detik lalu klik "Coba Lagi".',
         });
       }
 
@@ -1537,7 +1647,10 @@ Pedoman penting pembacaan struk SPBU Indonesia:
       const modelConfig: Record<string, any> = {
         responseMimeType: 'application/json',
         responseSchema: BBM_RECEIPT_EXTRACTION_SCHEMA,
-        abortSignal: AbortSignal.timeout(14000),
+        abortSignal: AbortSignal.timeout(20000),
+        ...(modelName === 'gemini-2.5-flash'
+          ? { thinkingConfig: { thinkingBudget: 0 } }
+          : {}),
       };
 
       const response = await ai.models.generateContent({
@@ -1569,6 +1682,10 @@ Pedoman penting pembacaan struk SPBU Indonesia:
     const runCascade = async (models: string[]) => {
       let lastErr: any = null;
       for (const m of models) {
+        if (isGeminiModelInCooldown(m)) {
+          lastErr = new Error(`Model ${m} sedang cooldown kuota (429).`);
+          continue;
+        }
         try {
           const extracted = await runExtractionModel(m);
           return { extracted, modelName: m };
@@ -1576,7 +1693,9 @@ Pedoman penting pembacaan struk SPBU Indonesia:
           lastErr = err;
           const errStr = String(err?.message || err);
           console.warn(`[verify-bbm-receipt] Model ${m} failed:`, errStr.slice(0, 180));
-          if (
+          if (isGeminiQuotaError(err)) {
+            markGeminiModelCooldown(m, err);
+          } else if (
             errStr.includes('ECONNRESET') ||
             errStr.includes('UND_ERR_SOCKET') ||
             errStr.includes('fetch failed') ||
@@ -1612,8 +1731,10 @@ Pedoman penting pembacaan struk SPBU Indonesia:
       modelUsed = primaryRes.modelName;
 
       // Stage 2 (Conditional Escalation): If receipt is a readable machine-printed SPBU receipt
-      // but noTransaksiNota is still empty, escalate to gemini-2.5-flash for sharper micro-text OCR
+      // but noTransaksiNota is still empty, escalate to gemini-2.5-flash (only if not in 429 cooldown)
+      const canEscalate = FALLBACK_MODELS.some((m) => !isGeminiModelInCooldown(m));
       if (
+        canEscalate &&
         finalExtracted.isReceiptReadable &&
         !finalExtracted.isNonStandardHandwritten &&
         !finalExtracted.noTransaksiNota
