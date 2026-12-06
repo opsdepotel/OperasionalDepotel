@@ -86,8 +86,82 @@ export interface PreviousActivityReference {
   timestampMs: number;
 }
 
+export interface FakeGpsExtraOptions {
+  photoCaptureCoords?: string | null;
+  photoCaptureTimestampMs?: number | null;
+  photoCaptureAccuracy?: number | null;
+  coordinatesDb?: string | null;
+  previousDayExactMatches?: Array<{ tanggal: string; siteId?: string }>;
+}
+
 const gpsFixHistory: GpsFixHistoryItem[] = [];
 const MAX_HISTORY_ITEMS = 10;
+const PERSISTED_GPS_FIXES_KEY = 'op_gps_last_fixes_v1';
+const PERSISTED_GPS_FIX_TTL_MS = 30 * 60 * 1000; // 30 minutes anti-refresh persistence
+
+function hydratePersistedGpsFixes(): void {
+  if (typeof window === 'undefined' || typeof localStorage === 'undefined') return;
+  try {
+    const raw = localStorage.getItem(PERSISTED_GPS_FIXES_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return;
+    const now = Date.now();
+    for (const item of parsed) {
+      if (
+        item &&
+        typeof item.latitude === 'number' &&
+        typeof item.longitude === 'number' &&
+        !isNaN(item.latitude) &&
+        !isNaN(item.longitude) &&
+        typeof item.recordedAt === 'number' &&
+        now - item.recordedAt <= PERSISTED_GPS_FIX_TTL_MS &&
+        now - item.recordedAt >= -60000
+      ) {
+        gpsFixHistory.push({
+          latitude: item.latitude,
+          longitude: item.longitude,
+          accuracy: typeof item.accuracy === 'number' ? item.accuracy : null,
+          altitude: typeof item.altitude === 'number' ? item.altitude : null,
+          altitudeAccuracy: typeof item.altitudeAccuracy === 'number' ? item.altitudeAccuracy : null,
+          speed: typeof item.speed === 'number' ? item.speed : null,
+          heading: typeof item.heading === 'number' ? item.heading : null,
+          timestamp: typeof item.timestamp === 'number' && item.timestamp > 0 ? item.timestamp : item.recordedAt,
+          recordedAt: item.recordedAt
+        });
+      }
+    }
+    if (gpsFixHistory.length > MAX_HISTORY_ITEMS) {
+      gpsFixHistory.splice(0, gpsFixHistory.length - MAX_HISTORY_ITEMS);
+    }
+  } catch {
+    // Ignore storage read issues
+  }
+}
+
+function persistRecentGpsFixes(): void {
+  if (typeof window === 'undefined' || typeof localStorage === 'undefined') return;
+  try {
+    const now = Date.now();
+    const recent = gpsFixHistory
+      .filter((item) => now - item.recordedAt <= PERSISTED_GPS_FIX_TTL_MS)
+      .slice(-3);
+    localStorage.setItem(PERSISTED_GPS_FIXES_KEY, JSON.stringify(recent));
+  } catch {
+    // Ignore storage quota/private mode issues
+  }
+}
+
+function countSignificantDecimals(val: number): number {
+  if (!Number.isFinite(val)) return 0;
+  const fixed = Math.abs(val).toFixed(8).replace(/0+$/, '');
+  const dotIdx = fixed.indexOf('.');
+  if (dotIdx === -1) return 0;
+  return fixed.length - dotIdx - 1;
+}
+
+// Hydrate any recent GPS fixes persisted before page reload / PWA reopen
+hydratePersistedGpsFixes();
 
 /**
  * Menghitung jarak geodesic antar dua koordinat (Latitude, Longitude) menggunakan rumus Haversine.
@@ -117,6 +191,11 @@ export function calculateHaversineDistanceInMeters(
  */
 export function resetGpsHistoryBuffer(): void {
   gpsFixHistory.length = 0;
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.removeItem(PERSISTED_GPS_FIXES_KEY);
+    }
+  } catch {}
 }
 
 /**
@@ -171,6 +250,8 @@ export function recordGpsFixSample(position: GeolocationPosition | null): number
     gpsFixHistory.shift();
   }
 
+  persistRecentGpsFixes();
+
   return gpsFixHistory.length;
 }
 
@@ -202,7 +283,8 @@ export function detectFakeGps(
   previousPosition?: GeolocationPosition | null,
   checkHistoryCount: number = 1,
   formOpenPosition?: GeolocationPosition | null,
-  previousActivityRef?: PreviousActivityReference | null
+  previousActivityRef?: PreviousActivityReference | null,
+  extraOptions?: FakeGpsExtraOptions
 ): FakeGpsCheckResult {
   const now = Date.now();
   const capturedAt = now;
@@ -519,6 +601,79 @@ export function detectFakeGps(
   }
 
   // --------------------------------------------------------------------------
+  // 1d. PHOTO CAPTURE SNAPSHOT VS SUBMIT COORDINATE JUMP CHECK
+  // Menangkap pelaku yang mengaktifkan/mematikan Fake GPS di antara saat jepret foto dan saat klik simpan
+  // --------------------------------------------------------------------------
+  if (extraOptions?.photoCaptureCoords && lat !== null && lon !== null) {
+    const photoCoords = parseCoordinatePair(extraOptions.photoCaptureCoords);
+    if (photoCoords) {
+      const rawPhotoDist = calculateHaversineDistanceInMeters(
+        photoCoords.lat,
+        photoCoords.lon,
+        lat,
+        lon
+      );
+      const photoAccVal = extraOptions.photoCaptureAccuracy ?? 0;
+      const currAccVal = acc ?? 0;
+      const photoConvergence = (photoAccVal > 80 || currAccVal > 80) ? (photoAccVal + currAccVal) * 1.5 : 0;
+      const photoDistMeters = Math.max(0, rawPhotoDist - photoConvergence);
+
+      const photoTs = extraOptions.photoCaptureTimestampMs || (now - 10000);
+      const photoElapsedSec = Math.max(1, Math.abs(now - photoTs) / 1000);
+      const photoSpeedKmh = (photoDistMeters / photoElapsedSec) * 3.6;
+
+      if (photoDistMeters > 150 && (photoSpeedKmh > 150 || (photoDistMeters > 500 && photoElapsedSec < 60))) {
+        moveStatus = 'ANOMALI';
+        moveScore = Math.min(moveScore, 10);
+        const distStr = photoDistMeters >= 1000 ? `${(photoDistMeters / 1000).toFixed(1)} km` : `${Math.round(photoDistMeters)}m`;
+        const photoJumpReason = `Lompatan koordinat antara saat ambil foto dan simpan laporan (${distStr} dalam ${Math.round(photoElapsedSec)}s, ~${Math.round(photoSpeedKmh)} km/h)`;
+        reasons.push(photoJumpReason);
+        riskScoreCumulative += 75;
+        moveNote += ` [ANOMALI FOTO-SUBMIT: ${photoJumpReason}]`;
+      }
+    }
+  }
+
+  // --------------------------------------------------------------------------
+  // 1e. KINEMATIC MISMATCH (Koordinat berpindah cepat namun sensor speed = 0 m/s konstan)
+  // --------------------------------------------------------------------------
+  if (
+    prevFix &&
+    distanceMeters !== null &&
+    distanceMeters > 100 &&
+    calculatedSpeedKmh !== null &&
+    calculatedSpeedKmh > 60 &&
+    spd === 0 &&
+    prevFix.speed === 0
+  ) {
+    if (moveStatus === 'VALID') {
+      moveStatus = 'WARNING';
+      moveScore = Math.min(moveScore, 65);
+    }
+    const kinReason = `Ketidaksesuaian sensor kecepatan (speed 0 m/s saat lokasi berpindah ~${Math.round(calculatedSpeedKmh)} km/h)`;
+    reasons.push(kinReason);
+    riskScoreCumulative += 25;
+    moveNote += ` [KINEMATIC: ${kinReason}]`;
+  }
+
+  // --------------------------------------------------------------------------
+  // 1f. CROSS-DAY EXACT 6-DECIMAL COORDINATE REPLAY (Bookmark/Favorite Pin Fake GPS)
+  // --------------------------------------------------------------------------
+  const prevDayMatches = Array.isArray(extraOptions?.previousDayExactMatches)
+    ? extraOptions!.previousDayExactMatches
+    : [];
+  if (prevDayMatches.length > 0 && (acc === null || acc <= 65)) {
+    const distinctDates = Array.from(new Set(prevDayMatches.map((m) => m.tanggal).filter(Boolean)));
+    if (distinctDates.length >= 2) {
+      reasons.push(`Koordinat 6 desimal identik persis pada ${distinctDates.length} hari berbeda (${distinctDates.slice(0, 3).join(', ')}) — indikasi kuat Bookmark/Pin Fake GPS`);
+      riskScoreCumulative += 75;
+    } else if (distinctDates.length === 1) {
+      reasons.push(`Koordinat 6 desimal identik persis dengan laporan tanggal ${distinctDates[0]} — indikasi Bookmark/Pin Fake GPS`);
+      riskScoreCumulative += 55;
+    }
+  }
+
+  // --------------------------------------------------------------------------
   // 2. ACCURACY PATTERN ANALYSIS
   // --------------------------------------------------------------------------
   let accStatus: 'VALID' | 'ANOMALI' | 'WARNING' = 'VALID';
@@ -558,6 +713,18 @@ export function detectFakeGps(
       accStatus = 'VALID';
       accScore = 100;
       accNote = 'Akurasi radius berada pada rentang fluktuasi alami penerima GPS fisik hardware.';
+    }
+
+    // Cek pemotongan presisi desimal koordinat (khas pin manual / Fake GPS: keduanya <= 4 desimal saat klaim akurasi <= 15m)
+    const latDecimals = countSignificantDecimals(lat);
+    const lonDecimals = countSignificantDecimals(lon);
+    if (acc > 0 && acc <= 15 && latDecimals <= 4 && lonDecimals <= 4) {
+      if (accStatus === 'VALID') {
+        accStatus = 'WARNING';
+        accScore = Math.min(accScore, 70);
+      }
+      reasons.push(`Presisi desimal koordinat terpotong (${latDecimals}/${lonDecimals} desimal pada akurasi ${acc.toFixed(1)}m)`);
+      riskScoreCumulative += 20;
     }
   } else {
     accStatus = 'ANOMALI';
@@ -716,31 +883,45 @@ export function detectFakeGps(
       avgJitterMeters = totalJitter / jitterCount;
     }
 
-    // Cek apakah SELURUH sampel benar-benar beku 0.000000m (tanpa ada satupun jitter satelit alami)
+    // Cek apakah sampel beku 0.000000m (rasio >= 80% beku pada >= 3 sampel aktif, kebal terhadap 1 outlier/simulated drift)
     const isTimestampAdvancing = timeDeltas.some(dt => dt > 0);
     const recentAccs = gpsFixHistory.map(item => item.accuracy).filter((a): a is number => a !== null);
     const isAccConstantlyExact = recentAccs.length >= 3 && recentAccs.every(val => val === recentAccs[0]);
-    const isCompletelyStaticZeroDrift =
-      jitterCount === 0 &&
-      zeroDistanceCount === distanceDeltas.length &&
-      zeroDistanceCount >= 3;
+    const zeroRatio = distanceDeltas.length > 0 ? zeroDistanceCount / distanceDeltas.length : 0;
+    const isHighZeroDriftRatio =
+      zeroDistanceCount >= 3 &&
+      zeroRatio >= 0.8;
+    const isQuickFrozenSubmit =
+      distanceDeltas.length === 2 &&
+      zeroDistanceCount === 2 &&
+      isTimestampAdvancing &&
+      isAccConstantlyExact &&
+      acc !== null &&
+      acc <= 5;
 
-    if (avgJitterMeters !== null && avgJitterMeters > 0) {
-      // Jika terdapat fluktuasi mikro satelit alami (jitter > 0m), maka sinyal GPS hardware VALID
-      // (meskipun OS membulatkan akurasi ke angka lantai seperti 3m)
-      consStatus = 'VALID';
-      consScore = 100;
-      consDetail = `Jitter Alami (${avgJitterMeters.toFixed(2)}m)`;
-      consNote = `Terverifikasi Fluktuasi Mikro GPS Alami (rata-rata jitter ${avgJitterMeters.toFixed(2)}m/fix). Sinyal radio satelit fisik hardware valid.`;
-    } else if (isCompletelyStaticZeroDrift && isTimestampAdvancing && (isAccConstantlyExact || (acc !== null && acc <= 15))) {
-      // Zero Drift Anomaly: Seluruh sampel 100% beku 0.00m tanpa satupun jitter satelit alami
+    if (isHighZeroDriftRatio && isTimestampAdvancing && (isAccConstantlyExact || (acc !== null && acc <= 15))) {
+      // Zero Drift Anomaly: >= 80% sampel beku 0.00m tanpa fluktuasi satelit alami yang konsisten
       isZeroDriftDetected = true;
       consStatus = 'ANOMALI';
       consScore = 10;
       consDetail = `Zero Drift (${zeroDistanceCount}/${distanceDeltas.length} fix statis 0.00m)`;
-      consNote = `Anomali Zero Drift: Koordinat beku 0.00m pada seluruh ${zeroDistanceCount} perbaikan sinyal aktif tanpa fluktuasi radio satelit alami. Indikasi injeksi lokasi palsu.`;
-      reasons.push(`Anomali Zero Drift GPS (${zeroDistanceCount} sampel fix beku 0.00m tanpa jitter satelit alami)`);
+      consNote = `Anomali Zero Drift: ${Math.round(zeroRatio * 100)}% koordinat beku 0.00m (${zeroDistanceCount}/${distanceDeltas.length} fix aktif) tanpa fluktuasi radio satelit alami. Indikasi injeksi lokasi palsu.`;
+      reasons.push(`Anomali Zero Drift GPS (${zeroDistanceCount}/${distanceDeltas.length} sampel fix beku 0.00m tanpa jitter satelit alami)`);
       riskScoreCumulative += 65;
+    } else if (isQuickFrozenSubmit) {
+      // Submit cepat dengan 2 delta berturut-turut beku 0.00m + akurasi konstan ketat <= 5m -> Warning pendukung
+      consStatus = 'WARNING';
+      consScore = 55;
+      consDetail = `Statis Awal (2/2 fix 0.00m, acc ${acc}m)`;
+      consNote = `Koordinat & akurasi (${acc}m) beku identik pada 2 perbaikan awal berturut-turut.`;
+      reasons.push(`Koordinat awal beku identik 0.00m dengan akurasi konstan (${acc}m)`);
+      riskScoreCumulative += 25;
+    } else if (avgJitterMeters !== null && avgJitterMeters > 0) {
+      // Jika terdapat fluktuasi mikro satelit alami (jitter > 0m) dengan rasio alami, sinyal GPS hardware VALID
+      consStatus = 'VALID';
+      consScore = 100;
+      consDetail = `Jitter Alami (${avgJitterMeters.toFixed(2)}m)`;
+      consNote = `Terverifikasi Fluktuasi Mikro GPS Alami (rata-rata jitter ${avgJitterMeters.toFixed(2)}m/fix). Sinyal radio satelit fisik hardware valid.`;
     } else if (recentAccs.length >= 4 && isAccConstantlyExact && recentAccs[0] < 3) {
       consStatus = 'WARNING';
       consScore = 60;

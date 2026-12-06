@@ -14,7 +14,7 @@ import {
   dataURLtoFile,
   OfflineActivityItem
 } from '../lib/offlineReportStorage';
-import { Calendar, MapPin, Camera, ChevronLeft, Plus, Image as ImageIcon, Loader2, RefreshCw, Compass, ExternalLink, AlertTriangle, AlertCircle, AlertOctagon, User, Filter, Building2, Search, X, Sparkles, ShieldCheck, ShieldAlert, Monitor, ZoomIn, ZoomOut, RotateCcw, UploadCloud, Smartphone, Wifi, WifiOff, CloudOff, Send, Trash2, CheckCircle2, HardDrive, Car, Zap } from 'lucide-react';
+import { Calendar, MapPin, Camera, ChevronLeft, Plus, Image as ImageIcon, Loader2, RefreshCw, Compass, ExternalLink, AlertTriangle, AlertCircle, AlertOctagon, User, Filter, Building2, Search, X, Sparkles, ShieldCheck, ShieldAlert, Monitor, ZoomIn, ZoomOut, RotateCcw, UploadCloud, Smartphone, Wifi, WifiOff, CloudOff, Send, Trash2, CheckCircle2, HardDrive, Car, Bike, Zap } from 'lucide-react';
 
 
 import { detectFakeGps, recordGpsFixSample, PreviousActivityReference } from '../lib/fakeGpsDetector';
@@ -81,6 +81,8 @@ interface ActivityLogViewProps {
     isBackup?: boolean;
     indikasiFake?: boolean;
     fakeReason?: string;
+    gpsAccuracyMeters?: number | null;
+    clientCapturedAtMs?: number;
   }, photoFile?: File) => Promise<void>;
   onUpdateActivity?: (act: UserActivity) => Promise<void> | void;
   onSaveManualActivity?: (data: ManualActivitySubmitData, photoFile: File) => Promise<void>;
@@ -568,7 +570,7 @@ export const ActivityLogView: React.FC<ActivityLogViewProps> = ({
   const [photoFile, setPhotoFile] = useState<File | null>(null);
   const [photoPreview, setPhotoPreview] = useState<string | null>(null);
   const [photoValidationFlags, setPhotoValidationFlags] = useState<string[]>([]);
-  const [capturedGpsSnapshot, setCapturedGpsSnapshot] = useState<{ coords: string; accuracy: number | null } | null>(null);
+  const [capturedGpsSnapshot, setCapturedGpsSnapshot] = useState<{ coords: string; accuracy: number | null; timestampMs: number } | null>(null);
   const [isFetchingGps, setIsFetchingGps] = useState(false);
   const [gpsError, setGpsError] = useState<string | null>(null);
 
@@ -956,7 +958,8 @@ export const ActivityLogView: React.FC<ActivityLogViewProps> = ({
           setPhotoValidationFlags([]);
           setCapturedGpsSnapshot({
             coords: coordinatesActual,
-            accuracy: gpsAccuracy
+            accuracy: gpsAccuracy,
+            timestampMs: Date.now()
           });
           setOriginalPhotoFile(capturedFile);
         },
@@ -1494,7 +1497,8 @@ export const ActivityLogView: React.FC<ActivityLogViewProps> = ({
     setPhotoValidationFlags(validation.auditFlags);
     setCapturedGpsSnapshot({
       coords: coordinatesActual,
-      accuracy: gpsAccuracy
+      accuracy: gpsAccuracy,
+      timestampMs: Date.now()
     });
     setOriginalPhotoFile(file);
   };
@@ -1646,20 +1650,58 @@ export const ActivityLogView: React.FC<ActivityLogViewProps> = ({
         }
       }
 
-      // Perform silent Fake GPS check right before submission (Priorities #1, #2, #3)
+      // Cek pola Bookmark/Favorite Pin Fake GPS: koordinat 6 desimal identik persis pada tanggal berbeda
+      const normalize6DecCoord = (rawCoord?: string): string => {
+        if (!rawCoord) return '';
+        const clean = rawCoord.replace(/[()\[\]]/g, '').trim();
+        const parts = clean.split(/[\s,]+/);
+        if (parts.length < 2) return '';
+        const la = parseFloat(parts[0]);
+        const lo = parseFloat(parts[1]);
+        if (isNaN(la) || isNaN(lo) || (la === 0 && lo === 0)) return '';
+        return `${la.toFixed(6)},${lo.toFixed(6)}`;
+      };
+      const currentCoord6 = normalize6DecCoord(coordinatesActual);
+      const previousDayExactMatches: Array<{ tanggal: string; siteId?: string }> = [];
+      if (currentCoord6) {
+        const seenMatchDates = new Set<string>();
+        for (const act of activities) {
+          if ((act.userEmail || '').toLowerCase().trim() !== cleanCurrEmail) continue;
+          if (!act.tanggal || act.tanggal === todayYmd) continue;
+          if (seenMatchDates.has(act.tanggal)) continue;
+          if (normalize6DecCoord(act.coordinatesActual) === currentCoord6) {
+            seenMatchDates.add(act.tanggal);
+            previousDayExactMatches.push({ tanggal: act.tanggal, siteId: act.siteId });
+          }
+        }
+      }
+
+      // Perform silent Fake GPS check right before submission (Priorities #1, #2, #3 + Photo Snapshot & Bookmark Pin)
       const fakeCheck = detectFakeGps(
         lastGpsPositionRef.current,
         coordinatesActual,
         null,
         Math.max(1, sessionGpsFixCountRef.current),
         formOpenPositionRef.current || preFormBaselinePositionRef.current,
-        previousActivityRef
+        previousActivityRef,
+        {
+          photoCaptureCoords: capturedGpsSnapshot?.coords || null,
+          photoCaptureTimestampMs: capturedGpsSnapshot?.timestampMs || null,
+          photoCaptureAccuracy: capturedGpsSnapshot?.accuracy ?? null,
+          coordinatesDb,
+          previousDayExactMatches
+        }
       );
 
       const combinedIndikasiFake = fakeCheck.isFake || photoValidationFlags.length > 0;
       const combinedFakeReason = [fakeCheck.reason, ...photoValidationFlags]
         .filter(Boolean)
         .join(' | ');
+      const liveGpsAcc =
+        typeof lastGpsPositionRef.current?.coords?.accuracy === 'number' &&
+        !isNaN(lastGpsPositionRef.current.coords.accuracy)
+          ? lastGpsPositionRef.current.coords.accuracy
+          : gpsAccuracy;
 
       const actPayload = {
         tanggal: todayYmd, // System date for real-time tracking
@@ -1672,7 +1714,9 @@ export const ActivityLogView: React.FC<ActivityLogViewProps> = ({
         platNomor: cleanPlatNomor,
         ...(isMbpUser ? { isBackup: jenisKendaraan === 'Mobil' && jenisKegiatanMbp === 'Backup Power' } : {}),
         indikasiFake: combinedIndikasiFake,
-        fakeReason: combinedFakeReason
+        fakeReason: combinedFakeReason,
+        gpsAccuracyMeters: liveGpsAcc ?? null,
+        clientCapturedAtMs: Date.now()
       };
 
       const resetFormFields = () => {
@@ -2135,7 +2179,11 @@ export const ActivityLogView: React.FC<ActivityLogViewProps> = ({
               {/* Kendaraan Operasional */}
               <div className="space-y-3 bg-slate-50/80 border border-slate-200/80 p-3.5 rounded-2xl">
                 <span className="text-[10px] font-bold text-slate-500 uppercase tracking-wider flex items-center gap-1.5">
-                  <Car className="w-3.5 h-3.5 text-indigo-600" />
+                  {jenisKendaraan.toLowerCase().includes('motor') ? (
+                    <Bike className="w-3.5 h-3.5 text-indigo-600" />
+                  ) : (
+                    <Car className="w-3.5 h-3.5 text-indigo-600" />
+                  )}
                   <span>KENDARAAN OPERASIONAL</span>
                 </span>
 
@@ -2873,7 +2921,11 @@ export const ActivityLogView: React.FC<ActivityLogViewProps> = ({
                                 className="text-[10px] font-bold text-slate-700 bg-slate-100 border border-slate-200 px-2 py-0.5 rounded-md inline-flex items-center gap-1"
                                 title="Kendaraan Operasional"
                               >
-                                <Car className="w-3 h-3 text-indigo-600 shrink-0" />
+                                {act.jenisKendaraan?.toLowerCase().includes('motor') ? (
+                                  <Bike className="w-3 h-3 text-indigo-600 shrink-0" />
+                                ) : (
+                                  <Car className="w-3 h-3 text-indigo-600 shrink-0" />
+                                )}
                                 <span>{act.jenisKendaraan || 'Kendaraan'}</span>
                                 {act.platNomor && (
                                   <span className="font-mono font-extrabold text-indigo-700">
@@ -2882,7 +2934,7 @@ export const ActivityLogView: React.FC<ActivityLogViewProps> = ({
                                 )}
                               </span>
                             )}
-                            {currentRole === Role.USER && typeof act.isBackup === 'boolean' && (
+                            {(act.isBackup === true || (currentRole === Role.USER && typeof act.isBackup === 'boolean')) && (
                               <span
                                 className={`text-[10px] font-bold px-2 py-0.5 rounded-md border inline-flex items-center gap-1 ${
                                   act.isBackup
@@ -2892,7 +2944,7 @@ export const ActivityLogView: React.FC<ActivityLogViewProps> = ({
                                 title="Jenis Kegiatan MBP"
                               >
                                 <Zap className={`w-3 h-3 shrink-0 ${act.isBackup ? 'text-amber-500' : 'text-slate-400'}`} />
-                                <span>{act.isBackup ? 'Backup Power' : 'Non Backup Power'}</span>
+                                <span>{act.isBackup ? 'Backup Genset' : 'Non Backup Power'}</span>
                               </span>
                             )}
                             {(() => {

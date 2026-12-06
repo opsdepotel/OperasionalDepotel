@@ -177,6 +177,8 @@ export interface ServerActivitySubmitPayload {
   isBackup?: boolean;
   indikasiFake?: boolean;
   fakeReason?: string;
+  gpsAccuracyMeters?: number | null;
+  clientCapturedAtMs?: number;
   spreadsheetId?: string;
   driveFolderId?: string;
   clientSubmissionId?: string;

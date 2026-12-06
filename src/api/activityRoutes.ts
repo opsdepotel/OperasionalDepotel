@@ -18,9 +18,66 @@ const IDEMPOTENCY_TTL_MS = 30 * 60 * 1000;
 const completedSubmissions = new Map<string, { activity: UserActivity; expiresAt: number }>();
 const inFlightSubmissions = new Map<string, Promise<UserActivity>>();
 
-// In-memory ActivityID set cache per spreadsheetId (15 min TTL) so warm requests only perform a 2-cell health check (Activity!A1:A2) instead of downloading thousands of rows of Activity!A:A
+interface ServerActivityCoordEntry {
+  lat: number;
+  lon: number;
+  timestampMs: number;
+  siteId: string;
+}
+
+interface ActivitySheetCacheEntry {
+  ids: Set<string>;
+  latestByUserDate: Map<string, ServerActivityCoordEntry>;
+  coord6DatesByUser: Map<string, Set<string>>;
+  fetchedAt: number;
+}
+
+// In-memory Activity index cache per spreadsheetId (15 min TTL):
+// Cold read fetches Activity!A:H once (same 1 API call as A:A) to power zero-extra-cost server-side GPS audit;
+// warm requests only perform a 2-cell health check (Activity!A1:A2).
 const ACTIVITY_IDS_CACHE_TTL_MS = 15 * 60 * 1000;
-const knownActivityIdsCache = new Map<string, { ids: Set<string>; fetchedAt: number }>();
+const knownActivityIdsCache = new Map<string, ActivitySheetCacheEntry>();
+
+function haversineMetersServer(lat1: number, lon1: number, lat2: number, lon2: number): number {
+  const R = 6371000;
+  const dLat = ((lat2 - lat1) * Math.PI) / 180;
+  const dLon = ((lon2 - lon1) * Math.PI) / 180;
+  const a =
+    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos((lat1 * Math.PI) / 180) *
+      Math.cos((lat2 * Math.PI) / 180) *
+      Math.sin(dLon / 2) *
+      Math.sin(dLon / 2);
+  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+  return R * c;
+}
+
+function parseServerCoordPair(raw?: string): { lat: number; lon: number; coord6: string } | null {
+  if (!raw) return null;
+  const clean = String(raw).replace(/[()\[\]]/g, '').trim();
+  const parts = clean.split(/[\s,]+/);
+  if (parts.length < 2) return null;
+  const lat = parseFloat(parts[0]);
+  const lon = parseFloat(parts[1]);
+  if (!Number.isFinite(lat) || !Number.isFinite(lon) || (lat === 0 && lon === 0)) return null;
+  if (lat < -90 || lat > 90 || lon < -180 || lon > 180) return null;
+  return { lat, lon, coord6: `${lat.toFixed(6)},${lon.toFixed(6)}` };
+}
+
+function parseSheetJakartaTimestampMs(rawTs?: string): number {
+  if (!rawTs) return 0;
+  const str = String(rawTs).trim();
+  if (!str) return 0;
+  // Format id-ID e.g. "05/12/2026, 14.30.15" or "5/12/2026 14:30:15" (Asia/Jakarta = UTC+7)
+  const m = str.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{4})(?:[,\s]+(\d{1,2})[\.:](\d{1,2})(?:[\.:](\d{1,2}))?)?/);
+  if (m) {
+    const [, d, mo, y, h = '0', mi = '0', s = '0'] = m;
+    const utcMs = Date.UTC(Number(y), Number(mo) - 1, Number(d), Number(h) - 7, Number(mi), Number(s));
+    if (Number.isFinite(utcMs) && utcMs > 0) return utcMs;
+  }
+  const direct = Date.parse(str);
+  return Number.isFinite(direct) && direct > 0 ? direct : 0;
+}
 
 function pruneIdempotencyCache(): void {
   const now = Date.now();
@@ -291,8 +348,16 @@ activityRouter.post('/', requireFirebaseAuth, async (req, res) => {
       .slice(0, 20);
     const isBackup: boolean | undefined =
       typeof body.isBackup === 'boolean' ? body.isBackup : undefined;
-    const indikasiFake = Boolean(body.indikasiFake);
-    const fakeReason = sanitizeFreeTextForSheets(body.fakeReason, 500);
+    const clientIndikasiFake = Boolean(body.indikasiFake);
+    const clientFakeReason = sanitizeFreeTextForSheets(body.fakeReason, 450);
+    const gpsAccuracyMeters: number | null =
+      typeof body.gpsAccuracyMeters === 'number' && Number.isFinite(body.gpsAccuracyMeters)
+        ? body.gpsAccuracyMeters
+        : null;
+    const clientCapturedAtMs: number | null =
+      typeof body.clientCapturedAtMs === 'number' && Number.isFinite(body.clientCapturedAtMs) && body.clientCapturedAtMs > 0
+        ? body.clientCapturedAtMs
+        : null;
 
     let parsedPhoto: { buffer: Buffer; mimeType: string; fileName: string } | null = null;
     try {
@@ -345,13 +410,22 @@ activityRouter.post('/', requireFirebaseAuth, async (req, res) => {
       let activeSheetsAuth = primaryAuth;
       let sheetsClient: sheets_v4.Sheets = google.sheets({ version: 'v4', auth: activeSheetsAuth });
 
-      // STEP 1: Pre-verify Activity sheet accessibility & obtain existing IDs BEFORE touching Google Drive.
-      // When knownActivityIdsCache is warm, we only read 2 cells (Activity!A1:A2) as a fast health check instead of downloading all thousands of rows.
+      // STEP 1: Pre-verify Activity sheet accessibility & obtain existing IDs + server GPS audit index BEFORE touching Google Drive.
+      // Cold read fetches Activity!A:H in 1 API call; warm requests only read 2 cells (Activity!A1:A2).
       const nowMs = Date.now();
       const cachedIdEntry = knownActivityIdsCache.get(spreadsheetId);
       const isIdCacheWarm = Boolean(cachedIdEntry && nowMs - cachedIdEntry.fetchedAt < ACTIVITY_IDS_CACHE_TTL_MS);
-      const checkRange = isIdCacheWarm ? 'Activity!A1:A2' : 'Activity!A:A';
-      let existingIds = isIdCacheWarm && cachedIdEntry ? cachedIdEntry.ids : new Set<string>();
+      const checkRange = isIdCacheWarm ? 'Activity!A1:A2' : 'Activity!A:H';
+      const cacheEntry: ActivitySheetCacheEntry =
+        isIdCacheWarm && cachedIdEntry
+          ? cachedIdEntry
+          : {
+              ids: new Set<string>(),
+              latestByUserDate: new Map<string, ServerActivityCoordEntry>(),
+              coord6DatesByUser: new Map<string, Set<string>>(),
+              fetchedAt: nowMs
+            };
+      const existingIds = cacheEntry.ids;
 
       const populateOrVerifyIds = async (client: sheets_v4.Sheets) => {
         const checkRes = await client.spreadsheets.values.get({
@@ -359,14 +433,56 @@ activityRouter.post('/', requireFirebaseAuth, async (req, res) => {
           range: checkRange
         });
         const rows = checkRes.data.values || [];
-        for (const row of rows) {
-          if (row && row[0]) {
-            existingIds.add(String(row[0]).trim().toUpperCase());
+        if (isIdCacheWarm) {
+          for (const row of rows) {
+            if (row && row[0]) {
+              existingIds.add(String(row[0]).trim().toUpperCase());
+            }
+          }
+          return;
+        }
+
+        // Cold read of Activity!A:H: A=ID, B=UserEmail, C=Tanggal, D=CreatedAt, E=SiteID, F=SiteName, G=CoordinatesDb, H=CoordinatesActual
+        for (let i = 1; i < rows.length; i++) {
+          const row = rows[i];
+          if (!row) continue;
+          const rowId = row[0] ? String(row[0]).trim().toUpperCase() : '';
+          if (rowId) existingIds.add(rowId);
+
+          const rowEmail = String(row[1] || '').trim().toLowerCase();
+          const rowTanggal = String(row[2] || '').trim();
+          const rowCreatedAt = String(row[3] || '').trim();
+          const rowSiteId = String(row[4] || '').trim();
+          const parsedCoord = parseServerCoordPair(row[7]);
+
+          if (!rowEmail || !parsedCoord) continue;
+
+          if (rowTanggal) {
+            const coordKey = `${rowEmail}::${parsedCoord.coord6}`;
+            let dateSet = cacheEntry.coord6DatesByUser.get(coordKey);
+            if (!dateSet) {
+              dateSet = new Set<string>();
+              cacheEntry.coord6DatesByUser.set(coordKey, dateSet);
+            }
+            dateSet.add(rowTanggal);
+
+            const tsMs = parseSheetJakartaTimestampMs(rowCreatedAt);
+            if (tsMs > 0) {
+              const userDateKey = `${rowEmail}::${rowTanggal}`;
+              const prevLatest = cacheEntry.latestByUserDate.get(userDateKey);
+              if (!prevLatest || tsMs > prevLatest.timestampMs) {
+                cacheEntry.latestByUserDate.set(userDateKey, {
+                  lat: parsedCoord.lat,
+                  lon: parsedCoord.lon,
+                  timestampMs: tsMs,
+                  siteId: rowSiteId
+                });
+              }
+            }
           }
         }
-        if (!isIdCacheWarm) {
-          knownActivityIdsCache.set(spreadsheetId, { ids: existingIds, fetchedAt: Date.now() });
-        }
+        cacheEntry.fetchedAt = Date.now();
+        knownActivityIdsCache.set(spreadsheetId, cacheEntry);
       };
 
       try {
@@ -435,6 +551,135 @@ activityRouter.post('/', requireFirebaseAuth, async (req, res) => {
         }
       }
 
+      // STEP 2b: Tamper-Proof Server-Side GPS Integrity Audit (uses server clock + warm index + free Vercel IP headers)
+      let finalIndikasiFake = clientIndikasiFake;
+      const serverAuditFlags: string[] = [];
+      const serverNowMs = Date.now();
+      const parsedActual = parseServerCoordPair(coordinatesActual);
+      const parsedDb = parseServerCoordPair(coordinatesDb);
+      const clientHasWarningOrReason =
+        clientIndikasiFake ||
+        (Boolean(clientFakeReason) && !/^GPS Valid$/i.test(clientFakeReason.trim()));
+
+      if (parsedActual) {
+        // 1. Server-Side Cross-Activity Velocity Check (immune to phone clock manipulation & browser refresh)
+        const userDateKey = `${authenticatedEmail}::${tanggal}`;
+        const prevToday = cacheEntry.latestByUserDate.get(userDateKey);
+        if (prevToday && prevToday.timestampMs > 0) {
+          const elapsedMs = serverNowMs - prevToday.timestampMs;
+          if (elapsedMs >= 3000 && elapsedMs <= 14 * 3600 * 1000) {
+            const distMeters = haversineMetersServer(prevToday.lat, prevToday.lon, parsedActual.lat, parsedActual.lon);
+            const elapsedSec = elapsedMs / 1000;
+            const speedKmh = (distMeters / elapsedSec) * 3.6;
+            if (distMeters > 1500 && (speedKmh > 150 || (distMeters > 2500 && elapsedSec < 90))) {
+              finalIndikasiFake = true;
+              if (!clientFakeReason.toLowerCase().includes('antar-laporan')) {
+                const distKmStr = `${(distMeters / 1000).toFixed(1)} km`;
+                const durStr = elapsedSec < 120 ? `${Math.round(elapsedSec)} detik` : `${Math.round(elapsedSec / 60)} menit`;
+                const prevSiteTxt = prevToday.siteId ? ` [${prevToday.siteId}]` : '';
+                serverAuditFlags.push(
+                  `[SERVER] Dugaan Teleportasi antar-laporan (${distKmStr} dalam ${durStr}, ~${Math.round(speedKmh)} km/h dari laporan sebelumnya${prevSiteTxt})`
+                );
+              }
+            }
+          }
+        }
+
+        // 2. Server-Side Cross-Day Exact 6-Decimal Coordinate Replay (Bookmark/Favorite Pin Fake GPS)
+        if (gpsAccuracyMeters === null || gpsAccuracyMeters <= 65) {
+          const coordKey = `${authenticatedEmail}::${parsedActual.coord6}`;
+          const prevDatesSet = cacheEntry.coord6DatesByUser.get(coordKey);
+          if (prevDatesSet && prevDatesSet.size > 0) {
+            const otherDates = Array.from(prevDatesSet).filter((d) => d && d !== tanggal);
+            if (otherDates.length >= 2) {
+              finalIndikasiFake = true;
+              if (!clientFakeReason.toLowerCase().includes('bookmark/pin')) {
+                serverAuditFlags.push(
+                  `[SERVER] Koordinat 6 desimal identik persis pada ${otherDates.length} hari berbeda (${otherDates.slice(0, 3).join(', ')}) — indikasi kuat Bookmark/Pin Fake GPS`
+                );
+              }
+            } else if (otherDates.length === 1) {
+              const tightGpsAcc = gpsAccuracyMeters !== null && gpsAccuracyMeters <= 30;
+              if (tightGpsAcc || clientHasWarningOrReason) {
+                finalIndikasiFake = true;
+              }
+              if (!clientFakeReason.toLowerCase().includes('bookmark/pin')) {
+                serverAuditFlags.push(
+                  `[SERVER] Koordinat 6 desimal identik persis dengan laporan tanggal ${otherDates[0]} — indikasi Bookmark/Pin Fake GPS`
+                );
+              }
+            }
+          }
+        }
+
+        // 3. Server-Side Future Device Clock Tampering Check (only flags future clocks; offline past syncs stay valid)
+        if (clientCapturedAtMs !== null) {
+          const aheadMs = clientCapturedAtMs - serverNowMs;
+          if (aheadMs > 10 * 60 * 1000) {
+            const aheadMins = Math.round(aheadMs / 60000);
+            serverAuditFlags.push(
+              `[SERVER] Jam perangkat lebih maju +${aheadMins} menit dari waktu server (indikasi manipulasi waktu)`
+            );
+            if (aheadMs > 30 * 60 * 1000 || clientHasWarningOrReason) {
+              finalIndikasiFake = true;
+            }
+          }
+        }
+
+        // 4. Server-Side Extreme IP Geolocation Mismatch via Free Vercel Edge Headers
+        const rawIpLat = parseFloat(String(req.headers['x-vercel-ip-latitude'] || ''));
+        const rawIpLon = parseFloat(String(req.headers['x-vercel-ip-longitude'] || ''));
+        const ipCountry = String(req.headers['x-vercel-ip-country'] || '').trim().toUpperCase();
+        const ipCity = decodeURIComponent(String(req.headers['x-vercel-ip-city'] || '').trim());
+        const isGpsInIndonesia =
+          parsedActual.lat >= -11.5 &&
+          parsedActual.lat <= 6.5 &&
+          parsedActual.lon >= 94.5 &&
+          parsedActual.lon <= 141.5;
+
+        if (Number.isFinite(rawIpLat) && Number.isFinite(rawIpLon) && (rawIpLat !== 0 || rawIpLon !== 0)) {
+          const ipDistKm = haversineMetersServer(rawIpLat, rawIpLon, parsedActual.lat, parsedActual.lon) / 1000;
+          const ipLabel = [ipCity, ipCountry].filter(Boolean).join(', ') || 'Tidak diketahui';
+
+          if (ipCountry && ipCountry !== 'ID' && isGpsInIndonesia && ipDistKm > 1500) {
+            finalIndikasiFake = true;
+            serverAuditFlags.push(
+              `[SERVER] Anomali IP/VPN luar negeri (${ipLabel}, selisih ~${Math.round(ipDistKm)} km dari GPS)`
+            );
+          } else if (ipDistKm > 800) {
+            // Supporting audit note only (avoids false positives from inter-island cellular ISP routing)
+            serverAuditFlags.push(
+              `[SERVER-AUDIT] Selisih lokasi IP (${ipLabel}) terhadap GPS ~${Math.round(ipDistKm)} km`
+            );
+            if (clientHasWarningOrReason && ipCountry && ipCountry !== 'ID') {
+              finalIndikasiFake = true;
+            }
+          }
+        }
+
+        // 5. Supporting Site DB Coordinate Distance Audit Note
+        if (parsedDb) {
+          const siteDistKm = haversineMetersServer(parsedDb.lat, parsedDb.lon, parsedActual.lat, parsedActual.lon) / 1000;
+          if (siteDistKm > 50 || (siteDistKm > 15 && finalIndikasiFake)) {
+            serverAuditFlags.push(
+              `[SERVER-AUDIT] Jarak GPS aktual ke koordinat Site DB ${siteDistKm.toFixed(1)} km`
+            );
+          }
+        }
+      }
+
+      const mergedReasonParts: string[] = [];
+      if (clientFakeReason && !/^GPS Valid$/i.test(clientFakeReason.trim())) {
+        mergedReasonParts.push(clientFakeReason);
+      }
+      for (const flag of serverAuditFlags) {
+        mergedReasonParts.push(flag);
+      }
+      const finalFakeReason = sanitizeFreeTextForSheets(
+        mergedReasonParts.length > 0 ? mergedReasonParts.join(' | ') : clientFakeReason,
+        500
+      );
+
       const nowTimestamp = new Date().toLocaleString('id-ID', { timeZone: 'Asia/Jakarta' });
       const newActivity: UserActivity = {
         id: activityId,
@@ -449,8 +694,8 @@ activityRouter.post('/', requireFirebaseAuth, async (req, res) => {
         keterangan,
         buktiUrl: finalBuktiUrl,
         buktiFileId: finalBuktiFileId || undefined,
-        indikasiFake,
-        fakeReason,
+        indikasiFake: finalIndikasiFake,
+        fakeReason: finalFakeReason,
         jenisKendaraan,
         platNomor,
         isBackup
@@ -540,6 +785,23 @@ activityRouter.post('/', requireFirebaseAuth, async (req, res) => {
 
       if (pendingPermissionPromise) {
         await pendingPermissionPromise.catch(() => {});
+      }
+
+      // Keep server-side GPS integrity index immediately up-to-date after successful append
+      if (parsedActual) {
+        cacheEntry.latestByUserDate.set(`${authenticatedEmail}::${tanggal}`, {
+          lat: parsedActual.lat,
+          lon: parsedActual.lon,
+          timestampMs: serverNowMs,
+          siteId
+        });
+        const coordKey = `${authenticatedEmail}::${parsedActual.coord6}`;
+        let dateSet = cacheEntry.coord6DatesByUser.get(coordKey);
+        if (!dateSet) {
+          dateSet = new Set<string>();
+          cacheEntry.coord6DatesByUser.set(coordKey, dateSet);
+        }
+        dateSet.add(tanggal);
       }
 
       return newActivity;

@@ -4009,6 +4009,8 @@ export default function App() {
       isBackup?: boolean;
       indikasiFake?: boolean;
       fakeReason?: string;
+      gpsAccuracyMeters?: number | null;
+      clientCapturedAtMs?: number;
     },
     photoFile?: File
   ) => {
@@ -4077,6 +4079,8 @@ export default function App() {
           isBackup: activityData.isBackup,
           indikasiFake: activityData.indikasiFake,
           fakeReason: activityData.fakeReason,
+          gpsAccuracyMeters: activityData.gpsAccuracyMeters,
+          clientCapturedAtMs: activityData.clientCapturedAtMs,
           spreadsheetId: spreadsheetId || undefined,
           driveFolderId: driveFolderId || DRIVE_FOLDER_ID,
           clientSubmissionId
