@@ -73,6 +73,8 @@ export interface UsageReportItem {
   isGenset?: boolean;
   bbmVerified?: string;
   noTransaksiBBM?: string;
+  nonBbmVerified?: string;
+  nonBbmDetail?: string;
 }
 
 export interface UserProfile {

@@ -12,7 +12,8 @@ import { useBackHandler } from '../hooks/useBackHandler';
 import { OP_TimeLine } from './OP_TimeLine';
 import type { ManualActivitySubmitData } from './AdminManualActivityModal';
 import { getUnreportedTransferredRequests, isBbmRequest as isBbmRequestUtil } from '../lib/uidMonitoringUtils';
-import { Clock, CheckCircle2, AlertCircle, Coins, CreditCard, ClipboardCheck, ArrowRightLeft, ShieldCheck, CalendarCheck, Fuel, AlertTriangle, FileText, XCircle, Eye, X, Search, FileSpreadsheet, Download, MapPin, Navigation, RefreshCw, Copy, Check, ExternalLink, ShieldAlert, Loader2, ArrowLeft, Pause, Play, Radio, Plus, Share2, FolderOpen, ChevronDown, ChevronUp, Trash2, RotateCcw, BellRing, Smartphone, TrendingUp, Car } from 'lucide-react';
+import { classifyNonBbmVerifiedStatus } from '../lib/nonBbmReceiptVerificationLogic';
+import { Clock, CheckCircle2, AlertCircle, Coins, CreditCard, ClipboardCheck, ArrowRightLeft, ShieldCheck, CalendarCheck, Fuel, AlertTriangle, FileText, XCircle, Eye, X, Search, FileSpreadsheet, Download, MapPin, Navigation, RefreshCw, Copy, Check, ExternalLink, ShieldAlert, Loader2, ArrowLeft, Pause, Play, Radio, Plus, Share2, FolderOpen, ChevronDown, ChevronUp, Trash2, RotateCcw, BellRing, Smartphone, TrendingUp, Car, Receipt } from 'lucide-react';
 
 const UserOperationalBalanceReportModal = lazy(() =>
   import('./UserOperationalBalanceReportModal').then(m => ({ default: m.UserOperationalBalanceReportModal }))
@@ -118,6 +119,7 @@ interface DashboardStatsProps {
   onOpenBbmListModal?: () => void;
   onOpenVehicleFuelAnalysis?: () => void;
   onOpenBackupVerification?: (initialTab?: 'BBM' | 'BACKUP') => void;
+  onOpenNonBbmVerification?: () => void;
   histories?: ItemReviewHistory[];
   activeTab?: 'APPROVAL' | 'SUBMISSION';
   onSelectTab?: (tab: 'APPROVAL' | 'SUBMISSION') => void;
@@ -162,6 +164,7 @@ export const DashboardStats: React.FC<DashboardStatsProps> = ({
   onOpenBbmListModal,
   onOpenVehicleFuelAnalysis,
   onOpenBackupVerification,
+  onOpenNonBbmVerification,
   histories = [],
   activeTab,
   onSelectTab,
@@ -3603,6 +3606,80 @@ export const DashboardStats: React.FC<DashboardStatsProps> = ({
                     &rarr;
                   </span>
                 </button>
+              </div>
+            </div>
+          );
+        })()}
+
+        {/* Kartu Percobaan Cek Nota Non-BBM AI (Eksklusif Role Administrator) */}
+        {onOpenNonBbmVerification && (() => {
+          const activeNonClosedReqIds = new Set(
+            requests
+              .filter(
+                r =>
+                  r.status !== RequestStatus.CLOSED &&
+                  r.status !== RequestStatus.CANCELLED &&
+                  r.siteId !== 'ADJUSTMENT' &&
+                  !isBbmRequestUtil(r)
+              )
+              .map(r => r.id.trim().toUpperCase())
+          );
+          const activeNonBbmItems = usageItems.filter(
+            item =>
+              !item.isBBM &&
+              !isBbmUsageItemCommon(item) &&
+              (item.buktiUrl || item.buktiFileId) &&
+              activeNonClosedReqIds.has((item.requestId || '').trim().toUpperCase())
+          );
+          let mismatchCount = 0;
+          let matchedCount = 0;
+          let uncheckedCount = 0;
+          for (const item of activeNonBbmItems) {
+            const cat = classifyNonBbmVerifiedStatus(item.bbmVerified || item.nonBbmVerified);
+            if (cat === 'UNCHECKED') uncheckedCount++;
+            else if (cat === 'MATCHED') matchedCount++;
+            else mismatchCount++;
+          }
+
+          return (
+            <div
+              onClick={onOpenNonBbmVerification}
+              className="bg-gradient-to-r from-indigo-50/90 via-white to-slate-50 border border-indigo-200/90 hover:border-indigo-400 rounded-2xl p-4 shadow-sm hover:shadow-md transition-all cursor-pointer flex items-center justify-between gap-3 group"
+              id="administrator-non-bbm-verification-card"
+            >
+              <div className="flex items-center gap-3.5 min-w-0">
+                <div className="w-10 h-10 rounded-xl bg-indigo-600 text-white flex items-center justify-center shrink-0 shadow-md shadow-indigo-200/60 group-hover:scale-105 transition-transform">
+                  <Receipt className="w-5 h-5" />
+                </div>
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <h4 className="font-display font-bold text-xs text-slate-900 group-hover:text-indigo-900 transition-colors">
+                      Verifikasi Nota Non-BBM (AI)
+                    </h4>
+                    <span className="text-[9px] font-bold text-indigo-800 bg-indigo-100 px-2 py-0.5 rounded-md uppercase tracking-wider">
+                      Khusus Administrator
+                    </span>
+                  </div>
+                  <p className="text-[10px] text-slate-500 mt-0.5">
+                    Pengecekan nominal nota tunggal &amp; campuran (cetak &amp; tulis tangan), tersimpan di kolom BBMVerified.
+                  </p>
+                  <div className="flex items-center gap-1.5 flex-wrap mt-1.5">
+                    <span className={`text-[10px] font-bold px-2 py-0.5 rounded-md tabular-nums ${
+                      mismatchCount > 0 ? 'bg-rose-100 text-rose-800' : 'bg-slate-100 text-slate-600'
+                    }`}>
+                      {mismatchCount} Selisih / Gagal
+                    </span>
+                    <span className="text-[10px] font-bold px-2 py-0.5 rounded-md bg-emerald-100 text-emerald-800 tabular-nums">
+                      {matchedCount} Sesuai
+                    </span>
+                    <span className="text-[10px] font-bold px-2 py-0.5 rounded-md bg-amber-100 text-amber-800 tabular-nums">
+                      {uncheckedCount} Belum Dicek
+                    </span>
+                  </div>
+                </div>
+              </div>
+              <div className="w-8 h-8 rounded-xl bg-indigo-100/80 text-indigo-800 flex items-center justify-center shrink-0 group-hover:translate-x-0.5 transition-transform font-bold text-xs">
+                &rarr;
               </div>
             </div>
           );

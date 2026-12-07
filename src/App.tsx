@@ -66,11 +66,13 @@ import {
   invalidateUidReviewHistoryCache,
   invalidateClosedUsageItemsCache,
   updateCachedBbmUsageItemInPlace,
+  updateCachedNonBbmUsageItemInPlace,
   fetchAllBbmUsageItems,
   syncDevicePermissionLogIfChanged
 } from './lib/googleApi';
 import { compressTransferReceiptFile } from './lib/imageCompression';
 import { triggerPostSaveBbmVerification } from './lib/bbmReceiptVerifier';
+import { triggerPostSaveNonBbmVerification } from './lib/nonBbmReceiptVerifier';
 import { BbmVehicleType } from './lib/bbmReceiptVerificationLogic';
 import { sanitizePlatNomor, buildKnownPlatIndex } from './lib/platNomorUtils';
 import { BudgetRequest, UsageReportItem, UserProfile, Role, RequestStatus, ItemStatus, SiteInfo, UserActivity, ResetDeviceLog, ItemReviewHistory, formatTimestamp } from './types';
@@ -122,6 +124,7 @@ const AdminResponseTimeModal = lazy(() => import('./components/AdminResponseTime
 const UserUidMonitoringModal = lazy(() => import('./components/UserUidMonitoringModal').then(m => ({ default: m.UserUidMonitoringModal })));
 const AdminVehicleFuelAnalysisModal = lazy(() => import('./components/AdminVehicleFuelAnalysisModal').then(m => ({ default: m.AdminVehicleFuelAnalysisModal })));
 const AdminBackupVerificationModal = lazy(() => import('./components/AdminBackupVerificationModal').then(m => ({ default: m.AdminBackupVerificationModal })));
+const AdminNonBbmVerificationModal = lazy(() => import('./components/AdminNonBbmVerificationModal').then(m => ({ default: m.AdminNonBbmVerificationModal })));
 
 const ViewSuspenseFallback = (
   <div className="bg-white border border-slate-200 rounded-2xl p-8 text-center text-xs text-slate-400 animate-pulse">
@@ -738,11 +741,15 @@ export default function App() {
   const [isVehicleFuelAnalysisModalOpen, setIsVehicleFuelAnalysisModalOpen] = useState(false);
   const [isBackupVerificationModalOpen, setIsBackupVerificationModalOpen] = useState(false);
   const [backupVerificationInitialTab, setBackupVerificationInitialTab] = useState<'BBM' | 'BACKUP'>('BBM');
+  const [isNonBbmVerificationModalOpen, setIsNonBbmVerificationModalOpen] = useState(false);
   const handleCloseVehicleFuelAnalysis = useCallback(() => {
     setIsVehicleFuelAnalysisModalOpen(false);
   }, []);
   const handleCloseBackupVerification = useCallback(() => {
     setIsBackupVerificationModalOpen(false);
+  }, []);
+  const handleCloseNonBbmVerification = useCallback(() => {
+    setIsNonBbmVerificationModalOpen(false);
   }, []);
   const handlePreviewVehicleFuelDoc = useCallback((doc: { url: string; fileId?: string; title: string }) => {
     setPreviewDocument({
@@ -768,6 +775,7 @@ export default function App() {
   useBackHandler(isBbmListModalOpen, () => setIsBbmListModalOpen(false), 'isBbmListModalOpen');
   useBackHandler(isVehicleFuelAnalysisModalOpen, () => setIsVehicleFuelAnalysisModalOpen(false), 'isVehicleFuelAnalysisModalOpen');
   useBackHandler(isBackupVerificationModalOpen, () => setIsBackupVerificationModalOpen(false), 'isBackupVerificationModalOpen');
+  useBackHandler(isNonBbmVerificationModalOpen, () => setIsNonBbmVerificationModalOpen(false), 'isNonBbmVerificationModalOpen');
   useBackHandler(isFinancialReportsModalOpen, () => setIsFinancialReportsModalOpen(false), 'isFinancialReportsModalOpen');
   useBackHandler(isUserDashboardPreviewModalOpen, () => setIsUserDashboardPreviewModalOpen(false), 'isUserDashboardPreviewModalOpen');
   useBackHandler(isDiomsLogoModalOpen, () => setIsDiomsLogoModalOpen(false), 'isDiomsLogoModalOpen');
@@ -2715,6 +2723,25 @@ export default function App() {
               handlePostSaveBbmVerified(savedItem, verifiedStatus, persistedToSheet, noTransaksiBBM);
             },
           });
+        } else if (
+          !savedItem.isBBM &&
+          !isBbmDurenSawitRequest(savedRequest) &&
+          (savedItem.buktiFileId || savedItem.buktiUrl || itemFile)
+        ) {
+          triggerPostSaveNonBbmVerification({
+            itemId: savedItem.id,
+            spreadsheetId,
+            file: itemFile,
+            fileId: savedItem.buktiFileId || undefined,
+            imageUrl: savedItem.buktiUrl || undefined,
+            googleAccessToken: token || undefined,
+            nominalInput: Number(savedItem.nominal) || 0,
+            tanggalInput: savedItem.tanggalPenggunaan || '',
+            keteranganInput: savedItem.keterangan || '',
+            onVerified: (verifiedStatus, persistedToSheet, nonBbmDetail) => {
+              handlePostSaveNonBbmVerified(savedItem, verifiedStatus, persistedToSheet, nonBbmDetail);
+            },
+          });
         }
       }
       if (isReqTalangan) {
@@ -4434,6 +4461,97 @@ export default function App() {
     [token, spreadsheetId]
   );
 
+  // Non-BBM Receipt AI Verification callbacks (stored in BBMVerified column, surfaced exclusively on Administrator Dashboard)
+  const handlePostSaveNonBbmVerified = useCallback(
+    async (
+      item: UsageReportItem,
+      nextVerified: string,
+      persistedToSheet: boolean,
+      nextDetail?: string
+    ) => {
+      if (!item?.id || !nextVerified) return;
+      const targetIdUpper = item.id.trim().toUpperCase();
+
+      if (!persistedToSheet && token && spreadsheetId) {
+        try {
+          await updateUsageItem(token, spreadsheetId, {
+            ...item,
+            bbmVerified: nextVerified,
+            nonBbmVerified: nextVerified,
+            ...(nextDetail !== undefined ? { nonBbmDetail: nextDetail } : {}),
+          });
+        } catch (err) {
+          console.warn('[handlePostSaveNonBbmVerified] Client fallback updateUsageItem failed:', err);
+        }
+      }
+
+      setUsageItems(prev => {
+        const next = prev.map(u =>
+          u.id.trim().toUpperCase() === targetIdUpper
+            ? {
+                ...u,
+                bbmVerified: nextVerified,
+                nonBbmVerified: nextVerified,
+                ...(nextDetail !== undefined ? { nonBbmDetail: nextDetail } : {}),
+              }
+            : u
+        );
+        safeSetJson('op_app_cached_usage_items', next, 150);
+        return next;
+      });
+      updateCachedNonBbmUsageItemInPlace(item.id, {
+        bbmVerified: nextVerified,
+        nonBbmVerified: nextVerified,
+        nonBbmDetail: nextDetail,
+      });
+    },
+    [token, spreadsheetId]
+  );
+
+  const handleUpdateNonBbmVerified = useCallback(
+    async (
+      item: UsageReportItem,
+      nextVerified: string,
+      nextDetail: string,
+      alreadyPersistedOnServer?: boolean
+    ) => {
+      if (activeRole !== Role.ADMINISTRATOR) return;
+      const targetIdUpper = item.id.trim().toUpperCase();
+      const currentToken = token || 'mock_demo_token';
+      const currentSheetId = spreadsheetId || 'mock_sheet_id';
+
+      if (!alreadyPersistedOnServer) {
+        await updateUsageItem(currentToken, currentSheetId, {
+          ...item,
+          bbmVerified: nextVerified,
+          nonBbmVerified: nextVerified,
+          nonBbmDetail: nextDetail,
+        });
+      }
+
+      setUsageItems(prev => {
+        const next = prev.map(u =>
+          u.id.trim().toUpperCase() === targetIdUpper
+            ? {
+                ...u,
+                bbmVerified: nextVerified,
+                nonBbmVerified: nextVerified,
+                nonBbmDetail: nextDetail,
+              }
+            : u
+        );
+        safeSetJson('op_app_cached_usage_items', next, 150);
+        return next;
+      });
+      updateCachedNonBbmUsageItemInPlace(item.id, {
+        bbmVerified: nextVerified,
+        nonBbmVerified: nextVerified,
+        nonBbmDetail: nextDetail,
+      });
+    },
+    [activeRole, token, spreadsheetId]
+  );
+
   // Workflow Action 5: Review Usage Items (Manager/Admin Action)
   const handleReviewUsageItems = async (
     itemDecisions: { itemId: string; status: ItemStatus; comment: string }[],
@@ -5644,6 +5762,7 @@ export default function App() {
               onSyncOffline={syncOfflineReports}
               isSyncingOffline={isSyncingOfflineReports}
               onPostSaveBbmVerified={handlePostSaveBbmVerified}
+              onPostSaveNonBbmVerified={handlePostSaveNonBbmVerified}
             />
           </Suspense>
         ) : activeView === 'adjustment' && userProfile ? (
@@ -5852,6 +5971,11 @@ export default function App() {
                           setBackupVerificationInitialTab(initialTab || 'BBM');
                           setIsBackupVerificationModalOpen(true);
                         }
+                      : undefined
+                  }
+                  onOpenNonBbmVerification={
+                    activeRole === Role.ADMINISTRATOR
+                      ? () => setIsNonBbmVerificationModalOpen(true)
                       : undefined
                   }
                   histories={itemReviewHistories}
@@ -7314,6 +7438,23 @@ export default function App() {
             onVerifyActivity={handleVerifyBackupActivity}
             onUpdateBbmVerified={handleUpdateBbmVerified}
             onRefresh={handleRefreshBackupActivities}
+            onPreviewDocument={handlePreviewVehicleFuelDoc}
+          />
+        </Suspense>
+      )}
+
+      {/* Modal Percobaan Cek Nota Non-BBM AI (Eksklusif Role Administrator) */}
+      {activeRole === Role.ADMINISTRATOR && isNonBbmVerificationModalOpen && (
+        <Suspense fallback={null}>
+          <AdminNonBbmVerificationModal
+            isOpen={isNonBbmVerificationModalOpen}
+            onClose={handleCloseNonBbmVerification}
+            profiles={profiles}
+            requests={requests}
+            usageItems={usageItems}
+            spreadsheetId={spreadsheetId}
+            googleToken={token || ''}
+            onUpdateNonBbmVerified={handleUpdateNonBbmVerified}
             onPreviewDocument={handlePreviewVehicleFuelDoc}
           />
         </Suspense>

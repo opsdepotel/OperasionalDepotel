@@ -377,6 +377,14 @@ function mapToUsageItem(row: Record<string, any>): UsageReportItem {
     (!hasSheetHeaders && Array.isArray(row._rawRow) && row._rawRow.length > 17 ? row._rawRow[17] : '');
   const noTransaksiBBM = String(rawNoTransaksiBbm ?? '').trim();
 
+  const rawNonBbmVerified =
+    row.NonBbmVerified ?? row.nonBbmVerified ?? row['Non BBM Verified'] ?? row.VerifikasiNonBBM ?? '';
+  const nonBbmVerified = String(rawNonBbmVerified ?? '').trim();
+
+  const rawNonBbmDetail =
+    row.NonBbmDetail ?? row.nonBbmDetail ?? row['Non BBM Detail'] ?? row.DetailNonBBM ?? '';
+  const nonBbmDetail = String(rawNonBbmDetail ?? '').trim();
+
   return {
     id: String(row.ItemUID || row.itemUid || row.ItemID || row.id || '').trim(),
     requestId: String(row.UID || row.uid || row.requestId || '').trim(),
@@ -395,7 +403,9 @@ function mapToUsageItem(row: Record<string, any>): UsageReportItem {
     platNomorKendaraan,
     isGenset,
     bbmVerified,
-    noTransaksiBBM
+    noTransaksiBBM,
+    nonBbmVerified,
+    nonBbmDetail
   };
 }
 
@@ -2179,6 +2189,113 @@ export function updateCachedBbmUsageItemInPlace(
   }
 }
 
+const allNonBbmUsageMemoryCache = new Map<string, { data: UsageReportItem[]; timestamp: number }>();
+const allNonBbmUsageInFlight = new Map<string, Promise<UsageReportItem[]>>();
+const ALL_NON_BBM_CACHE_TTL_MS = 3 * 60 * 1000;
+
+export async function fetchAllNonBbmUsageItems(
+  spreadsheetId: string = SPREADSHEET_ID,
+  forceRefresh: boolean = false
+): Promise<UsageReportItem[]> {
+  const sessionToken = getStoredSessionToken();
+  if (!sessionToken || sessionToken === 'mock_demo_token') {
+    return [];
+  }
+
+  const cacheKey = (spreadsheetId || SPREADSHEET_ID).trim();
+  if (!forceRefresh) {
+    const entry = allNonBbmUsageMemoryCache.get(cacheKey);
+    if (entry && Date.now() - entry.timestamp < ALL_NON_BBM_CACHE_TTL_MS) {
+      return entry.data;
+    }
+    const existingPromise = allNonBbmUsageInFlight.get(cacheKey);
+    if (existingPromise) {
+      return existingPromise;
+    }
+  }
+
+  if (forceRefresh) {
+    allNonBbmUsageMemoryCache.delete(cacheKey);
+  }
+
+  const requestPromise = (async (): Promise<UsageReportItem[]> => {
+    try {
+      const refreshParam = forceRefresh ? `&forceRefresh=true&_t=${Date.now()}` : '';
+      const res = await fetch(
+        `/api/laporan?allNonBbm=true&spreadsheetId=${encodeURIComponent(cacheKey)}${refreshParam}`,
+        {
+          cache: forceRefresh ? 'no-store' : 'default',
+          headers: {
+            Authorization: `Bearer ${sessionToken}`,
+            ...(forceRefresh ? { 'Cache-Control': 'no-cache', Pragma: 'no-cache' } : {})
+          }
+        }
+      );
+      if (res.ok) {
+        const json = await res.json();
+        if (json.success && Array.isArray(json.data)) {
+          const items = json.data as UsageReportItem[];
+          allNonBbmUsageMemoryCache.set(cacheKey, { data: items, timestamp: Date.now() });
+          return items;
+        }
+      }
+    } catch (err) {
+      console.warn('[fetchAllNonBbmUsageItems] /api/laporan?allNonBbm=true failed:', err);
+    }
+
+    return allNonBbmUsageMemoryCache.get(cacheKey)?.data || [];
+  })();
+
+  allNonBbmUsageInFlight.set(cacheKey, requestPromise);
+  try {
+    return await requestPromise;
+  } finally {
+    if (allNonBbmUsageInFlight.get(cacheKey) === requestPromise) {
+      allNonBbmUsageInFlight.delete(cacheKey);
+    }
+  }
+}
+
+export function updateCachedNonBbmUsageItemInPlace(
+  itemId: string,
+  updates: { bbmVerified?: string; nonBbmVerified?: string; nonBbmDetail?: string }
+): void {
+  const cleanId = (itemId || '').trim().toUpperCase();
+  if (!cleanId) return;
+  const resolvedVerified =
+    updates.bbmVerified !== undefined ? updates.bbmVerified : updates.nonBbmVerified;
+
+  for (const [, entry] of allNonBbmUsageMemoryCache.entries()) {
+    if (!Array.isArray(entry.data)) continue;
+    for (let i = 0; i < entry.data.length; i++) {
+      if ((entry.data[i].id || '').trim().toUpperCase() === cleanId) {
+        entry.data[i] = {
+          ...entry.data[i],
+          ...(resolvedVerified !== undefined
+            ? { bbmVerified: resolvedVerified, nonBbmVerified: resolvedVerified }
+            : {}),
+          ...(updates.nonBbmDetail !== undefined ? { nonBbmDetail: updates.nonBbmDetail } : {}),
+        };
+      }
+    }
+  }
+
+  for (const [, items] of closedUsageItemsMemoryCache.entries()) {
+    if (!Array.isArray(items)) continue;
+    for (let i = 0; i < items.length; i++) {
+      if ((items[i].id || '').trim().toUpperCase() === cleanId) {
+        items[i] = {
+          ...items[i],
+          ...(resolvedVerified !== undefined
+            ? { bbmVerified: resolvedVerified, nonBbmVerified: resolvedVerified }
+            : {}),
+          ...(updates.nonBbmDetail !== undefined ? { nonBbmDetail: updates.nonBbmDetail } : {}),
+        };
+      }
+    }
+  }
+}
+
 /**
  * High-performance on-demand loader for a specific UID's usage report items (Laporan).
  * Checks in-memory cache first (0ms), then queries the fast server endpoint /api/laporan?uid=...,
@@ -3007,8 +3124,13 @@ function buildLaporanRowForHeaders(
   const cleanPlatNomor = item.isBBM
     ? String(item.platNomorKendaraan || '').toUpperCase().replace(/[^A-Z0-9]/g, '')
     : '';
-  const cleanBbmVerified = item.isBBM ? String(item.bbmVerified || '').trim() : '';
+  // Shared BBMVerified column stores both BBM and Non-BBM AI verification outcomes
+  const cleanBbmVerified = String(
+    item.bbmVerified || (!item.isBBM ? item.nonBbmVerified : '') || ''
+  ).trim();
   const cleanNoTransaksiBbm = item.isBBM ? String(item.noTransaksiBBM || '').trim() : '';
+  const cleanNonBbmVerified = !item.isBBM ? String(item.nonBbmVerified || '').trim() : '';
+  const cleanNonBbmDetail = !item.isBBM ? String(item.nonBbmDetail || '').trim() : '';
 
   const canonicalValues: Record<string, any> = {
     itemuid: item.id,
@@ -3049,6 +3171,10 @@ function buildLaporanRowForHeaders(
     notransaksibbm: cleanNoTransaksiBbm,
     notransaksi: cleanNoTransaksiBbm,
     nomortransaksibbm: cleanNoTransaksiBbm,
+    nonbbmverified: cleanNonBbmVerified,
+    verifikasinonbbm: cleanNonBbmVerified,
+    nonbbmdetail: cleanNonBbmDetail,
+    detailnonbbm: cleanNonBbmDetail,
   };
 
   return sheetHeaders.map((header) => {

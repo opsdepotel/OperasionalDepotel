@@ -1,5 +1,5 @@
 import express from 'express';
-import { GoogleGenAI, Type } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import dotenv from 'dotenv';
 import fs from 'fs';
 import path from 'path';
@@ -21,6 +21,11 @@ import {
   sanitizeExtractedReceiptData,
   sanitizeNoTransaksiBbm,
 } from '../lib/bbmReceiptVerificationLogic.js';
+import {
+  evaluateNonBbmReceiptVerification,
+  sanitizeExtractedNonBbmReceiptData,
+  serializeNonBbmDetail,
+} from '../lib/nonBbmReceiptVerificationLogic.js';
 
 dotenv.config({ override: true });
 
@@ -1857,10 +1862,14 @@ Pedoman penting pembacaan struk SPBU Indonesia:
     const FALLBACK_MODELS = ['gemini-3-flash-preview'];
 
     const runExtractionModel = async (modelName: string) => {
+      const isFlashReasoningModel = modelName === 'gemini-3-flash-preview';
       const modelConfig: Record<string, any> = {
         responseMimeType: 'application/json',
         responseSchema: BBM_RECEIPT_EXTRACTION_SCHEMA,
-        abortSignal: AbortSignal.timeout(20000),
+        abortSignal: AbortSignal.timeout(isFlashReasoningModel ? 35000 : 25000),
+        ...(isFlashReasoningModel
+          ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+          : {}),
       };
 
       const response = await ai.models.generateContent({
@@ -2097,6 +2106,426 @@ Pedoman penting pembacaan struk SPBU Indonesia:
 
 expressApp.post('/api/ai/verify-bbm-receipt', handleVerifyBbmReceipt);
 expressApp.post('/ai/verify-bbm-receipt', handleVerifyBbmReceipt);
+
+// =========================================================================
+// Experimental Non-BBM Multi-Receipt AI Verification (Option 3: Quota-Efficient)
+// Primary: gemini-3.1-flash-lite-preview
+// Selective Escalation: gemini-3-flash-preview ONLY when total mismatches input or unreadable
+// Results surfaced exclusively on ROLE ADMINISTRATOR Dashboard.
+// =========================================================================
+
+const NON_BBM_RECEIPT_EXTRACTION_SCHEMA = {
+  type: Type.OBJECT,
+  properties: {
+    isReceiptReadable: {
+      type: Type.BOOLEAN,
+      description:
+        'True jika foto berisi setidaknya satu nota/struk/kuitansi/bon pengeluaran yang nominalnya dapat dibaca.',
+    },
+    confidence: {
+      type: Type.NUMBER,
+      description: 'Skor keyakinan pembacaan keseluruhan 0-100.',
+    },
+    receiptCount: {
+      type: Type.NUMBER,
+      description: 'Jumlah lembar fisik bon/struk/kuitansi terpisah yang terlihat pada foto.',
+    },
+    hasHandwritten: {
+      type: Type.BOOLEAN,
+      description: 'True jika minimal satu bon/kuitansi dalam foto ditulis dengan tulisan tangan.',
+    },
+    items: {
+      type: Type.ARRAY,
+      description:
+        'Daftar rincian masing-masing lembar fisik bon/struk/kuitansi terpisah dalam foto (1 lembar bon = 1 elemen, JANGAN digabung).',
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          jenis: {
+            type: Type.STRING,
+            description:
+              'Jenis/nama singkat bon, misal "Struk Tol Ramp TMII 1", "Struk Tol Ramp PG Timur", "Kuitansi Tulis Tangan Tol Bambu Apus", "Struk Parkir", "Nota Toko Bangunan".',
+          },
+          tanggal: {
+            type: Type.STRING,
+            description: 'Tanggal transaksi bon dalam format YYYY-MM-DD jika terbaca, atau string kosong "" jika tidak terbaca.',
+          },
+          nominal: {
+            type: Type.NUMBER,
+            description:
+              'Nominal TOTAL BAYAR / TARIF transaksi pada lembar bon tersebut (angka bulat Rupiah tanpa pemisah ribuan). JANGAN ambil angka SALDO e-Toll, Uang Tunai, atau Kembalian.',
+          },
+          isHandwritten: {
+            type: Type.BOOLEAN,
+            description: 'True jika bon ini ditulis tangan (kuitansi manual / bon kontan tulis tangan).',
+          },
+          catatan: {
+            type: Type.STRING,
+            description:
+              'Catatan singkat sumber angka (misal "Tarif Gol-1, abaikan Saldo Rp 9.900" atau "Cocok dengan terbilang Tujuh belas ribu rupiah").',
+          },
+        },
+        required: ['jenis', 'tanggal', 'nominal', 'isHandwritten', 'catatan'],
+      },
+    },
+    summary: {
+      type: Type.STRING,
+      description: 'Ringkasan singkat Bahasa Indonesia (1 kalimat) mengenai jumlah bon yang terbaca dalam foto.',
+    },
+  },
+  required: ['isReceiptReadable', 'confidence', 'receiptCount', 'hasHandwritten', 'items', 'summary'],
+};
+
+async function updateLaporanNonBbmVerifiedOnServer(params: {
+  spreadsheetId?: string;
+  itemId: string;
+  nonBbmVerified: string;
+  nonBbmDetail?: string;
+  googleAccessToken?: string;
+}): Promise<boolean> {
+  const cleanItemId = String(params.itemId || '').trim();
+  const cleanVerified = String(params.nonBbmVerified || '').trim();
+  const cleanDetail = String(params.nonBbmDetail || '').trim();
+  if (!cleanItemId || !cleanVerified) return false;
+
+  // Persist directly into the existing BBMVerified column (never creating extra columns in Laporan sheet)
+  const persisted = await updateLaporanBbmVerifiedOnServer({
+    spreadsheetId: params.spreadsheetId,
+    itemId: cleanItemId,
+    bbmVerified: cleanVerified,
+    googleAccessToken: params.googleAccessToken,
+  });
+
+  if (persisted) {
+    updateUsageCacheItemInPlace(cleanItemId, {
+      bbmVerified: cleanVerified,
+      nonBbmVerified: cleanVerified,
+      nonBbmDetail: cleanDetail || undefined,
+    });
+  }
+
+  return persisted;
+}
+
+const handleVerifyNonBbmReceipt = async (req: express.Request, res: express.Response) => {
+  try {
+    const {
+      imageBase64,
+      imageUrl,
+      fileId,
+      googleAccessToken,
+      nominalInput,
+      itemId,
+      spreadsheetId,
+      persistToSheet,
+    } = req.body || {};
+
+    if (!imageBase64 && !imageUrl && !fileId) {
+      return res.json({
+        success: false,
+        skipped: true,
+        nonBbmVerified: '',
+        reason: 'Gambar nota tidak disertakan.',
+      });
+    }
+
+    let base64Data = '';
+    let mimeType = 'image/jpeg';
+
+    if (typeof imageBase64 === 'string' && imageBase64.trim()) {
+      if (imageBase64.length > 15 * 1024 * 1024) {
+        return res.json({
+          success: false,
+          skipped: true,
+          nonBbmVerified: '',
+          reason: 'Ukuran gambar nota melebihi batas pemeriksaan otomatis.',
+        });
+      }
+      if (imageBase64.startsWith('data:')) {
+        const parts = imageBase64.split(',');
+        const mimeMatch = parts[0].match(/:(.*?);/);
+        if (mimeMatch) mimeType = mimeMatch[1];
+        base64Data = parts[1] || '';
+      } else {
+        base64Data = imageBase64;
+      }
+    } else {
+      try {
+        const fetched = await fetchImageAsBase64(imageUrl || fileId, googleAccessToken, {
+          preferHighRes: true,
+        });
+        base64Data = fetched.base64;
+        mimeType = fetched.mimeType;
+      } catch (fetchErr: any) {
+        console.warn('[verify-non-bbm-receipt] Failed to fetch remote receipt image:', fetchErr?.message || fetchErr);
+        return res.json({
+          success: false,
+          skipped: true,
+          nonBbmVerified: '',
+          reason: 'Gambar nota tidak dapat diakses untuk verifikasi otomatis.',
+        });
+      }
+    }
+
+    if (!base64Data || !mimeType.startsWith('image/')) {
+      return res.json({
+        success: false,
+        skipped: true,
+        nonBbmVerified: '',
+        reason: 'Format berkas bukan gambar.',
+      });
+    }
+
+    const parsedNominalInput = Math.max(0, Math.round(Number(nominalInput) || 0));
+
+    const prompt = `Anda adalah auditor OCR khusus nota/struk/kuitansi pengeluaran operasional di Indonesia (struk tol Jasamarga/e-Toll, parkir, minimarket, toko material, kuitansi manual tulis tangan, bon makan, dll.).
+
+Foto yang dilampirkan dapat berisi **SATU nota** ATAU **CAMPURAN BEBERAPA bon/struk/kuitansi sekaligus dalam satu foto** (misalnya beberapa struk tol cetak ditambah kuitansi tulisan tangan).
+
+Tugas Anda:
+Identifikasi SETIAP lembar fisik bon/struk/kuitansi terpisah di dalam foto, baca nominal masing-masing lembar secara akurat, dan masukkan ke array \`items\` (1 lembar fisik bon = 1 objek dalam \`items\`). JANGAN menjumlahkan beberapa bon menjadi satu item.
+
+Pedoman wajib agar pembacaan 100% akurat:
+1. **Struk Tol (Jasamarga / E-Toll / Flazz / Brizzi / TapCash)**:
+   - Ambil angka **TARIF TOL** (biasanya sejajar dengan jenis kendaraan seperti \`GOL-1 E-TOLL MANDIRI Rp 7.500\` atau \`GOL-1 e-Toll Mandiri Rp 5500\`).
+   - **DILARANG KERAS** mengambil angka **SALDO** kartu e-Toll (misal \`SALDO: Rp. 9.900\` atau angka \`Rp. 73.900\` di baris \`CN:\` / \`S/N:\`).
+2. **Struk Kasir / Toko / Parkir / Minimarket / Restoran**:
+   - Ambil angka **TOTAL / GRAND TOTAL / TOTAL BAYAR / TAGIHAN** untuk seluruh bon tersebut (1 angka total per lembar bon, jangan pecah per baris produk).
+   - **DILARANG** mengambil angka Uang Tunai (\`Cash/Tunai\`), Kembalian (\`Change/Kembali\`), PPN terpisah, atau Nomor Seri/Invoice.
+3. **Kuitansi Manual / Bon Tulisan Tangan**:
+   - Baca angka pada kolom \`Rp ...\` (meski dicoret garis pengaman seperti \`// 17.000 //\`) DAN wajib cocokkan dengan teks **terbilang** (misal \`"Tujuh belas ribu rupiah"\` = \`17000\`).
+   - Jika angka agak sulit dibaca namun tulisan terbilang terbaca jelas, prioritaskan nilai yang sesuai dengan terbilang.
+   - Tandai \`isHandwritten: true\`.
+4. **Tanggal**: Konversi tanggal pada tiap bon ke format \`YYYY-MM-DD\` (format Indonesia biasanya DD/MM/YYYY atau DD Bulan YYYY). Jika tidak terbaca, isi \`""\`.
+5. **Nominal**: Isi angka bulat Rupiah (contoh: \`7500\`, \`5500\`, \`17000\`). Jika lembar bon benar-benar tidak terbaca nominalnya, jangan mengarang angka.
+6. **Confidence**: Berikan skor kejujuran 0–100 (turunkan di bawah 70 jika buram, terpotong, atau angka ragu).`;
+
+    let ai: GoogleGenAI;
+    try {
+      ai = getGenAI();
+    } catch (initErr: any) {
+      console.warn('[verify-non-bbm-receipt] Gemini client unavailable:', initErr?.message || initErr);
+      return res.json({
+        success: false,
+        skipped: true,
+        nonBbmVerified: '',
+        reason: 'Layanan AI server belum terkonfigurasi.',
+      });
+    }
+
+    const PRIMARY_MODELS = ['gemini-3.1-flash-lite-preview'];
+    const FALLBACK_MODELS = ['gemini-3-flash-preview'];
+
+    const runExtractionModel = async (modelName: string) => {
+      const isFlashReasoningModel = modelName === 'gemini-3-flash-preview';
+      const response = await ai.models.generateContent({
+        model: modelName,
+        contents: {
+          parts: [
+            {
+              inlineData: {
+                data: base64Data,
+                mimeType: mimeType || 'image/jpeg',
+              },
+            },
+            { text: prompt },
+          ],
+        },
+        config: {
+          responseMimeType: 'application/json',
+          responseSchema: NON_BBM_RECEIPT_EXTRACTION_SCHEMA,
+          abortSignal: AbortSignal.timeout(isFlashReasoningModel ? 35000 : 25000),
+          ...(isFlashReasoningModel
+            ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+            : {}),
+        },
+      });
+
+      const rawText = response?.text || '';
+      if (!rawText) {
+        throw new Error(`Model ${modelName} returned empty text.`);
+      }
+      const parsed = JSON.parse(rawText);
+      return sanitizeExtractedNonBbmReceiptData(parsed);
+    };
+
+    const runCascade = async (models: string[]) => {
+      let lastErr: any = null;
+      for (const m of models) {
+        if (isGeminiModelInCooldown(m)) {
+          lastErr = new Error(`Model ${m} sedang cooldown kuota (429).`);
+          continue;
+        }
+        try {
+          const extracted = await runExtractionModel(m);
+          return { extracted, modelName: m };
+        } catch (err: any) {
+          lastErr = err;
+          const errStr = String(err?.message || err);
+          const errLower = errStr.toLowerCase();
+          console.warn(`[verify-non-bbm-receipt] Model ${m} failed:`, errStr.slice(0, 180));
+          if (isGeminiQuotaError(err)) {
+            markGeminiModelCooldown(m, err);
+          } else if (
+            String(err?.status || '') === '404' ||
+            errStr.includes('404') ||
+            errStr.includes('NOT_FOUND') ||
+            errLower.includes('no longer available')
+          ) {
+            markGeminiModelCooldown(m, err, 24 * 60 * 60 * 1000);
+          } else if (
+            errStr.includes('503') ||
+            errStr.includes('UNAVAILABLE') ||
+            errLower.includes('high demand')
+          ) {
+            markGeminiModelCooldown(m, err, 3 * 60 * 1000);
+          } else if (
+            errStr.includes('ECONNRESET') ||
+            errStr.includes('UND_ERR_SOCKET') ||
+            errStr.includes('fetch failed') ||
+            errStr.includes('ETIMEDOUT') ||
+            errStr.includes('socket')
+          ) {
+            ai = getGenAI(true);
+          }
+        }
+      }
+      throw lastErr || new Error('All models in cascade failed.');
+    };
+
+    let finalExtracted = null;
+    let finalEvaluation = null;
+    let modelUsed = PRIMARY_MODELS[0];
+    let escalated = false;
+
+    // Stage 1: Primary high-quota model (gemini-3.1-flash-lite-preview)
+    try {
+      const primaryRes = await runCascade(PRIMARY_MODELS);
+      finalExtracted = primaryRes.extracted;
+      finalEvaluation = evaluateNonBbmReceiptVerification(primaryRes.extracted, parsedNominalInput);
+      modelUsed = primaryRes.modelName;
+
+      // Option 3 (Quota-Efficient Super-Selective Escalation):
+      // Escalate to gemini-3-flash-preview ONLY when:
+      // - nominalInput > 0 AND Stage 1 total mismatches nominalInput (or receipt unreadable / 0 items), OR
+      // - nominalInput === 0 (lab test) AND Stage 1 failed to read receipt or low confidence (< 70).
+      // If Stage 1 already matches nominalInput, STOP immediately to save Flash quota!
+      const canEscalate = FALLBACK_MODELS.some((m) => !isGeminiModelInCooldown(m));
+      const shouldEscalate =
+        parsedNominalInput > 0
+          ? !finalEvaluation.isMatched
+          : !finalExtracted.isReceiptReadable ||
+            finalExtracted.items.length === 0 ||
+            finalExtracted.confidence < 70;
+
+      if (canEscalate && shouldEscalate) {
+        try {
+          const fallbackRes = await runCascade(FALLBACK_MODELS);
+          const fbExt = fallbackRes.extracted;
+          const fbEval = evaluateNonBbmReceiptVerification(fbExt, parsedNominalInput);
+          escalated = true;
+
+          const shouldAdoptFallback =
+            (parsedNominalInput > 0 && fbEval.isMatched) ||
+            (finalExtracted.items.length === 0 && fbExt.items.length > 0) ||
+            (fbExt.items.length > 0 && fbExt.confidence >= finalExtracted.confidence);
+
+          if (shouldAdoptFallback) {
+            finalExtracted = fbExt;
+            finalEvaluation = fbEval;
+            modelUsed = fallbackRes.modelName;
+          }
+        } catch (escalateErr: any) {
+          // Graceful fallback: keep Stage 1 result with zero error if Flash is busy/quota-exhausted
+          console.warn(
+            `[verify-non-bbm-receipt] Selective Stage 2 escalation skipped (keeping Stage 1 Lite result):`,
+            String(escalateErr?.message || escalateErr).slice(0, 180)
+          );
+        }
+      }
+    } catch (primaryErr: any) {
+      console.warn(
+        `[verify-non-bbm-receipt] Primary model failed, trying fallback cascade:`,
+        String(primaryErr?.message || primaryErr).slice(0, 180)
+      );
+      try {
+        ai = getGenAI(true);
+        const fallbackRes = await runCascade(FALLBACK_MODELS);
+        finalExtracted = fallbackRes.extracted;
+        finalEvaluation = evaluateNonBbmReceiptVerification(fallbackRes.extracted, parsedNominalInput);
+        modelUsed = fallbackRes.modelName;
+        escalated = true;
+      } catch (fallbackErr: any) {
+        console.warn(
+          `[verify-non-bbm-receipt] All primary & fallback models failed (non-blocking):`,
+          String(fallbackErr?.message || fallbackErr).slice(0, 180)
+        );
+        return res.json({
+          success: false,
+          skipped: true,
+          nonBbmVerified: '',
+          reason: 'Layanan AI sedang sibuk sementara.',
+        });
+      }
+    }
+
+    if (!finalEvaluation || !finalExtracted) {
+      return res.json({
+        success: false,
+        skipped: true,
+        nonBbmVerified: '',
+        reason: 'Layanan AI sedang sibuk sementara.',
+      });
+    }
+
+    const detailJson = serializeNonBbmDetail({
+      totalNota: finalEvaluation.totalNota,
+      nominalInput: finalEvaluation.nominalInput,
+      selisih: finalEvaluation.selisih,
+      receiptCount: finalEvaluation.receiptCount,
+      hasHandwritten: finalEvaluation.hasHandwritten,
+      items: finalEvaluation.items,
+      modelUsed,
+      escalated,
+      confidence: finalExtracted.confidence,
+      summary: finalEvaluation.summary,
+      checkedAt: new Date().toISOString(),
+    });
+
+    let persistedToSheet = false;
+    if (persistToSheet && itemId && finalEvaluation.nonBbmVerified) {
+      persistedToSheet = await updateLaporanNonBbmVerifiedOnServer({
+        spreadsheetId,
+        itemId: String(itemId),
+        nonBbmVerified: finalEvaluation.nonBbmVerified,
+        nonBbmDetail: detailJson,
+        googleAccessToken,
+      });
+    }
+
+    return res.json({
+      success: true,
+      nonBbmVerified: finalEvaluation.nonBbmVerified,
+      nonBbmDetail: detailJson,
+      persistedToSheet,
+      modelUsed,
+      escalated,
+      extracted: finalExtracted,
+      evaluation: finalEvaluation,
+    });
+  } catch (error: any) {
+    console.warn('[verify-non-bbm-receipt] Unexpected error (non-blocking):', error?.message || error);
+    return res.json({
+      success: false,
+      skipped: true,
+      nonBbmVerified: '',
+      reason: 'Pemeriksaan otomatis nota Non-BBM dilewati.',
+    });
+  }
+};
+
+expressApp.post('/api/ai/verify-non-bbm-receipt', handleVerifyNonBbmReceipt);
+expressApp.post('/ai/verify-non-bbm-receipt', handleVerifyNonBbmReceipt);
 
 // Catch-all JSON 404 for unknown /api/* routes so they never fall through to Vite/SPA index.html (Status 200 HTML)
 expressApp.use('/api', (req, res) => {

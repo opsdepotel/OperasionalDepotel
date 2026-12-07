@@ -16,6 +16,7 @@ import { sanitizePlatNomor, buildKnownPlatIndex, KnownPlatRecord } from '../lib/
 import { PlatNomorSmartInput } from './PlatNomorSmartInput';
 import { BbmVehicleType } from '../lib/bbmReceiptVerificationLogic';
 import { triggerPostSaveBbmVerification } from '../lib/bbmReceiptVerifier';
+import { triggerPostSaveNonBbmVerification } from '../lib/nonBbmReceiptVerifier';
 import { OfflineUsageItem } from '../lib/offlineReportStorage';
 import {
   Plus, Calendar, Coins, FileText, UploadCloud, AlertCircle, CheckCircle2,
@@ -91,6 +92,12 @@ interface UsageReportFormProps {
     persistedToSheet: boolean,
     noTransaksiBBM?: string
   ) => void;
+  onPostSaveNonBbmVerified?: (
+    item: UsageReportItem,
+    nonBbmVerified: string,
+    persistedToSheet: boolean,
+    nonBbmDetail?: string
+  ) => void;
 }
 
 export const UsageReportForm: React.FC<UsageReportFormProps> = ({
@@ -117,7 +124,8 @@ export const UsageReportForm: React.FC<UsageReportFormProps> = ({
   onRefreshOfflineQueues,
   onSyncOffline,
   isSyncingOffline = false,
-  onPostSaveBbmVerified
+  onPostSaveBbmVerified,
+  onPostSaveNonBbmVerified
 }) => {
   const isUserRole = role === Role.USER;
   const normalizedUserSubDivisi = (userProfile?.subDivisi || '').trim().toUpperCase();
@@ -622,11 +630,41 @@ export const UsageReportForm: React.FC<UsageReportFormProps> = ({
         }
       }
 
+      const reqIdUpper = (request.id || '').trim().toUpperCase();
+      const reqSiteUpper = (request.siteId || '').trim().toUpperCase();
+      const isExcludedNonBbmReq =
+        reqSiteUpper === 'ADJUSTMENT' ||
+        reqIdUpper.startsWith('BBMDS') ||
+        reqIdUpper.startsWith('BBM_DURENSAWIT') ||
+        reqIdUpper.startsWith('TFDS') ||
+        reqSiteUpper === 'OPT-DUREN SAWIT' ||
+        reqSiteUpper === 'BBM DUREN SAWIT';
+
+      let needsNonBbmPostSaveVerification = false;
+      const existingNonBbmStatus = String(
+        editingItem?.bbmVerified || editingItem?.nonBbmVerified || ''
+      ).trim();
+      if (!isBBM && !isExcludedNonBbmReq) {
+        if (!editingItem || isRejectedItemResubmitByUser || Boolean(selectedFile)) {
+          needsNonBbmPostSaveVerification = Boolean(finalBuktiFileId || finalBuktiUrl || selectedFile);
+        } else {
+          const nonBbmFieldsChanged =
+            editingItem.nominal !== amount ||
+            Boolean(editingItem.isBBM) ||
+            !existingNonBbmStatus;
+          if (nonBbmFieldsChanged && (finalBuktiFileId || finalBuktiUrl)) {
+            needsNonBbmPostSaveVerification = true;
+          }
+        }
+      }
+
       const fileSnapshotForPostSave = selectedFile;
       let savedItemForPostSave: UsageReportItem;
 
       setSavingStep('Menyimpan item ke database...');
       if (editingItem) {
+        const preservedNonBbmStatus =
+          isBBM || needsNonBbmPostSaveVerification ? '' : existingNonBbmStatus;
         // Update existing item
         const updated: UsageReportItem = {
           ...editingItem,
@@ -644,11 +682,16 @@ export const UsageReportForm: React.FC<UsageReportFormProps> = ({
           isBBM,
           platNomorKendaraan: cleanedPlatNomor,
           isGenset: resolvedIsGenset,
-          bbmVerified: isBBM ? finalBbmVerified : '',
+          bbmVerified: isBBM ? finalBbmVerified : preservedNonBbmStatus,
           noTransaksiBBM:
             !isBBM || isRejectedItemResubmitByUser || Boolean(selectedFile) || needsPostSaveVerification
               ? ''
-              : editingItem.noTransaksiBBM || ''
+              : editingItem.noTransaksiBBM || '',
+          nonBbmVerified: preservedNonBbmStatus,
+          nonBbmDetail:
+            isBBM || needsNonBbmPostSaveVerification
+              ? ''
+              : editingItem.nonBbmDetail || ''
         };
         savedItemForPostSave = updated;
         await onUpdateItem(updated);
@@ -672,7 +715,9 @@ export const UsageReportForm: React.FC<UsageReportFormProps> = ({
           platNomorKendaraan: cleanedPlatNomor,
           isGenset: resolvedIsGenset,
           bbmVerified: '',
-          noTransaksiBBM: ''
+          noTransaksiBBM: '',
+          nonBbmVerified: '',
+          nonBbmDetail: ''
         };
         savedItemForPostSave = newItem;
         await onAddItem(newItem);
@@ -689,6 +734,21 @@ export const UsageReportForm: React.FC<UsageReportFormProps> = ({
           ...currentEvalInput,
           onVerified: (verifiedStatus, persistedToSheet, noTransaksiBBM) => {
             onPostSaveBbmVerified?.(savedItemForPostSave, verifiedStatus, persistedToSheet, noTransaksiBBM);
+          },
+        });
+      } else if (!isBBM && needsNonBbmPostSaveVerification) {
+        triggerPostSaveNonBbmVerification({
+          itemId: savedItemForPostSave.id,
+          spreadsheetId: SPREADSHEET_ID,
+          file: fileSnapshotForPostSave,
+          fileId: finalBuktiFileId || undefined,
+          imageUrl: finalBuktiUrl || undefined,
+          googleAccessToken: googleToken || undefined,
+          nominalInput: amount,
+          tanggalInput: tanggal,
+          keteranganInput: keterangan.trim(),
+          onVerified: (verifiedStatus, persistedToSheet, nonBbmDetail) => {
+            onPostSaveNonBbmVerified?.(savedItemForPostSave, verifiedStatus, persistedToSheet, nonBbmDetail);
           },
         });
       }

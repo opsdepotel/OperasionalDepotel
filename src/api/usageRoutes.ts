@@ -22,7 +22,12 @@ export function invalidateUsageCache(): void {
 
 export function updateUsageCacheItemInPlace(
   itemId: string,
-  updates: { bbmVerified?: string; noTransaksiBBM?: string }
+  updates: {
+    bbmVerified?: string;
+    noTransaksiBBM?: string;
+    nonBbmVerified?: string;
+    nonBbmDetail?: string;
+  }
 ): void {
   if (!cache || !itemId) return;
   const targetIdUpper = itemId.trim().toUpperCase();
@@ -35,6 +40,12 @@ export function updateUsageCacheItemInPlace(
       }
       if (updates.noTransaksiBBM !== undefined && updates.noTransaksiBBM !== '') {
         item.noTransaksiBBM = updates.noTransaksiBBM;
+      }
+      if (updates.nonBbmVerified !== undefined) {
+        item.nonBbmVerified = updates.nonBbmVerified;
+      }
+      if (updates.nonBbmDetail !== undefined) {
+        item.nonBbmDetail = updates.nonBbmDetail;
       }
     }
   }
@@ -171,6 +182,12 @@ function mapRowToUsageItem(row: any[], colMap: Map<string, number>): UsageReport
   const noTransaksiBBM = String(
     getColCell(row, colMap, ['notransaksibbm', 'notransaksi', 'nomortransaksibbm'], -1) || ''
   ).trim();
+  const nonBbmVerified = String(
+    getColCell(row, colMap, ['nonbbmverified', 'verifikasinonbbm'], -1) || ''
+  ).trim();
+  const nonBbmDetail = String(
+    getColCell(row, colMap, ['nonbbmdetail', 'detailnonbbm'], -1) || ''
+  ).trim();
 
   const updatedAt = String(getColCell(row, colMap, ['updatedat'], 11) || '').trim();
   const timestamp = String(getColCell(row, colMap, ['timestamp', 'createdat'], 12) || updatedAt).trim();
@@ -193,7 +210,9 @@ function mapRowToUsageItem(row: any[], colMap: Map<string, number>): UsageReport
     platNomorKendaraan,
     isGenset,
     bbmVerified,
-    noTransaksiBBM
+    noTransaksiBBM,
+    nonBbmVerified,
+    nonBbmDetail
   };
 }
 
@@ -270,15 +289,16 @@ usageRouter.get('/', requireFirebaseAuth, async (req, res) => {
     const targetPlatRaw = typeof req.query.plat === 'string' ? req.query.plat.trim() : '';
     const targetPlat = targetPlatRaw.toUpperCase().replace(/[^A-Z0-9]/g, '');
     const allBbm = String(req.query.allBbm || '').trim().toLowerCase() === 'true';
+    const allNonBbm = String(req.query.allNonBbm || '').trim().toLowerCase() === 'true';
     const excludeGenset = String(req.query.excludeGenset || '').trim().toLowerCase() === 'true';
     const rawIsGensetParam = typeof req.query.isGenset === 'string' ? req.query.isGenset.trim().toLowerCase() : '';
     const filterIsGenset: boolean | undefined =
       rawIsGensetParam === 'true' ? true : rawIsGensetParam === 'false' ? false : undefined;
 
-    if (!targetUid && !targetPlat && !allBbm) {
+    if (!targetUid && !targetPlat && !allBbm && !allNonBbm) {
       return res.status(400).json({
         success: false,
-        error: 'Parameter "uid", "plat", atau "allBbm=true" diperlukan untuk pemuatan on-demand.'
+        error: 'Parameter "uid", "plat", "allBbm=true", atau "allNonBbm=true" diperlukan untuk pemuatan on-demand.'
       });
     }
 
@@ -289,6 +309,16 @@ usageRouter.get('/', requireFirebaseAuth, async (req, res) => {
     }
 
     const usageCache = await getOrRefreshUsageCache(spreadsheetId, forceRefresh);
+
+    if (allNonBbm) {
+      const nonBbmRecords = usageCache.all.filter(item => !item.isBBM);
+      return res.json({
+        success: true,
+        allNonBbm: true,
+        count: nonBbmRecords.length,
+        data: nonBbmRecords
+      });
+    }
 
     if (allBbm) {
       const bbmRecords = usageCache.all.filter(item => {
