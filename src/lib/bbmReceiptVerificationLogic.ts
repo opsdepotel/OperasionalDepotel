@@ -373,8 +373,12 @@ export function evaluateBbmReceiptVerification(
     };
   }
 
-  // Completely unreadable image / not a fuel receipt
-  if (!extracted.isReceiptReadable || (nominalNota === null && !tanggalNota)) {
+  // Completely unreadable image / not a fuel receipt:
+  // Only return "Nota tidak terbaca" when neither a valid nominal (> 0) nor a date was extracted.
+  // If at least one core field was read (even if faded header/footer caused isReceiptReadable=false),
+  // proceed to per-field evaluation so readable receipts are not falsely marked unreadable.
+  const hasReadableCoreField = (nominalNota !== null && nominalNota > 0) || Boolean(tanggalNota);
+  if (!hasReadableCoreField) {
     return {
       bbmVerified: 'Nota tidak terbaca',
       isVerified: false,

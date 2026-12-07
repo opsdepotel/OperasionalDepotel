@@ -256,8 +256,13 @@ function detectValidImageMimeFromBuffer(buffer: Buffer, headerContentType?: stri
 
 async function fetchImageAsBase64(
   urlOrFileId: string,
-  googleAccessToken?: string
+  googleAccessToken?: string,
+  options?: { preferHighRes?: boolean }
 ): Promise<{ base64: string; mimeType: string }> {
+  const preferHighRes = Boolean(options?.preferHighRes);
+  const thumbDim = preferHighRes ? 2048 : 1280;
+  const MAX_DIRECT_MEDIA_BYTES = 10 * 1024 * 1024; // 10 MB cap for original binary downloads
+
   let fileId = urlOrFileId;
   if (urlOrFileId.startsWith('http://') || urlOrFileId.startsWith('https://')) {
     const match = urlOrFileId.match(/\/file\/d\/([a-zA-Z0-9_-]+)/) ||
@@ -287,8 +292,7 @@ async function fetchImageAsBase64(
   }
 
   if (fileId && !fileId.includes('/') && effectiveDriveToken) {
-    try {
-      // 1a. Try thumbnail link for smaller payload & fast AI processing
+    const tryDriveThumb = async (): Promise<{ base64: string; mimeType: string } | null> => {
       const metaRes = await fetch(`https://www.googleapis.com/drive/v3/files/${fileId}?fields=thumbnailLink`, {
         headers: {
           Authorization: `Bearer ${effectiveDriveToken}`,
@@ -298,12 +302,12 @@ async function fetchImageAsBase64(
       if (metaRes.ok) {
         const metaData = await metaRes.json().catch(() => null);
         if (metaData?.thumbnailLink) {
-          const thumbUrl = metaData.thumbnailLink.replace(/=s\d+/, '=s1280');
+          const thumbUrl = metaData.thumbnailLink.replace(/=s\d+/, `=s${thumbDim}`);
           const thumbRes = await fetch(thumbUrl, {
             headers: {
               Authorization: `Bearer ${effectiveDriveToken}`,
             },
-            signal: AbortSignal.timeout(6000),
+            signal: AbortSignal.timeout(8000),
           });
           if (thumbRes.ok) {
             const contentType = (thumbRes.headers.get('content-type') || '').toLowerCase();
@@ -319,26 +323,38 @@ async function fetchImageAsBase64(
           }
         }
       }
+      return null;
+    };
 
-      // 1b. Fallback to full binary media
+    const tryDriveMedia = async (): Promise<{ base64: string; mimeType: string } | null> => {
       const driveRes = await fetch(`https://www.googleapis.com/drive/v3/files/${fileId}?alt=media`, {
         headers: {
           Authorization: `Bearer ${effectiveDriveToken}`,
         },
-        signal: AbortSignal.timeout(8000),
+        signal: AbortSignal.timeout(10000),
       });
       if (driveRes.ok) {
         const contentType = (driveRes.headers.get('content-type') || '').toLowerCase();
         const arrayBuffer = await driveRes.arrayBuffer();
         const buffer = Buffer.from(arrayBuffer);
         const validMime = detectValidImageMimeFromBuffer(buffer, contentType);
-        if (validMime && buffer.length > 200) {
+        if (validMime && buffer.length > 200 && buffer.length <= MAX_DIRECT_MEDIA_BYTES) {
           return {
             base64: buffer.toString('base64'),
             mimeType: validMime,
           };
         }
       }
+      return null;
+    };
+
+    try {
+      // When preferHighRes is enabled (e.g. narrow vertical SPBU thermal receipts), try original un-downscaled binary first
+      const firstResult = preferHighRes ? await tryDriveMedia() : await tryDriveThumb();
+      if (firstResult) return firstResult;
+
+      const secondResult = preferHighRes ? await tryDriveThumb() : await tryDriveMedia();
+      if (secondResult) return secondResult;
     } catch (tokenErr) {
       console.warn('Drive API token fetch on server failed:', tokenErr);
     }
@@ -346,11 +362,19 @@ async function fetchImageAsBase64(
 
   const candidateUrls: string[] = [];
   if (fileId && !fileId.includes('/')) {
-    candidateUrls.push(
-      `https://lh3.googleusercontent.com/d/${fileId}=w1280`,
-      `https://drive.google.com/thumbnail?sz=w1280&id=${fileId}`,
-      `https://drive.google.com/uc?export=download&id=${fileId}&confirm=t`
-    );
+    if (preferHighRes) {
+      candidateUrls.push(
+        `https://lh3.googleusercontent.com/d/${fileId}=w${thumbDim}`,
+        `https://drive.google.com/uc?export=download&id=${fileId}&confirm=t`,
+        `https://drive.google.com/thumbnail?sz=w${thumbDim}&id=${fileId}`
+      );
+    } else {
+      candidateUrls.push(
+        `https://lh3.googleusercontent.com/d/${fileId}=w${thumbDim}`,
+        `https://drive.google.com/thumbnail?sz=w${thumbDim}&id=${fileId}`,
+        `https://drive.google.com/uc?export=download&id=${fileId}&confirm=t`
+      );
+    }
   }
   if (urlOrFileId.startsWith('http://') || urlOrFileId.startsWith('https://')) {
     if (!candidateUrls.includes(urlOrFileId)) {
@@ -370,7 +394,7 @@ async function fetchImageAsBase64(
             'Accept': 'image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8',
           },
           redirect: 'follow',
-          signal: AbortSignal.timeout(8000),
+          signal: AbortSignal.timeout(9000),
         });
         if (res.ok) {
           const contentType = (res.headers.get('content-type') || '').toLowerCase();
@@ -378,7 +402,7 @@ async function fetchImageAsBase64(
             const arrayBuffer = await res.arrayBuffer();
             const buffer = Buffer.from(arrayBuffer);
             const validMime = detectValidImageMimeFromBuffer(buffer, contentType);
-            if (validMime && buffer.length > 200) {
+            if (validMime && buffer.length > 200 && buffer.length <= MAX_DIRECT_MEDIA_BYTES) {
               return {
                 base64: buffer.toString('base64'),
                 mimeType: validMime,
@@ -395,55 +419,66 @@ async function fetchImageAsBase64(
     }
   }
 
-  // If public thumbnail URLs failed, try downloading via Service Account (lightweight thumbnailLink first, then alt=media)
+  // If public thumbnail URLs failed, try downloading via Service Account
   if (fileId && !fileId.includes('/')) {
     try {
       const auth = getServiceAccountAuth();
       if (auth) {
         const drive = google.drive({ version: 'v3', auth });
 
-        // Try lightweight thumbnailLink first to avoid multi-MB payloads that trigger ECONNRESET
-        try {
-          const metaRes = await drive.files.get({ fileId, fields: 'thumbnailLink' });
-          const rawThumb = metaRes.data?.thumbnailLink;
-          if (rawThumb) {
-            const thumbUrl = rawThumb.replace(/=s\d+/, '=s1280');
-            const saAccessToken = (await auth.getAccessToken())?.token;
-            const thumbRes = await fetch(thumbUrl, {
-              headers: saAccessToken ? { Authorization: `Bearer ${saAccessToken}` } : undefined,
-              signal: AbortSignal.timeout(8000),
-            });
-            if (thumbRes.ok) {
-              const contentType = (thumbRes.headers.get('content-type') || '').toLowerCase();
-              const arrayBuffer = await thumbRes.arrayBuffer();
-              const buffer = Buffer.from(arrayBuffer);
-              const validMime = detectValidImageMimeFromBuffer(buffer, contentType);
-              if (validMime && buffer.length > 200) {
-                return {
-                  base64: buffer.toString('base64'),
-                  mimeType: validMime,
-                };
+        const trySaThumb = async (): Promise<{ base64: string; mimeType: string } | null> => {
+          try {
+            const metaRes = await drive.files.get({ fileId, fields: 'thumbnailLink' });
+            const rawThumb = metaRes.data?.thumbnailLink;
+            if (rawThumb) {
+              const thumbUrl = rawThumb.replace(/=s\d+/, `=s${thumbDim}`);
+              const saAccessToken = (await auth.getAccessToken())?.token;
+              const thumbRes = await fetch(thumbUrl, {
+                headers: saAccessToken ? { Authorization: `Bearer ${saAccessToken}` } : undefined,
+                signal: AbortSignal.timeout(8000),
+              });
+              if (thumbRes.ok) {
+                const contentType = (thumbRes.headers.get('content-type') || '').toLowerCase();
+                const arrayBuffer = await thumbRes.arrayBuffer();
+                const buffer = Buffer.from(arrayBuffer);
+                const validMime = detectValidImageMimeFromBuffer(buffer, contentType);
+                if (validMime && buffer.length > 200) {
+                  return {
+                    base64: buffer.toString('base64'),
+                    mimeType: validMime,
+                  };
+                }
               }
             }
+          } catch (saThumbErr) {
+            console.warn('Service Account thumbnail fetch failed:', saThumbErr);
           }
-        } catch (saThumbErr) {
-          console.warn('Service Account thumbnail fetch failed, falling back to alt=media:', saThumbErr);
-        }
+          return null;
+        };
 
-        const res = await drive.files.get(
-          { fileId, alt: 'media' },
-          { responseType: 'arraybuffer' }
-        );
-        if (res.data) {
-          const buffer = Buffer.from(res.data as ArrayBuffer);
-          const validMime = detectValidImageMimeFromBuffer(buffer, res.headers['content-type'] as string);
-          if (validMime && buffer.length > 200) {
-            return {
-              base64: buffer.toString('base64'),
-              mimeType: validMime,
-            };
+        const trySaMedia = async (): Promise<{ base64: string; mimeType: string } | null> => {
+          const res = await drive.files.get(
+            { fileId, alt: 'media' },
+            { responseType: 'arraybuffer' }
+          );
+          if (res.data) {
+            const buffer = Buffer.from(res.data as ArrayBuffer);
+            const validMime = detectValidImageMimeFromBuffer(buffer, res.headers['content-type'] as string);
+            if (validMime && buffer.length > 200 && buffer.length <= MAX_DIRECT_MEDIA_BYTES) {
+              return {
+                base64: buffer.toString('base64'),
+                mimeType: validMime,
+              };
+            }
           }
-        }
+          return null;
+        };
+
+        const firstSa = preferHighRes ? await trySaMedia() : await trySaThumb();
+        if (firstSa) return firstSa;
+
+        const secondSa = preferHighRes ? await trySaThumb() : await trySaMedia();
+        if (secondSa) return secondSa;
       }
     } catch (saErr) {
       console.warn('Service Account direct file download failed:', saErr);
@@ -1753,7 +1788,9 @@ const handleVerifyBbmReceipt = async (req: express.Request, res: express.Respons
       }
     } else {
       try {
-        const fetched = await fetchImageAsBase64(imageUrl || fileId, googleAccessToken);
+        const fetched = await fetchImageAsBase64(imageUrl || fileId, googleAccessToken, {
+          preferHighRes: true,
+        });
         base64Data = fetched.base64;
         mimeType = fetched.mimeType;
       } catch (fetchErr: any) {
@@ -1910,46 +1947,61 @@ Pedoman penting pembacaan struk SPBU Indonesia:
     let modelUsed = PRIMARY_MODELS[0];
     let escalated = false;
 
-    // Stage 1: Primary high-quota model (gemini-3.1-flash-lite-preview), escalate to gemini-2.5-flash on error OR when noTransaksiNota is empty
+    // Stage 1: Primary high-quota model (gemini-3.1-flash-lite-preview), escalate to gemini-3-flash-preview on error, unreadable receipt, missing core fields, or low confidence
     try {
       const primaryRes = await runCascade(PRIMARY_MODELS);
       finalExtracted = primaryRes.extracted;
       finalEvaluation = evaluateBbmReceiptVerification(primaryRes.extracted, verificationInput);
       modelUsed = primaryRes.modelName;
 
-      // Stage 2 (Conditional Escalation): If receipt is a readable machine-printed SPBU receipt
-      // but noTransaksiNota is still empty, escalate to gemini-2.5-flash (only if not in 429 cooldown)
+      // Stage 2 (Conditional Escalation): Escalate to gemini-3-flash-preview (only if not in cooldown)
+      // whenever Stage 1 returns unreadable receipt, missing nominal/date/transaction ID, or low confidence.
       const canEscalate = FALLBACK_MODELS.some((m) => !isGeminiModelInCooldown(m));
-      if (
-        canEscalate &&
-        finalExtracted.isReceiptReadable &&
-        !finalExtracted.isNonStandardHandwritten &&
-        !finalExtracted.noTransaksiNota
-      ) {
+      const shouldEscalate =
+        !finalExtracted.isReceiptReadable ||
+        finalExtracted.nominalNota === null ||
+        finalExtracted.nominalNota <= 0 ||
+        !finalExtracted.tanggalNota ||
+        finalExtracted.confidence < 75 ||
+        (!finalExtracted.isNonStandardHandwritten && !finalExtracted.noTransaksiNota) ||
+        (finalExtracted.isNonStandardHandwritten && finalExtracted.confidence < 85);
+
+      if (canEscalate && shouldEscalate) {
         try {
           const fallbackRes = await runCascade(FALLBACK_MODELS);
           const fbExt = fallbackRes.extracted;
-          if (fbExt.isReceiptReadable && fbExt.noTransaksiNota) {
+          const fbRecoveredSomething =
+            fbExt.isReceiptReadable ||
+            (fbExt.nominalNota !== null && fbExt.nominalNota > 0) ||
+            Boolean(fbExt.tanggalNota) ||
+            Boolean(fbExt.noTransaksiNota) ||
+            fbExt.isNonStandardHandwritten;
+
+          if (fbRecoveredSomething) {
             finalExtracted = {
               ...finalExtracted,
               ...fbExt,
-              nominalNota: fbExt.nominalNota || finalExtracted.nominalNota,
+              isReceiptReadable: fbExt.isReceiptReadable || finalExtracted.isReceiptReadable,
+              nominalNota:
+                fbExt.nominalNota !== null && fbExt.nominalNota > 0
+                  ? fbExt.nominalNota
+                  : finalExtracted.nominalNota,
               tanggalNota: fbExt.tanggalNota || finalExtracted.tanggalNota,
               platNomorNota: fbExt.platNomorNota || finalExtracted.platNomorNota,
               jenisBbm: fbExt.jenisBbm || finalExtracted.jenisBbm,
               kodeSpbu: fbExt.kodeSpbu || finalExtracted.kodeSpbu,
-              noTransaksiNota: fbExt.noTransaksiNota,
+              noTransaksiNota: fbExt.noTransaksiNota || finalExtracted.noTransaksiNota,
+              confidence: Math.max(fbExt.confidence || 0, finalExtracted.confidence || 0),
             };
             finalEvaluation = evaluateBbmReceiptVerification(finalExtracted, verificationInput);
             modelUsed = fallbackRes.modelName;
             escalated = true;
-          } else if (fbExt.isReceiptReadable) {
-            // Even if noTransaksiNota is genuinely absent on the physical receipt, record that escalation was attempted
+          } else {
             escalated = true;
           }
         } catch (escalateErr: any) {
           console.warn(
-            `[verify-bbm-receipt] Secondary escalation for missing noTransaksiNota skipped (keeping primary result):`,
+            `[verify-bbm-receipt] Stage 2 escalation skipped (keeping primary result):`,
             String(escalateErr?.message || escalateErr).slice(0, 180)
           );
         }

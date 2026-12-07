@@ -14,17 +14,8 @@ import { FormProgressOverlay } from './FormProgressOverlay';
 import { uploadReceiptFile, parseNumericValue, getCachedClosedUsageItems, fetchUsageItemsForUid, SPREADSHEET_ID } from '../lib/googleApi';
 import { sanitizePlatNomor, buildKnownPlatIndex, KnownPlatRecord } from '../lib/platNomorUtils';
 import { PlatNomorSmartInput } from './PlatNomorSmartInput';
-import { BbmVerificationBanner } from './BbmVerificationBanner';
-import {
-  BbmVehicleType,
-  ExtractedBbmReceiptData,
-  evaluateBbmReceiptVerification,
-} from '../lib/bbmReceiptVerificationLogic';
-import {
-  verifyBbmReceiptOnServer,
-  triggerPostSaveBbmVerification,
-  getFileFingerprint,
-} from '../lib/bbmReceiptVerifier';
+import { BbmVehicleType } from '../lib/bbmReceiptVerificationLogic';
+import { triggerPostSaveBbmVerification } from '../lib/bbmReceiptVerifier';
 import { OfflineUsageItem } from '../lib/offlineReportStorage';
 import {
   Plus, Calendar, Coins, FileText, UploadCloud, AlertCircle, CheckCircle2,
@@ -430,18 +421,6 @@ export const UsageReportForm: React.FC<UsageReportFormProps> = ({
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
 
-  // Hybrid AI BBM Receipt Verification states (strictly non-blocking)
-  const [bbmVerifyLoading, setBbmVerifyLoading] = useState(false);
-  const [bbmExtractedCache, setBbmExtractedCache] = useState<{
-    fileKey: string;
-    extracted: ExtractedBbmReceiptData;
-  } | null>(null);
-  const [bbmSkippedReason, setBbmSkippedReason] = useState<string | null>(null);
-  const bbmInFlightRef = useRef<{
-    fileKey: string;
-    promise: Promise<ExtractedBbmReceiptData | null>;
-  } | null>(null);
-
   const knownPlatIndex = useMemo(() => {
     const map = new Map<string, KnownPlatRecord>();
     try {
@@ -469,110 +448,6 @@ export const UsageReportForm: React.FC<UsageReportFormProps> = ({
       return '';
     }
   }, [platNomorKendaraan, knownPlatIndex]);
-
-  const currentFileKey = getFileFingerprint(selectedFile);
-
-  const bbmEvaluation = useMemo(() => {
-    if (!isBBM || !selectedFile || !bbmExtractedCache || bbmExtractedCache.fileKey !== currentFileKey) {
-      return null;
-    }
-    const resolvedLocalIsGenset: boolean | undefined = isMbpUser
-      ? (bbmMbpType === 'GENSET' ? true : bbmMbpType === 'PICKUP' ? false : undefined)
-      : editingItem?.isGenset;
-    return evaluateBbmReceiptVerification(bbmExtractedCache.extracted, {
-      nominalInput: parseNumericValue(nominal),
-      tanggalInput: tanggal,
-      platNomorInput: sanitizePlatNomor(platNomorKendaraan),
-      vehicleType: resolvedBbmVehicleType,
-      isGenset: resolvedLocalIsGenset,
-      isMbpUser,
-    });
-  }, [
-    isBBM,
-    selectedFile,
-    bbmExtractedCache,
-    currentFileKey,
-    nominal,
-    tanggal,
-    platNomorKendaraan,
-    resolvedBbmVehicleType,
-    isMbpUser,
-    bbmMbpType,
-    editingItem?.isGenset,
-  ]);
-
-  // Auto-run Hybrid AI verification once per selected image file when Pengisian BBM is checked
-  useEffect(() => {
-    if (!isFormOpen || !isBBM || !selectedFile) {
-      setBbmVerifyLoading(false);
-      setBbmSkippedReason(null);
-      return;
-    }
-    if (selectedFile.type && !selectedFile.type.startsWith('image/')) {
-      setBbmVerifyLoading(false);
-      setBbmSkippedReason('Format non-gambar');
-      return;
-    }
-
-    const fileKey = getFileFingerprint(selectedFile);
-    if (bbmExtractedCache && bbmExtractedCache.fileKey === fileKey) {
-      setBbmVerifyLoading(false);
-      setBbmSkippedReason(null);
-      return;
-    }
-
-    let cancelled = false;
-    const controller = new AbortController();
-
-    const timer = setTimeout(() => {
-      if (cancelled) return;
-      setBbmVerifyLoading(true);
-      setBbmSkippedReason(null);
-
-      const runPromise: Promise<ExtractedBbmReceiptData | null> = verifyBbmReceiptOnServer(
-        {
-          file: selectedFile,
-          nominalInput: parseNumericValue(nominal),
-          tanggalInput: tanggal,
-          platNomorInput: sanitizePlatNomor(platNomorKendaraan),
-          vehicleType: resolvedBbmVehicleType,
-          isGenset: isMbpUser
-            ? (bbmMbpType === 'GENSET' ? true : bbmMbpType === 'PICKUP' ? false : undefined)
-            : editingItem?.isGenset,
-          isMbpUser,
-        },
-        { timeoutMs: 20000, signal: controller.signal }
-      )
-        .then((res) => {
-          if (!cancelled) {
-            if (res.success && res.extracted) {
-              setBbmExtractedCache({ fileKey, extracted: res.extracted });
-              setBbmSkippedReason(null);
-              return res.extracted;
-            }
-            setBbmSkippedReason(res.reason || null);
-          }
-          return res.success && res.extracted ? res.extracted : null;
-        })
-        .catch(() => null)
-        .finally(() => {
-          if (!cancelled) {
-            setBbmVerifyLoading(false);
-          }
-          if (bbmInFlightRef.current?.fileKey === fileKey) {
-            bbmInFlightRef.current = null;
-          }
-        });
-
-      bbmInFlightRef.current = { fileKey, promise: runPromise };
-    }, 300);
-
-    return () => {
-      cancelled = true;
-      clearTimeout(timer);
-      controller.abort();
-    };
-  }, [isFormOpen, isBBM, selectedFile]);
 
   // Clean up camera stream on unmount
   useEffect(() => {
@@ -704,7 +579,9 @@ export const UsageReportForm: React.FC<UsageReportFormProps> = ({
         ? Boolean(isBBM && bbmMbpType === 'GENSET')
         : editingItem?.isGenset;
 
-      // Resolve BBMVerified result: use instant in-memory cache if already ready, otherwise defer to Post-Save Background AI Verification
+      // Pure Post-Save AI Verification Flow:
+      // Every new or modified IsBBM=TRUE item saves first to Drive & Sheets, then immediately runs
+      // server-side AI verification (including NoTransaksiBBM extraction & duplicate check).
       let finalBbmVerified = '';
       let needsPostSaveVerification = false;
       const currentEvalInput = {
@@ -724,38 +601,24 @@ export const UsageReportForm: React.FC<UsageReportFormProps> = ({
       );
 
       if (isBBM) {
-        try {
-          const fileKey = getFileFingerprint(selectedFile);
-
-          if (isRejectedItemResubmitByUser) {
-            // ROLE USER: Item Laporan Anggaran & Dana Talangan yang Rejected dan di-resubmit oleh User
-            // wajib dikosongkan terlebih dahulu status BBMVerified-nya untuk dicek kembali pada saat submit.
-            finalBbmVerified = '';
-            needsPostSaveVerification = Boolean(finalBuktiFileId || finalBuktiUrl || selectedFile);
-          } else if (selectedFile && bbmExtractedCache && bbmExtractedCache.fileKey === fileKey) {
-            finalBbmVerified = evaluateBbmReceiptVerification(
-              bbmExtractedCache.extracted,
-              currentEvalInput
-            ).bbmVerified;
-          } else if (selectedFile) {
+        if (!editingItem || isRejectedItemResubmitByUser || Boolean(selectedFile)) {
+          finalBbmVerified = '';
+          needsPostSaveVerification = Boolean(finalBuktiFileId || finalBuktiUrl || selectedFile);
+        } else {
+          const fieldsChanged =
+            editingItem.nominal !== amount ||
+            editingItem.tanggalPenggunaan !== tanggal ||
+            sanitizePlatNomor(editingItem.platNomorKendaraan || '') !== cleanedPlatNomor ||
+            editingItem.isGenset !== resolvedIsGenset ||
+            !editingItem.isBBM ||
+            !editingItem.bbmVerified ||
+            !editingItem.noTransaksiBBM;
+          if (fieldsChanged && (finalBuktiFileId || finalBuktiUrl)) {
             finalBbmVerified = '';
             needsPostSaveVerification = true;
-          } else if (editingItem && !selectedFile) {
-            const fieldsChanged =
-              editingItem.nominal !== amount ||
-              editingItem.tanggalPenggunaan !== tanggal ||
-              sanitizePlatNomor(editingItem.platNomorKendaraan || '') !== cleanedPlatNomor ||
-              !editingItem.isBBM ||
-              !editingItem.bbmVerified;
+          } else {
             finalBbmVerified = editingItem.bbmVerified || '';
-            if (fieldsChanged && (finalBuktiFileId || finalBuktiUrl)) {
-              needsPostSaveVerification = true;
-            }
           }
-        } catch (verifyErr) {
-          console.warn('[UsageReportForm] Non-blocking BBM receipt cache check error:', verifyErr);
-          finalBbmVerified = isRejectedItemResubmitByUser ? '' : (editingItem?.bbmVerified || '');
-          needsPostSaveVerification = true;
         }
       }
 
@@ -783,7 +646,7 @@ export const UsageReportForm: React.FC<UsageReportFormProps> = ({
           isGenset: resolvedIsGenset,
           bbmVerified: isBBM ? finalBbmVerified : '',
           noTransaksiBBM:
-            !isBBM || isRejectedItemResubmitByUser || Boolean(selectedFile)
+            !isBBM || isRejectedItemResubmitByUser || Boolean(selectedFile) || needsPostSaveVerification
               ? ''
               : editingItem.noTransaksiBBM || ''
         };
@@ -808,7 +671,7 @@ export const UsageReportForm: React.FC<UsageReportFormProps> = ({
           isBBM,
           platNomorKendaraan: cleanedPlatNomor,
           isGenset: resolvedIsGenset,
-          bbmVerified: isBBM ? finalBbmVerified : '',
+          bbmVerified: '',
           noTransaksiBBM: ''
         };
         savedItemForPostSave = newItem;
@@ -818,6 +681,7 @@ export const UsageReportForm: React.FC<UsageReportFormProps> = ({
       if (isBBM && needsPostSaveVerification) {
         triggerPostSaveBbmVerification({
           itemId: savedItemForPostSave.id,
+          spreadsheetId: SPREADSHEET_ID,
           file: fileSnapshotForPostSave,
           fileId: finalBuktiFileId || undefined,
           imageUrl: finalBuktiUrl || undefined,
@@ -840,9 +704,6 @@ export const UsageReportForm: React.FC<UsageReportFormProps> = ({
       setBbmMbpType(null);
       setPlatNomorKendaraan('');
       setSelectedFile(null);
-      setBbmExtractedCache(null);
-      setBbmSkippedReason(null);
-      setBbmVerifyLoading(false);
       if (fileInputRef.current) fileInputRef.current.value = '';
       if (cameraInputRef.current) cameraInputRef.current.value = '';
       setIsFormOpen(false);
@@ -883,9 +744,6 @@ export const UsageReportForm: React.FC<UsageReportFormProps> = ({
     );
     setPlatNomorKendaraan(item.isBBM ? sanitizePlatNomor(item.platNomorKendaraan || '') : '');
     setSelectedFile(null);
-    setBbmExtractedCache(null);
-    setBbmSkippedReason(null);
-    setBbmVerifyLoading(false);
     if (fileInputRef.current) fileInputRef.current.value = '';
     if (cameraInputRef.current) cameraInputRef.current.value = '';
     setActionError(null);
@@ -901,9 +759,6 @@ export const UsageReportForm: React.FC<UsageReportFormProps> = ({
     setBbmMbpType(null);
     setPlatNomorKendaraan('');
     setSelectedFile(null);
-    setBbmExtractedCache(null);
-    setBbmSkippedReason(null);
-    setBbmVerifyLoading(false);
     if (fileInputRef.current) fileInputRef.current.value = '';
     if (cameraInputRef.current) cameraInputRef.current.value = '';
     setActionError(null);
@@ -2013,21 +1868,6 @@ export const UsageReportForm: React.FC<UsageReportFormProps> = ({
                     <span>File / Galeri</span>
                   </button>
                 </div>
-
-                {/* Non-blocking Hybrid AI BBM Receipt Verification Status */}
-                {isBBM && selectedFile && (
-                  <div className="pt-1">
-                    <BbmVerificationBanner
-                      isChecking={bbmVerifyLoading}
-                      evaluation={bbmEvaluation}
-                      extracted={bbmExtractedCache?.fileKey === currentFileKey ? bbmExtractedCache.extracted : null}
-                      vehicleType={resolvedBbmVehicleType}
-                      isGenset={isMbpUser ? (bbmMbpType === 'GENSET' ? true : bbmMbpType === 'PICKUP' ? false : undefined) : editingItem?.isGenset}
-                      isMbpUser={isMbpUser}
-                      skippedReason={bbmSkippedReason}
-                    />
-                  </div>
-                )}
               </div>
 
               {/* Submit Action Buttons */}

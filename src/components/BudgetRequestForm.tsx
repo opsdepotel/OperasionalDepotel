@@ -3,21 +3,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useRef, useMemo, useEffect } from 'react';
+import React, { useState, useRef, useMemo } from 'react';
 import { BudgetRequest, RequestStatus, SiteInfo, UsageReportItem, UserProfile, UserActivity, ItemStatus, formatTimestamp, Role } from '../types';
 import { parseNumericValue, generateUniqueUID } from '../lib/googleApi';
-import { sanitizePlatNomor, buildKnownPlatIndex, KnownPlatRecord } from '../lib/platNomorUtils';
+import { sanitizePlatNomor } from '../lib/platNomorUtils';
 import { PlatNomorSmartInput } from './PlatNomorSmartInput';
-import { BbmVerificationBanner } from './BbmVerificationBanner';
-import {
-  BbmVehicleType,
-  ExtractedBbmReceiptData,
-  evaluateBbmReceiptVerification,
-} from '../lib/bbmReceiptVerificationLogic';
-import {
-  verifyBbmReceiptOnServer,
-  getFileFingerprint,
-} from '../lib/bbmReceiptVerifier';
 import { FormProgressOverlay } from './FormProgressOverlay';
 import { checkUserMurniSubmissionStatus } from './UserUidMonitoringModal';
 import {
@@ -156,148 +146,6 @@ export const BudgetRequestForm: React.FC<BudgetRequestFormProps> = ({
   const fileInputRef = useRef<HTMLInputElement>(null);
   const cameraInputRef = useRef<HTMLInputElement>(null);
   const itemSectionRef = useRef<HTMLDivElement>(null);
-
-  // Hybrid AI BBM Receipt Verification states for Dana Talangan first item (strictly non-blocking)
-  const [bbmVerifyLoading, setBbmVerifyLoading] = useState(false);
-  const [bbmExtractedCache, setBbmExtractedCache] = useState<{
-    fileKey: string;
-    extracted: ExtractedBbmReceiptData;
-  } | null>(null);
-  const [bbmSkippedReason, setBbmSkippedReason] = useState<string | null>(null);
-  const bbmInFlightRef = useRef<{
-    fileKey: string;
-    promise: Promise<ExtractedBbmReceiptData | null>;
-  } | null>(null);
-
-  const knownPlatIndex = useMemo(() => {
-    const map = new Map<string, KnownPlatRecord>();
-    try {
-      const safeActivities = Array.isArray(activities) ? activities : [];
-      for (const rec of buildKnownPlatIndex(safeActivities, userEmail)) {
-        if (rec?.plat) map.set(rec.plat, rec);
-      }
-    } catch (err) {
-      console.warn('[BudgetRequestForm] Failed to build knownPlatIndex:', err);
-    }
-    return map;
-  }, [activities, userEmail]);
-
-  const resolvedItemVehicleType: BbmVehicleType = useMemo(() => {
-    try {
-      const cleaned = sanitizePlatNomor(itemPlatNomorKendaraan);
-      if (!cleaned) return '';
-      const found = knownPlatIndex instanceof Map ? knownPlatIndex.get(cleaned) : undefined;
-      if (found?.vehicleType === 'Mobil' || found?.vehicleType === 'Sepeda Motor') {
-        return found.vehicleType;
-      }
-      return '';
-    } catch (err) {
-      console.warn('[BudgetRequestForm] Failed to resolve vehicle type from plat:', err);
-      return '';
-    }
-  }, [itemPlatNomorKendaraan, knownPlatIndex]);
-
-  const currentFileKey = getFileFingerprint(selectedFile);
-
-  const bbmEvaluation = useMemo(() => {
-    if (!itemIsBBM || !selectedFile || !bbmExtractedCache || bbmExtractedCache.fileKey !== currentFileKey) {
-      return null;
-    }
-    const resolvedLocalIsGenset: boolean | undefined = isMbpUser
-      ? (itemBbmMbpType === 'GENSET' ? true : itemBbmMbpType === 'PICKUP' ? false : undefined)
-      : undefined;
-    return evaluateBbmReceiptVerification(bbmExtractedCache.extracted, {
-      nominalInput: parseNumericValue(itemNominal),
-      tanggalInput: itemTanggal,
-      platNomorInput: sanitizePlatNomor(itemPlatNomorKendaraan),
-      vehicleType: resolvedItemVehicleType,
-      isGenset: resolvedLocalIsGenset,
-      isMbpUser,
-    });
-  }, [
-    itemIsBBM,
-    selectedFile,
-    bbmExtractedCache,
-    currentFileKey,
-    itemNominal,
-    itemTanggal,
-    itemPlatNomorKendaraan,
-    resolvedItemVehicleType,
-    isMbpUser,
-    itemBbmMbpType,
-  ]);
-
-  useEffect(() => {
-    if (!isTalangan || initialRequest || talanganStep !== 2 || !itemIsBBM || !selectedFile) {
-      setBbmVerifyLoading(false);
-      setBbmSkippedReason(null);
-      return;
-    }
-    if (selectedFile.type && !selectedFile.type.startsWith('image/')) {
-      setBbmVerifyLoading(false);
-      setBbmSkippedReason('Format non-gambar');
-      return;
-    }
-
-    const fileKey = getFileFingerprint(selectedFile);
-    if (bbmExtractedCache && bbmExtractedCache.fileKey === fileKey) {
-      setBbmVerifyLoading(false);
-      setBbmSkippedReason(null);
-      return;
-    }
-
-    let cancelled = false;
-    const controller = new AbortController();
-
-    const timer = setTimeout(() => {
-      if (cancelled) return;
-      setBbmVerifyLoading(true);
-      setBbmSkippedReason(null);
-
-      const runPromise: Promise<ExtractedBbmReceiptData | null> = verifyBbmReceiptOnServer(
-        {
-          file: selectedFile,
-          nominalInput: parseNumericValue(itemNominal),
-          tanggalInput: itemTanggal,
-          platNomorInput: sanitizePlatNomor(itemPlatNomorKendaraan),
-          vehicleType: resolvedItemVehicleType,
-          isGenset: isMbpUser
-            ? (itemBbmMbpType === 'GENSET' ? true : itemBbmMbpType === 'PICKUP' ? false : undefined)
-            : undefined,
-          isMbpUser,
-        },
-        { timeoutMs: 20000, signal: controller.signal }
-      )
-        .then((res) => {
-          if (!cancelled) {
-            if (res.success && res.extracted) {
-              setBbmExtractedCache({ fileKey, extracted: res.extracted });
-              setBbmSkippedReason(null);
-              return res.extracted;
-            }
-            setBbmSkippedReason(res.reason || null);
-          }
-          return res.success && res.extracted ? res.extracted : null;
-        })
-        .catch(() => null)
-        .finally(() => {
-          if (!cancelled) {
-            setBbmVerifyLoading(false);
-          }
-          if (bbmInFlightRef.current?.fileKey === fileKey) {
-            bbmInFlightRef.current = null;
-          }
-        });
-
-      bbmInFlightRef.current = { fileKey, promise: runPromise };
-    }, 300);
-
-    return () => {
-      cancelled = true;
-      clearTimeout(timer);
-      controller.abort();
-    };
-  }, [isTalangan, initialRequest, talanganStep, itemIsBBM, selectedFile]);
 
   const isMobileUser = userProfile?.mobile === true ||
     String(userProfile?.mobile).trim().toUpperCase() === 'TRUE' ||
@@ -477,32 +325,6 @@ export const BudgetRequestForm: React.FC<BudgetRequestFormProps> = ({
 
       if (isTalangan && !initialRequest && selectedFile) {
         const resolvedIsGenset = isMbpUser ? Boolean(itemIsBBM && itemBbmMbpType === 'GENSET') : undefined;
-        let finalBbmVerified = '';
-
-        if (itemIsBBM) {
-          try {
-            const currentEvalInput = {
-              nominalInput: talanganAmount,
-              tanggalInput: itemTanggal,
-              platNomorInput: cleanedItemPlatNomor,
-              vehicleType: resolvedItemVehicleType,
-              isGenset: resolvedIsGenset,
-              isMbpUser,
-            };
-            const fileKey = getFileFingerprint(selectedFile);
-
-            if (bbmExtractedCache && bbmExtractedCache.fileKey === fileKey) {
-              finalBbmVerified = evaluateBbmReceiptVerification(
-                bbmExtractedCache.extracted,
-                currentEvalInput
-              ).bbmVerified;
-            }
-          } catch (verifyErr) {
-            console.warn('[BudgetRequestForm] Non-blocking BBM receipt cache check error:', verifyErr);
-            finalBbmVerified = '';
-          }
-        }
-
         const timestamp = formatTimestamp(new Date());
         firstItem = {
           id: `ITEM-${Date.now()}-${Math.floor(100 + Math.random() * 900)}`,
@@ -521,7 +343,8 @@ export const BudgetRequestForm: React.FC<BudgetRequestFormProps> = ({
           isBBM: itemIsBBM,
           platNomorKendaraan: cleanedItemPlatNomor,
           isGenset: resolvedIsGenset,
-          bbmVerified: itemIsBBM ? finalBbmVerified : ''
+          bbmVerified: '',
+          noTransaksiBBM: ''
         };
       }
 
@@ -1161,21 +984,6 @@ export const BudgetRequestForm: React.FC<BudgetRequestFormProps> = ({
                       <UploadCloud className="w-5 h-5 text-slate-500" />
                       <span className="text-[11px] font-bold">Galeri / File</span>
                     </button>
-                  </div>
-                )}
-
-                {/* Non-blocking Hybrid AI BBM Receipt Verification Status */}
-                {itemIsBBM && selectedFile && (
-                  <div className="pt-2">
-                    <BbmVerificationBanner
-                      isChecking={bbmVerifyLoading}
-                      evaluation={bbmEvaluation}
-                      extracted={bbmExtractedCache?.fileKey === currentFileKey ? bbmExtractedCache.extracted : null}
-                      vehicleType={resolvedItemVehicleType}
-                      isGenset={isMbpUser ? (itemBbmMbpType === 'GENSET' ? true : itemBbmMbpType === 'PICKUP' ? false : undefined) : undefined}
-                      isMbpUser={isMbpUser}
-                      skippedReason={bbmSkippedReason}
-                    />
                   </div>
                 )}
               </div>

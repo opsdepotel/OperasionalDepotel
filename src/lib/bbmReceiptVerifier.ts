@@ -36,8 +36,8 @@ export interface VerifyBbmReceiptClientResult {
 }
 
 /**
- * Compresses an image File into a crisp JPEG base64 Data URL (max 1280px, quality 0.82)
- * optimized for fast receipt OCR while keeping small thermal text legible.
+ * Compresses an image File into a crisp JPEG base64 Data URL (max 2048px, quality 0.88)
+ * optimized for tall vertical SPBU thermal receipts so small printed digits stay legible for OCR.
  */
 async function compressReceiptFileToBase64(file: File): Promise<string | null> {
   if (!file || (file.type && !file.type.startsWith('image/'))) {
@@ -56,7 +56,7 @@ async function compressReceiptFileToBase64(file: File): Promise<string | null> {
       const img = new Image();
       img.onload = () => {
         try {
-          const maxDim = 1280;
+          const maxDim = 2048;
           let width = img.width || 800;
           let height = img.height || 800;
 
@@ -81,7 +81,7 @@ async function compressReceiptFileToBase64(file: File): Promise<string | null> {
           ctx.fillStyle = '#FFFFFF';
           ctx.fillRect(0, 0, width, height);
           ctx.drawImage(img, 0, 0, width, height);
-          const compressed = canvas.toDataURL('image/jpeg', 0.82);
+          const compressed = canvas.toDataURL('image/jpeg', 0.88);
           canvas.width = 0;
           canvas.height = 0;
           resolve(compressed);
@@ -103,7 +103,7 @@ async function compressReceiptFileToBase64(file: File): Promise<string | null> {
  */
 export async function verifyBbmReceiptOnServer(
   params: VerifyBbmReceiptClientRequest,
-  options?: { timeoutMs?: number; signal?: AbortSignal }
+  options?: { timeoutMs?: number; signal?: AbortSignal; keepalive?: boolean }
 ): Promise<VerifyBbmReceiptClientResult> {
   const timeoutMs = options?.timeoutMs ?? 55000;
 
@@ -156,25 +156,31 @@ export async function verifyBbmReceiptOnServer(
     const timer = setTimeout(() => controller.abort(), timeoutMs);
 
     try {
+      const serializedBody = JSON.stringify({
+        imageBase64,
+        imageUrl: params.imageUrl,
+        fileId: params.fileId,
+        googleAccessToken: params.googleAccessToken,
+        nominalInput: params.nominalInput,
+        tanggalInput: params.tanggalInput,
+        platNomorInput: params.platNomorInput,
+        vehicleType: params.vehicleType,
+        isGenset: params.isGenset,
+        isMbpUser: params.isMbpUser,
+        itemId: params.itemId,
+        spreadsheetId: params.spreadsheetId,
+        persistToSheet: params.persistToSheet,
+      });
+
+      // Browsers cap fetch keepalive payloads at 64 KiB; enable keepalive safely only when payload is small
+      const useKeepalive = Boolean(options?.keepalive && serializedBody.length < 58000);
+
       const res = await apiFetch('/api/ai/verify-bbm-receipt', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         signal: controller.signal,
-        body: JSON.stringify({
-          imageBase64,
-          imageUrl: params.imageUrl,
-          fileId: params.fileId,
-          googleAccessToken: params.googleAccessToken,
-          nominalInput: params.nominalInput,
-          tanggalInput: params.tanggalInput,
-          platNomorInput: params.platNomorInput,
-          vehicleType: params.vehicleType,
-          isGenset: params.isGenset,
-          isMbpUser: params.isMbpUser,
-          itemId: params.itemId,
-          spreadsheetId: params.spreadsheetId,
-          persistToSheet: params.persistToSheet,
-        }),
+        ...(useKeepalive ? { keepalive: true } : {}),
+        body: serializedBody,
       });
 
       const contentType = res.headers.get('content-type') || '';
@@ -263,12 +269,23 @@ export function triggerPostSaveBbmVerification(
         persistToSheet: true,
       };
 
-      let res = await verifyBbmReceiptOnServer(requestPayload, { timeoutMs: 45000 });
+      let res = await verifyBbmReceiptOnServer(requestPayload, {
+        timeoutMs: 55000,
+        keepalive: true,
+      });
 
-      // Client-side retry once after 2.5s if first attempt failed due to transient network blip
+      // Client-side retry once after 2.5s if first attempt failed due to transient network blip.
+      // When fileId/imageUrl is already on Drive, fall back to lightweight Drive-fetch payload (keepalive-safe).
       if ((!res.success || !res.bbmVerified) && (params.fileId || params.imageUrl || params.file)) {
         await new Promise((r) => setTimeout(r, 2500));
-        res = await verifyBbmReceiptOnServer(requestPayload, { timeoutMs: 45000 });
+        const retryPayload: VerifyBbmReceiptClientRequest =
+          params.fileId || params.imageUrl
+            ? { ...requestPayload, file: null }
+            : requestPayload;
+        res = await verifyBbmReceiptOnServer(retryPayload, {
+          timeoutMs: 55000,
+          keepalive: true,
+        });
       }
 
       if (res.success && res.bbmVerified) {
