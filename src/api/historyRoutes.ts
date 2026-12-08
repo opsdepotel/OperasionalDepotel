@@ -1,7 +1,7 @@
 import express from 'express';
 import { getServerAccessToken } from '../lib/serverGoogleAuth.js';
 import { readServerConfig } from './expressApp.js';
-import { requireFirebaseAuth, requireRole, resolveUserRole } from './authMiddleware.js';
+import { requireFirebaseAuth, resolveUserRole } from './authMiddleware.js';
 import { Role } from '../types.js';
 
 export const historyRouter = express.Router();
@@ -17,6 +17,7 @@ interface CachedHistoryData {
 
 let cache: CachedHistoryData | null = null;
 const CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutes TTL (invalidated immediately on /api/history/invalidate)
+const FORCE_REFRESH_COOLDOWN_MS = 10 * 1000; // 10 seconds cooldown to protect Google Sheets quota & Vercel CPU on rapid refreshes
 const inFlightHistoryFetches = new Map<string, Promise<CachedHistoryData>>();
 
 export function invalidateHistoryCache(): void {
@@ -25,8 +26,14 @@ export function invalidateHistoryCache(): void {
 
 async function getOrRefreshHistoryCache(spreadsheetId: string, force = false): Promise<CachedHistoryData> {
   const now = Date.now();
-  if (!force && cache && cache.spreadsheetId === spreadsheetId && (now - cache.timestamp < CACHE_TTL_MS)) {
-    return cache;
+  if (cache && cache.spreadsheetId === spreadsheetId) {
+    const ageMs = now - cache.timestamp;
+    if (!force && ageMs < CACHE_TTL_MS) {
+      return cache;
+    }
+    if (force && ageMs < FORCE_REFRESH_COOLDOWN_MS) {
+      return cache;
+    }
   }
 
   // Coalesce simultaneous requests for the same spreadsheetId into a single Google Sheets batchGet call
@@ -57,6 +64,7 @@ async function fetchFreshHistoryCache(spreadsheetId: string): Promise<CachedHist
 
   const batchUrl = `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values:batchGet?ranges=Pengajuan&ranges=ItemReviewHistory`;
   const res = await fetch(batchUrl, {
+    cache: 'no-store',
     headers: {
       Authorization: `Bearer ${token}`
     }
@@ -208,9 +216,9 @@ historyRouter.get('/', requireFirebaseAuth, async (req, res) => {
     const targetUid = typeof req.query.uid === 'string' ? req.query.uid.trim() : '';
     const isAll = req.query.all === 'true';
 
-    // Set private browser cache headers (safe per user, avoids redundant serverless calls)
+    // Set short private browser cache headers (serves from warm server RAM in ~1-2ms, avoids 3-8 min stale browser cache)
     if (!forceRefresh) {
-      res.setHeader('Cache-Control', 'private, max-age=180, stale-while-revalidate=300');
+      res.setHeader('Cache-Control', 'private, max-age=15, stale-while-revalidate=30');
     } else {
       res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
     }
@@ -286,12 +294,11 @@ historyRouter.get('/', requireFirebaseAuth, async (req, res) => {
 /**
  * POST /api/history/invalidate
  * Invalidates the in-memory cache so subsequent calls re-fetch the latest data.
- * Restricted to privileged roles.
+ * Accessible to any authenticated user after saving a request, report, or review decision.
  */
 historyRouter.post(
   '/invalidate',
   requireFirebaseAuth,
-  requireRole(Role.ADMINISTRATOR, Role.MANAGER, Role.FINANCE, Role.DIREKTUR),
   (req, res) => {
     invalidateHistoryCache();
     return res.json({

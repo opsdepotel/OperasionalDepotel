@@ -305,8 +305,9 @@ function joinIndonesianList(parts: string[]): string {
 
 export function sanitizeExtractedReceiptData(raw: any): ExtractedBbmReceiptData {
   const confidenceRaw = Number(raw?.confidence);
-  const confidence = Number.isFinite(confidenceRaw)
-    ? Math.max(0, Math.min(100, Math.round(confidenceRaw)))
+  const normalizedConf = confidenceRaw > 0 && confidenceRaw <= 1 ? confidenceRaw * 100 : confidenceRaw;
+  const confidence = Number.isFinite(normalizedConf)
+    ? Math.max(0, Math.min(100, Math.round(normalizedConf)))
     : 0;
 
   return {

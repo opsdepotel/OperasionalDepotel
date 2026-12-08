@@ -14,7 +14,9 @@ interface CachedUsageData {
 }
 
 let cache: CachedUsageData | null = null;
-const CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutes TTL
+const CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutes TTL (invalidated immediately on /api/laporan/invalidate)
+const FORCE_REFRESH_COOLDOWN_MS = 10 * 1000; // 10 seconds cooldown to protect Google Sheets quota & Vercel CPU
+const inFlightUsageFetches = new Map<string, Promise<CachedUsageData>>();
 
 export function invalidateUsageCache(): void {
   cache = null;
@@ -218,10 +220,34 @@ function mapRowToUsageItem(row: any[], colMap: Map<string, number>): UsageReport
 
 async function getOrRefreshUsageCache(spreadsheetId: string, force = false): Promise<CachedUsageData> {
   const now = Date.now();
-  if (!force && cache && cache.spreadsheetId === spreadsheetId && (now - cache.timestamp < CACHE_TTL_MS)) {
-    return cache;
+  if (cache && cache.spreadsheetId === spreadsheetId) {
+    const ageMs = now - cache.timestamp;
+    if (!force && ageMs < CACHE_TTL_MS) {
+      return cache;
+    }
+    if (force && ageMs < FORCE_REFRESH_COOLDOWN_MS) {
+      return cache;
+    }
   }
 
+  const forceKey = `${spreadsheetId}:force`;
+  const normalKey = `${spreadsheetId}:normal`;
+  const existingInFlight = force
+    ? inFlightUsageFetches.get(forceKey)
+    : (inFlightUsageFetches.get(forceKey) || inFlightUsageFetches.get(normalKey));
+  if (existingInFlight) {
+    return existingInFlight;
+  }
+
+  const flightKey = force ? forceKey : normalKey;
+  const fetchPromise = fetchFreshUsageCache(spreadsheetId).finally(() => {
+    inFlightUsageFetches.delete(flightKey);
+  });
+  inFlightUsageFetches.set(flightKey, fetchPromise);
+  return fetchPromise;
+}
+
+async function fetchFreshUsageCache(spreadsheetId: string): Promise<CachedUsageData> {
   const tokenRes = await getServerAccessToken();
   const token = tokenRes.token;
 
@@ -231,6 +257,7 @@ async function getOrRefreshUsageCache(spreadsheetId: string, force = false): Pro
 
   const url = `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/Laporan`;
   const res = await fetch(url, {
+    cache: 'no-store',
     headers: { Authorization: `Bearer ${token}` }
   });
 
@@ -270,7 +297,7 @@ async function getOrRefreshUsageCache(spreadsheetId: string, force = false): Pro
   cache = {
     all: items,
     byUid,
-    timestamp: now,
+    timestamp: Date.now(),
     spreadsheetId
   };
 
@@ -303,7 +330,7 @@ usageRouter.get('/', requireFirebaseAuth, async (req, res) => {
     }
 
     if (!forceRefresh) {
-      res.setHeader('Cache-Control', 'private, max-age=180, stale-while-revalidate=300');
+      res.setHeader('Cache-Control', 'private, max-age=15, stale-while-revalidate=30');
     } else {
       res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
     }
@@ -368,4 +395,16 @@ usageRouter.get('/', requireFirebaseAuth, async (req, res) => {
       error: error.message || 'Gagal memuat item laporan on-demand dari server.'
     });
   }
+});
+
+/**
+ * POST /api/laporan/invalidate
+ * Invalidates the in-memory Laporan cache so subsequent on-demand calls re-fetch fresh data.
+ */
+usageRouter.post('/invalidate', requireFirebaseAuth, (_req, res) => {
+  invalidateUsageCache();
+  return res.json({
+    success: true,
+    message: 'Usage cache invalidated successfully.'
+  });
 });

@@ -1580,6 +1580,7 @@ export async function fetchBudgetRequests(token: string, spreadsheetId: string):
     return getMockData<BudgetRequest[]>('mock_db_pengajuan', defaultRequests);
   }
   const res = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/Pengajuan`, {
+    cache: 'no-store',
     headers: { Authorization: `Bearer ${token}` }
   });
   if (res.status === 401) {
@@ -1660,6 +1661,7 @@ export async function fetchUsageItems(token: string, spreadsheetId: string): Pro
     return getMockData<UsageReportItem[]>('mock_db_laporan', defaultUsageItems);
   }
   const res = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/Laporan`, {
+    cache: 'no-store',
     headers: { Authorization: `Bearer ${token}` }
   });
   if (res.status === 401) {
@@ -1704,6 +1706,7 @@ export async function fetchUserActivities(token: string, spreadsheetId: string):
     return getMockData<UserActivity[]>('mock_db_kegiatan', []);
   }
   const res = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/Activity`, {
+    cache: 'no-store',
     headers: { Authorization: `Bearer ${token}` }
   });
   if (res.status === 401) {
@@ -1720,6 +1723,7 @@ export async function fetchResetDeviceLogs(token: string, spreadsheetId: string)
     return getMockData<ResetDeviceLog[]>('mock_db_reset_device_log', []);
   }
   const res = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/ResetDeviceLog`, {
+    cache: 'no-store',
     headers: { Authorization: `Bearer ${token}` }
   });
   if (res.status === 401) {
@@ -1738,6 +1742,7 @@ export async function fetchItemReviewHistories(token: string, spreadsheetId: str
   const sheetTitle = await resolveHistorySheetTitle(token, spreadsheetId);
   const formattedRange = encodeURIComponent(formatA1SheetRange(sheetTitle));
   const res = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${formattedRange}`, {
+    cache: 'no-store',
     headers: { Authorization: `Bearer ${token}` }
   });
   if (res.status === 401) {
@@ -1773,9 +1778,37 @@ let clientAllHistoriesCache: {
   timestamp: number;
 } | null = null;
 
+let lastHistoryCacheVersionTs = 1;
+let lastUsageCacheVersionTs = 1;
+
+export function notifyServerHistoryCacheInvalidated(): void {
+  lastHistoryCacheVersionTs = Date.now();
+  const sessionToken = getStoredSessionToken();
+  if (!sessionToken || sessionToken === 'mock_demo_token') return;
+  try {
+    fetch('/api/history/invalidate', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${sessionToken}` }
+    }).catch(() => {});
+  } catch {}
+}
+
+export function notifyServerUsageCacheInvalidated(): void {
+  lastUsageCacheVersionTs = Date.now();
+  const sessionToken = getStoredSessionToken();
+  if (!sessionToken || sessionToken === 'mock_demo_token') return;
+  try {
+    fetch('/api/laporan/invalidate', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${sessionToken}` }
+    }).catch(() => {});
+  } catch {}
+}
+
 export function invalidateClientActiveHistoriesCache(): void {
   clientActiveHistoriesCache = null;
   clientAllHistoriesCache = null;
+  lastHistoryCacheVersionTs = Date.now();
 }
 
 /**
@@ -1798,7 +1831,7 @@ export async function fetchAllItemReviewHistories(
   if (!sessionToken) return [];
 
   try {
-    const url = `/api/history?all=true${forceRefresh ? '&forceRefresh=true' : ''}`;
+    const url = `/api/history?all=true&_v=${lastHistoryCacheVersionTs}${forceRefresh ? '&forceRefresh=true' : ''}`;
     const res = await fetch(url, {
       ...(forceRefresh ? { cache: 'no-store' as RequestCache } : {}),
       headers: {
@@ -1831,6 +1864,7 @@ const uidReviewHistoriesMemoryCache = new Map<string, { data: ItemReviewHistory[
 const UID_HISTORY_TTL_MS = 5 * 60 * 1000; // 5 minutes TTL
 
 export function invalidateUidReviewHistoryCache(uid?: string): void {
+  lastHistoryCacheVersionTs = Date.now();
   if (uid) {
     uidReviewHistoriesMemoryCache.delete(uid.toUpperCase().trim());
   } else {
@@ -1866,7 +1900,7 @@ export async function fetchActiveItemReviewHistories(
   const authToken = sessionToken || token;
 
   try {
-    const url = `/api/history?activeOnly=true&spreadsheetId=${encodeURIComponent(spreadsheetId)}${forceRefresh ? '&forceRefresh=true' : ''}`;
+    const url = `/api/history?activeOnly=true&spreadsheetId=${encodeURIComponent(spreadsheetId)}&_v=${lastHistoryCacheVersionTs}${forceRefresh ? '&forceRefresh=true' : ''}`;
     const res = await fetch(url, {
       ...(forceRefresh ? { cache: 'no-store' as RequestCache } : {}),
       headers: {
@@ -1932,7 +1966,7 @@ export async function fetchHistoryForUid(
   const authToken = sessionToken || token;
 
   try {
-    const url = `/api/history?uid=${encodeURIComponent(cleanUid)}&spreadsheetId=${encodeURIComponent(spreadsheetId)}${forceRefresh ? '&forceRefresh=true' : ''}`;
+    const url = `/api/history?uid=${encodeURIComponent(cleanUid)}&spreadsheetId=${encodeURIComponent(spreadsheetId)}&_v=${lastHistoryCacheVersionTs}${forceRefresh ? '&forceRefresh=true' : ''}`;
     const res = await fetch(url, {
       ...(forceRefresh ? { cache: 'no-store' as RequestCache } : {}),
       headers: {
@@ -1999,7 +2033,7 @@ export async function fetchBbmUsageItemsByPlate(
   try {
     const isGensetQuery = typeof isGenset === 'boolean' ? `&isGenset=${isGenset ? 'true' : 'false'}` : '';
     const res = await fetch(
-      `/api/laporan?plat=${encodeURIComponent(cleanPlat)}${isGensetQuery}&spreadsheetId=${encodeURIComponent(spreadsheetId)}`,
+      `/api/laporan?plat=${encodeURIComponent(cleanPlat)}${isGensetQuery}&spreadsheetId=${encodeURIComponent(spreadsheetId)}&_v=${lastUsageCacheVersionTs}`,
       {
         headers: { Authorization: `Bearer ${sessionToken}` }
       }
@@ -2029,7 +2063,7 @@ export async function fetchAllNonGensetBbmUsageItems(
   try {
     const refreshParam = forceRefresh ? '&forceRefresh=true' : '';
     const res = await fetch(
-      `/api/laporan?allBbm=true&excludeGenset=true&spreadsheetId=${encodeURIComponent(spreadsheetId)}${refreshParam}`,
+      `/api/laporan?allBbm=true&excludeGenset=true&spreadsheetId=${encodeURIComponent(spreadsheetId)}&_v=${lastUsageCacheVersionTs}${refreshParam}`,
       {
         headers: {
           Authorization: `Bearer ${sessionToken}`,
@@ -2093,7 +2127,7 @@ export async function fetchAllBbmUsageItems(
 
   const requestPromise = (async (): Promise<UsageReportItem[]> => {
     try {
-      const refreshParam = forceRefresh ? `&forceRefresh=true&_t=${Date.now()}` : '';
+      const refreshParam = forceRefresh ? `&forceRefresh=true&_t=${Date.now()}` : `&_v=${lastUsageCacheVersionTs}`;
       const res = await fetch(
         `/api/laporan?allBbm=true&spreadsheetId=${encodeURIComponent(cacheKey)}${refreshParam}`,
         {
@@ -2143,11 +2177,13 @@ export async function fetchAllBbmUsageItems(
 }
 
 export function invalidateClosedUsageItemsCache(uid?: string): void {
+  lastUsageCacheVersionTs = Date.now();
   if (uid) {
     closedUsageItemsMemoryCache.delete(uid.toUpperCase().trim());
   } else {
     closedUsageItemsMemoryCache.clear();
     allBbmUsageMemoryCache.clear();
+    allNonBbmUsageMemoryCache.clear();
   }
 }
 
@@ -2220,7 +2256,7 @@ export async function fetchAllNonBbmUsageItems(
 
   const requestPromise = (async (): Promise<UsageReportItem[]> => {
     try {
-      const refreshParam = forceRefresh ? `&forceRefresh=true&_t=${Date.now()}` : '';
+      const refreshParam = forceRefresh ? `&forceRefresh=true&_t=${Date.now()}` : `&_v=${lastUsageCacheVersionTs}`;
       const res = await fetch(
         `/api/laporan?allNonBbm=true&spreadsheetId=${encodeURIComponent(cacheKey)}${refreshParam}`,
         {
@@ -2336,7 +2372,8 @@ export async function fetchUsageItemsForUid(
     if (forceFresh) {
       headers['Cache-Control'] = 'no-cache';
     }
-    const res = await fetch(`/api/laporan?uid=${encodeURIComponent(cleanUid)}&spreadsheetId=${encodeURIComponent(spreadsheetId)}${refreshParam}`, {
+    const res = await fetch(`/api/laporan?uid=${encodeURIComponent(cleanUid)}&spreadsheetId=${encodeURIComponent(spreadsheetId)}&_v=${lastUsageCacheVersionTs}${refreshParam}`, {
+      ...(forceFresh ? { cache: 'no-store' as RequestCache } : {}),
       headers
     });
     if (res.ok) {
@@ -2576,6 +2613,9 @@ export async function fetchAllDatabaseTables(
   };
 
   try {
+    if (forceRefresh) {
+      notifyServerUsageCacheInvalidated();
+    }
     const activeHistoriesPromise = fetchActiveItemReviewHistories(token, spreadsheetId, forceRefresh).catch(() => []);
     let resolvedTitles = await resolveSpreadsheetSheetTitles(token, spreadsheetId, false);
     let batchEntries = buildBatchEntries(resolvedTitles);
@@ -2799,6 +2839,9 @@ export async function createBudgetRequest(
       const txt = await appendRes.text();
       throw new Error(`Gagal menyimpan pengajuan: ${txt}`);
     }
+
+    invalidateClientActiveHistoriesCache();
+    notifyServerHistoryCacheInvalidated();
 }
 
 // Helper to find 0-indexed row position in a 2D sheet array by header name and target value
@@ -2864,7 +2907,7 @@ async function findRowIndexFast(
 ): Promise<number> {
   const colARes = await fetch(
     `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${sheetName}!A:A`,
-    { headers: { Authorization: `Bearer ${token}` } }
+    { cache: 'no-store', headers: { Authorization: `Bearer ${token}` } }
   );
   if (!colARes.ok) throw new Error(readErrorMessage);
 
@@ -2889,7 +2932,7 @@ async function findRowIndexFast(
   // Fallback to full-sheet scan only if column A does not hold the ID header
   const res = await fetch(
     `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${sheetName}`,
-    { headers: { Authorization: `Bearer ${token}` } }
+    { cache: 'no-store', headers: { Authorization: `Bearer ${token}` } }
   );
   if (!res.ok) throw new Error(readErrorMessage);
 
@@ -2959,6 +3002,10 @@ export async function updateBudgetRequest(token: string, spreadsheetId: string, 
   if (!updateRes.ok) {
     throw new Error(`Gagal mengupdate pengajuan: ${await updateRes.text()}`);
   }
+
+  invalidateClientActiveHistoriesCache();
+  invalidateUidReviewHistoryCache(req.id);
+  notifyServerHistoryCacheInvalidated();
 }
 
 // Convert 0-based column index to A1 column letter (0 -> A, 14 -> O, 16 -> Q, 26 -> AA)
@@ -3239,6 +3286,9 @@ export async function createUsageItem(token: string, spreadsheetId: string, item
   if (!appendRes.ok) {
     throw new Error('Gagal menyimpan item laporan.');
   }
+
+  invalidateClosedUsageItemsCache(item.requestId);
+  notifyServerUsageCacheInvalidated();
 }
 
 // Update Laporan Item
@@ -3287,6 +3337,9 @@ export async function updateUsageItem(token: string, spreadsheetId: string, item
   if (!updateRes.ok) {
     throw new Error('Gagal mengupdate item laporan.');
   }
+
+  invalidateClosedUsageItemsCache(item.requestId);
+  notifyServerUsageCacheInvalidated();
 }
 
 // Batch Update multiple Laporan Items using 1 read + 1 values:batchUpdate request (saves 2*(N-1) API calls)
@@ -3396,6 +3449,9 @@ export async function batchUpdateUsageItems(
   for (const unmatched of unmatchedItems) {
     await updateUsageItem(token, spreadsheetId, unmatched);
   }
+
+  invalidateClosedUsageItemsCache();
+  notifyServerUsageCacheInvalidated();
 }
 
 // Delete Laporan Item
@@ -3434,6 +3490,9 @@ export async function deleteUsageItem(token: string, spreadsheetId: string, item
   if (!clearRes.ok) {
     throw new Error('Gagal menghapus item laporan.');
   }
+
+  invalidateClosedUsageItemsCache();
+  notifyServerUsageCacheInvalidated();
 }
 
 // Delete Budget Request (Pengajuan UID)
@@ -3473,6 +3532,10 @@ export async function deleteBudgetRequest(token: string, spreadsheetId: string, 
   if (!clearRes.ok) {
     throw new Error('Gagal menghapus pengajuan UID di database.');
   }
+
+  invalidateClientActiveHistoriesCache();
+  invalidateUidReviewHistoryCache(requestId);
+  notifyServerHistoryCacheInvalidated();
 }
 
 // Create User Activity
@@ -3787,9 +3850,7 @@ export async function createBatchItemReviewHistories(token: string, spreadsheetI
   // Invalidate client and server on-demand history cache immediately for real-time consistency
   invalidateClientActiveHistoriesCache();
   invalidateUidReviewHistoryCache();
-  try {
-    fetch('/api/history/invalidate', { method: 'POST' }).catch(() => {});
-  } catch {}
+  notifyServerHistoryCacheInvalidated();
 }
 
 // Purge orphan ItemReviewHistory entries that do not correspond to any valid BudgetRequest or UsageReportItem

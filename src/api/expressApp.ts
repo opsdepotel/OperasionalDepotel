@@ -649,7 +649,9 @@ ${activityInfo ? `Informasi Kegiatan yang Dilaporkan: ${JSON.stringify(activityI
 Berikan analisis yang objektif, teliti, dan terstruktur dalam format JSON.`;
 
     const candidateModels = [
+      'gemini-3.5-flash-lite',
       'gemini-3.1-flash-lite-preview',
+      'gemini-4-hydrogen',
       'gemini-3-flash-preview',
     ];
     let response: any = null;
@@ -680,9 +682,14 @@ Berikan analisis yang objektif, teliti, dan terstruktur dalam format JSON.`;
         triedAnyModelInRound = true;
 
         try {
+          const isFlashReasoningModel =
+            modelName === 'gemini-4-hydrogen' || modelName === 'gemini-3-flash-preview';
           const modelConfig: Record<string, any> = {
             responseMimeType: 'application/json',
-            abortSignal: AbortSignal.timeout(25000),
+            abortSignal: AbortSignal.timeout(isFlashReasoningModel ? 35000 : 25000),
+            ...(isFlashReasoningModel
+              ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+              : {}),
             responseSchema: {
               type: Type.OBJECT,
               properties: {
@@ -788,6 +795,17 @@ Berikan analisis yang objektif, teliti, dan terstruktur dalam format JSON.`;
             ai = getGenAI(true);
           }
 
+          const isTimeoutErr =
+            modelErr?.name === 'TimeoutError' ||
+            errLower.includes('timed out') ||
+            errLower.includes('aborted due to timeout');
+
+          if (isTimeoutErr) {
+            sawNetworkError = true;
+            ai = getGenAI(true);
+            markGeminiModelCooldown(modelName, modelErr, 90 * 1000);
+          }
+
           const isHighDemandErr =
             String(status) === '503' ||
             errMsg.includes('503') ||
@@ -800,7 +818,7 @@ Berikan analisis yang objektif, teliti, dan terstruktur dalam format JSON.`;
             sawHighDemand = true;
             // Pause model briefly (3 minutes) during 503 High Demand / 504 outages so repeated calls route straight to fallback
             markGeminiModelCooldown(modelName, modelErr, 3 * 60 * 1000);
-          } else {
+          } else if (!isTimeoutErr) {
             const isModelUnavailable =
               String(status) === '404' ||
               errMsg.includes('404') ||
@@ -931,110 +949,129 @@ Berikan analisis yang objektif, teliti, dan terstruktur dalam format JSON.`;
     }
 
     // Stage 2 (Conditional Escalation for Ambiguous Cases):
-    // If primary model (gemini-3.1-flash-lite-preview) returned SUSPICIOUS or confidence < 85%,
-    // perform a forensic second-opinion pass with gemini-3-flash-preview (when not in cooldown).
+    // If primary lite model returned SUSPICIOUS or confidence < 85%,
+    // perform a forensic second-opinion pass with gemini-4-hydrogen (fallback: gemini-3-flash-preview) when not in cooldown.
     let escalated = false;
-    const ESCALATION_MODEL = 'gemini-3-flash-preview';
-    const primaryConfidence = Number(parsedResult?.confidence ?? 0);
+    const ESCALATION_MODELS = ['gemini-4-hydrogen', 'gemini-3-flash-preview'];
+    const rawPrimaryConf = Number(parsedResult?.confidence ?? 0);
+    const primaryConfidence =
+      rawPrimaryConf > 0 && rawPrimaryConf <= 1 ? Math.round(rawPrimaryConf * 100) : rawPrimaryConf;
+    if (parsedResult && typeof parsedResult === 'object' && rawPrimaryConf > 0 && rawPrimaryConf <= 1) {
+      parsedResult.confidence = primaryConfidence;
+    }
     const primaryVerdict = String(parsedResult?.verdict || '').toUpperCase();
     const shouldEscalate =
-      modelUsed === 'gemini-3.1-flash-lite-preview' &&
-      !isGeminiModelInCooldown(ESCALATION_MODEL) &&
+      (modelUsed === 'gemini-3.5-flash-lite' || modelUsed === 'gemini-3.1-flash-lite-preview') &&
+      ESCALATION_MODELS.some((m) => !isGeminiModelInCooldown(m)) &&
       (!parsedCleanly || primaryVerdict === 'SUSPICIOUS' || primaryConfidence < 85);
 
     if (shouldEscalate) {
-      try {
-        const escalationConfig: Record<string, any> = {
-          responseMimeType: 'application/json',
-          abortSignal: AbortSignal.timeout(25000),
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              isRecapture: {
-                type: Type.BOOLEAN,
-                description: 'True jika terindikasi kuat/sedang merupakan foto dari layar digital (recapture/spoofing). False jika foto langsung di objek fisik nyata.',
-              },
-              confidence: {
-                type: Type.NUMBER,
-                description: 'Tingkat keyakinan analisis dalam persentase (0 sampai 100).',
-              },
-              verdict: {
-                type: Type.STRING,
-                description: 'Status kesimpulan singkat: "AUTHENTIC" (Asli Langsung), "SCREEN_RECAPTURE_DETECTED" (Terdeteksi Foto Layar), atau "SUSPICIOUS" (Mencurigakan).',
-              },
-              summary: {
-                type: Type.STRING,
-                description: 'Penjelasan ringkas kesimpulan hasil analisis forensik dalam bahasa Indonesia yang profesional.',
-              },
-              indicators: {
-                type: Type.ARRAY,
-                items: { type: Type.STRING },
-                description: 'Daftar temuan atau bukti spesifik yang teramati (misal: "Terdeteksi pola Moiré pada area tengah", "Terlihat pantulan backlight LCD", dll).',
-              },
-              reasons: {
-                type: Type.STRING,
-                description: 'Ulasan detail kondisi visual dan karakteristik gambar yang mendukung kesimpulan.',
-              },
-              recommendation: {
-                type: Type.STRING,
-                description: 'Rekomendasi tindakan untuk Administrator/Auditor.',
-              },
-            },
-            required: ['isRecapture', 'confidence', 'verdict', 'summary', 'indicators', 'recommendation'],
-          },
-        };
-
-        const escalationRes = await ai.models.generateContent({
-          model: ESCALATION_MODEL,
-          contents: {
-            parts: [
-              {
-                inlineData: {
-                  data: base64Data,
-                  mimeType: mimeType || 'image/jpeg',
+      for (const escalationModel of ESCALATION_MODELS) {
+        if (isGeminiModelInCooldown(escalationModel)) {
+          continue;
+        }
+        try {
+          const escalationConfig: Record<string, any> = {
+            responseMimeType: 'application/json',
+            abortSignal: AbortSignal.timeout(35000),
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                isRecapture: {
+                  type: Type.BOOLEAN,
+                  description: 'True jika terindikasi kuat/sedang merupakan foto dari layar digital (recapture/spoofing). False jika foto langsung di objek fisik nyata.',
+                },
+                confidence: {
+                  type: Type.NUMBER,
+                  description: 'Tingkat keyakinan analisis dalam persentase (0 sampai 100).',
+                },
+                verdict: {
+                  type: Type.STRING,
+                  description: 'Status kesimpulan singkat: "AUTHENTIC" (Asli Langsung), "SCREEN_RECAPTURE_DETECTED" (Terdeteksi Foto Layar), atau "SUSPICIOUS" (Mencurigakan).',
+                },
+                summary: {
+                  type: Type.STRING,
+                  description: 'Penjelasan ringkas kesimpulan hasil analisis forensik dalam bahasa Indonesia yang profesional.',
+                },
+                indicators: {
+                  type: Type.ARRAY,
+                  items: { type: Type.STRING },
+                  description: 'Daftar temuan atau bukti spesifik yang teramati (misal: "Terdeteksi pola Moiré pada area tengah", "Terlihat pantulan backlight LCD", dll).',
+                },
+                reasons: {
+                  type: Type.STRING,
+                  description: 'Ulasan detail kondisi visual dan karakteristik gambar yang mendukung kesimpulan.',
+                },
+                recommendation: {
+                  type: Type.STRING,
+                  description: 'Rekomendasi tindakan untuk Administrator/Auditor.',
                 },
               },
-              {
-                text: prompt,
-              },
-            ],
-          },
-          config: escalationConfig,
-        });
+              required: ['isRecapture', 'confidence', 'verdict', 'summary', 'indicators', 'recommendation'],
+            },
+          };
 
-        if (escalationRes?.text) {
-          const escalatedParsed = JSON.parse(escalationRes.text);
-          if (escalatedParsed && typeof escalatedParsed === 'object') {
-            parsedResult = escalatedParsed;
-            modelUsed = ESCALATION_MODEL;
-            escalated = true;
+          const escalationRes = await ai.models.generateContent({
+            model: escalationModel,
+            contents: {
+              parts: [
+                {
+                  inlineData: {
+                    data: base64Data,
+                    mimeType: mimeType || 'image/jpeg',
+                  },
+                },
+                {
+                  text: prompt,
+                },
+              ],
+            },
+            config: escalationConfig,
+          });
+
+          if (escalationRes?.text) {
+            const escalatedParsed = JSON.parse(escalationRes.text);
+            if (escalatedParsed && typeof escalatedParsed === 'object') {
+              parsedResult = escalatedParsed;
+              modelUsed = escalationModel;
+              escalated = true;
+              break;
+            }
           }
+        } catch (escalateErr: any) {
+          const escMsg = `${String(escalateErr?.message || '')} ${String(escalateErr?.cause?.message || '')}`;
+          const escLower = escMsg.toLowerCase();
+          const escStatus = String(escalateErr?.status || '');
+          if (isGeminiQuotaError(escalateErr)) {
+            markGeminiModelCooldown(escalationModel, escalateErr);
+          } else if (
+            escStatus === '404' ||
+            escMsg.includes('404') ||
+            escMsg.includes('NOT_FOUND') ||
+            escLower.includes('no longer available')
+          ) {
+            markGeminiModelCooldown(escalationModel, escalateErr, 24 * 60 * 60 * 1000);
+          } else if (
+            escStatus === '503' ||
+            escMsg.includes('503') ||
+            escMsg.includes('UNAVAILABLE') ||
+            escLower.includes('high demand')
+          ) {
+            markGeminiModelCooldown(escalationModel, escalateErr, 3 * 60 * 1000);
+          } else if (
+            escalateErr?.name === 'TimeoutError' ||
+            escLower.includes('timed out') ||
+            escLower.includes('aborted due to timeout')
+          ) {
+            ai = getGenAI(true);
+            markGeminiModelCooldown(escalationModel, escalateErr, 90 * 1000);
+          }
+          console.warn(
+            `[check-screen-recapture] Secondary escalation (${escalationModel}) skipped, trying next or keeping Stage 1 result:`,
+            escMsg.slice(0, 180)
+          );
         }
-      } catch (escalateErr: any) {
-        const escMsg = `${String(escalateErr?.message || '')} ${String(escalateErr?.cause?.message || '')}`;
-        const escLower = escMsg.toLowerCase();
-        const escStatus = String(escalateErr?.status || '');
-        if (isGeminiQuotaError(escalateErr)) {
-          markGeminiModelCooldown(ESCALATION_MODEL, escalateErr);
-        } else if (
-          escStatus === '404' ||
-          escMsg.includes('404') ||
-          escMsg.includes('NOT_FOUND') ||
-          escLower.includes('no longer available')
-        ) {
-          markGeminiModelCooldown(ESCALATION_MODEL, escalateErr, 24 * 60 * 60 * 1000);
-        } else if (
-          escStatus === '503' ||
-          escMsg.includes('503') ||
-          escMsg.includes('UNAVAILABLE') ||
-          escLower.includes('high demand')
-        ) {
-          markGeminiModelCooldown(ESCALATION_MODEL, escalateErr, 3 * 60 * 1000);
-        }
-        console.warn(
-          `[check-screen-recapture] Secondary escalation (${ESCALATION_MODEL}) skipped, keeping Stage 1 result:`,
-          escMsg.slice(0, 180)
-        );
       }
     }
 
@@ -1858,11 +1895,12 @@ Pedoman penting pembacaan struk SPBU Indonesia:
       });
     }
 
-    const PRIMARY_MODELS = ['gemini-3.1-flash-lite-preview'];
-    const FALLBACK_MODELS = ['gemini-3-flash-preview'];
+    const PRIMARY_MODELS = ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite-preview'];
+    const FALLBACK_MODELS = ['gemini-4-hydrogen', 'gemini-3-flash-preview'];
 
     const runExtractionModel = async (modelName: string) => {
-      const isFlashReasoningModel = modelName === 'gemini-3-flash-preview';
+      const isFlashReasoningModel =
+        modelName === 'gemini-4-hydrogen' || modelName === 'gemini-3-flash-preview';
       const modelConfig: Record<string, any> = {
         responseMimeType: 'application/json',
         responseSchema: BBM_RECEIPT_EXTRACTION_SCHEMA,
@@ -1928,6 +1966,13 @@ Pedoman penting pembacaan struk SPBU Indonesia:
             errLower.includes('high demand')
           ) {
             markGeminiModelCooldown(m, err, 3 * 60 * 1000);
+          } else if (
+            err?.name === 'TimeoutError' ||
+            errLower.includes('timed out') ||
+            errLower.includes('aborted due to timeout')
+          ) {
+            ai = getGenAI(true);
+            markGeminiModelCooldown(m, err, 90 * 1000);
           } else if (
             errStr.includes('ECONNRESET') ||
             errStr.includes('UND_ERR_SOCKET') ||
@@ -2313,11 +2358,12 @@ Pedoman wajib agar pembacaan 100% akurat:
       });
     }
 
-    const PRIMARY_MODELS = ['gemini-3.1-flash-lite-preview'];
-    const FALLBACK_MODELS = ['gemini-3-flash-preview'];
+    const PRIMARY_MODELS = ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite-preview'];
+    const FALLBACK_MODELS = ['gemini-4-hydrogen', 'gemini-3-flash-preview'];
 
     const runExtractionModel = async (modelName: string) => {
-      const isFlashReasoningModel = modelName === 'gemini-3-flash-preview';
+      const isFlashReasoningModel =
+        modelName === 'gemini-4-hydrogen' || modelName === 'gemini-3-flash-preview';
       const response = await ai.models.generateContent({
         model: modelName,
         contents: {
@@ -2379,6 +2425,13 @@ Pedoman wajib agar pembacaan 100% akurat:
             errLower.includes('high demand')
           ) {
             markGeminiModelCooldown(m, err, 3 * 60 * 1000);
+          } else if (
+            err?.name === 'TimeoutError' ||
+            errLower.includes('timed out') ||
+            errLower.includes('aborted due to timeout')
+          ) {
+            ai = getGenAI(true);
+            markGeminiModelCooldown(m, err, 90 * 1000);
           } else if (
             errStr.includes('ECONNRESET') ||
             errStr.includes('UND_ERR_SOCKET') ||

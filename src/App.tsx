@@ -793,10 +793,27 @@ export default function App() {
       const records = await fetchHistoryForUid(activeToken, activeSheetId, cleanUid);
       if (records && records.length > 0) {
         setItemReviewHistories(prev => {
-          const existingIds = new Set(prev.map(h => h.id));
-          const newRecords = records.filter(r => !existingIds.has(r.id));
-          if (newRecords.length === 0) return prev;
-          const merged = [...newRecords, ...prev];
+          const freshById = new Map(records.map(r => [r.id, r]));
+          let hasChanges = false;
+          const updatedPrev = prev.map(existing => {
+            const fresh = freshById.get(existing.id);
+            if (!fresh) return existing;
+            freshById.delete(existing.id);
+            if (
+              existing.status !== fresh.status ||
+              existing.nominal !== fresh.nominal ||
+              existing.catatan !== fresh.catatan ||
+              existing.timestamp !== fresh.timestamp ||
+              existing.actionType !== fresh.actionType
+            ) {
+              hasChanges = true;
+              return fresh;
+            }
+            return existing;
+          });
+          const newRecords = Array.from(freshById.values());
+          if (!hasChanges && newRecords.length === 0) return prev;
+          const merged = [...newRecords, ...updatedPrev];
           safeSetJson('op_app_cached_item_review_histories', merged, 50);
           return merged;
         });

@@ -102,7 +102,10 @@ export function sanitizeExtractedNonBbmReceiptData(raw: any): ExtractedNonBbmRec
       : 0;
 
   const rawConf = Number(safe.confidence);
-  const confidence = Number.isFinite(rawConf) ? Math.max(0, Math.min(100, Math.round(rawConf))) : 0;
+  const normalizedConf = rawConf > 0 && rawConf <= 1 ? rawConf * 100 : rawConf;
+  const confidence = Number.isFinite(normalizedConf)
+    ? Math.max(0, Math.min(100, Math.round(normalizedConf)))
+    : 0;
 
   // Consider readable if AI marked readable OR at least one valid receipt item with nominal > 0 was extracted
   const isReceiptReadable = Boolean(safe.isReceiptReadable) || items.length > 0;
