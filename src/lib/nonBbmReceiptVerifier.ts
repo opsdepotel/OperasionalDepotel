@@ -24,6 +24,9 @@ export interface VerifyNonBbmReceiptClientResult {
   skipped?: boolean;
   nonBbmVerified: string;
   nonBbmDetail?: string;
+  noTransaksiBBM?: string;
+  hasTollDuplicate?: boolean;
+  duplicateTollUids?: string[];
   persistedToSheet?: boolean;
   modelUsed?: string;
   escalated?: boolean;
@@ -196,12 +199,51 @@ export async function verifyNonBbmReceiptOnServer(
       }
 
       const extracted = sanitizeExtractedNonBbmReceiptData(json.extracted || {});
-      const evaluation = evaluateNonBbmReceiptVerification(extracted, params.nominalInput);
+      const fallbackEvaluation = evaluateNonBbmReceiptVerification(extracted, params.nominalInput);
+      const serverEval =
+        json.evaluation && typeof json.evaluation === 'object' ? json.evaluation : null;
+      const evaluation: NonBbmVerificationEvaluation = serverEval
+        ? {
+            ...fallbackEvaluation,
+            ...serverEval,
+            items: Array.isArray(serverEval.items)
+              ? serverEval.items
+              : fallbackEvaluation.items,
+            hasTollDuplicate: Boolean(
+              serverEval.hasTollDuplicate ?? json.hasTollDuplicate ?? fallbackEvaluation.hasTollDuplicate
+            ),
+            duplicateTollUids: Array.isArray(serverEval.duplicateTollUids)
+              ? serverEval.duplicateTollUids
+              : Array.isArray(json.duplicateTollUids)
+                ? json.duplicateTollUids
+                : fallbackEvaluation.duplicateTollUids,
+            tollSignatures: Array.isArray(serverEval.tollSignatures)
+              ? serverEval.tollSignatures
+              : fallbackEvaluation.tollSignatures,
+            tollSignaturesJoined:
+              typeof serverEval.tollSignaturesJoined === 'string'
+                ? serverEval.tollSignaturesJoined
+                : typeof json.noTransaksiBBM === 'string'
+                  ? json.noTransaksiBBM
+                  : fallbackEvaluation.tollSignaturesJoined,
+          }
+        : fallbackEvaluation;
 
       return {
         success: true,
-        nonBbmVerified: typeof json.nonBbmVerified === 'string' ? json.nonBbmVerified : evaluation.nonBbmVerified,
+        nonBbmVerified:
+          typeof json.nonBbmVerified === 'string'
+            ? json.nonBbmVerified
+            : evaluation.nonBbmVerified,
         nonBbmDetail: typeof json.nonBbmDetail === 'string' ? json.nonBbmDetail : '',
+        noTransaksiBBM:
+          typeof json.noTransaksiBBM === 'string'
+            ? json.noTransaksiBBM
+            : evaluation.tollSignaturesJoined || '',
+        hasTollDuplicate: Boolean(json.hasTollDuplicate ?? evaluation.hasTollDuplicate),
+        duplicateTollUids: Array.isArray(json.duplicateTollUids)
+          ? json.duplicateTollUids
+          : evaluation.duplicateTollUids || [],
         persistedToSheet: Boolean(json.persistedToSheet),
         modelUsed: json.modelUsed,
         escalated: Boolean(json.escalated),
@@ -234,7 +276,12 @@ export function triggerPostSaveNonBbmVerification(
   params: VerifyNonBbmReceiptClientRequest & {
     itemId: string;
     spreadsheetId?: string;
-    onVerified?: (nonBbmVerified: string, persistedToSheet: boolean, nonBbmDetail?: string) => void;
+    onVerified?: (
+      nonBbmVerified: string,
+      persistedToSheet: boolean,
+      nonBbmDetail?: string,
+      noTransaksiBBM?: string
+    ) => void;
   }
 ): void {
   void (async () => {
@@ -267,7 +314,8 @@ export function triggerPostSaveNonBbmVerification(
         params.onVerified?.(
           res.nonBbmVerified,
           Boolean(res.persistedToSheet),
-          res.nonBbmDetail || ''
+          res.nonBbmDetail || '',
+          res.noTransaksiBBM || undefined
         );
       }
     } catch (err) {

@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useEffect, useRef, useCallback, useMemo, lazy, Suspense } from 'react';
+import React, { useState, useEffect, useRef, useCallback, useMemo, useDeferredValue, lazy, Suspense } from 'react';
 import { createPortal } from 'react-dom';
 import { useBackHandler } from './hooks/useBackHandler';
 import { User } from 'firebase/auth';
@@ -839,6 +839,7 @@ export default function App() {
 
   // Search/Filter state
   const [searchQuery, setSearchQuery] = useState('');
+  const deferredSearchQuery = useDeferredValue(searchQuery);
   const [statusFilter, setStatusFilter] = useState<string>('ALL');
   const [dashboardTab, setDashboardTab] = useState<'APPROVAL' | 'SUBMISSION'>(() => {
     try {
@@ -880,12 +881,17 @@ export default function App() {
   const [closedPageSize, setClosedPageSize] = useState<number>(30);
   const closedListTopRef = useRef<HTMLDivElement | null>(null);
 
+  // Reset search query when switching dashboard filter, role, or tab
+  useEffect(() => {
+    setSearchQuery('');
+  }, [statusFilter, activeRole, dashboardTab]);
+
   // Reset pagination to page 1 whenever filters or role/tab change
   useEffect(() => {
     setClosedPage(1);
   }, [
     statusFilter,
-    searchQuery,
+    deferredSearchQuery,
     closedUserFilter,
     closedDivisiFilter,
     closedStartDateFilter,
@@ -2755,8 +2761,14 @@ export default function App() {
             nominalInput: Number(savedItem.nominal) || 0,
             tanggalInput: savedItem.tanggalPenggunaan || '',
             keteranganInput: savedItem.keterangan || '',
-            onVerified: (verifiedStatus, persistedToSheet, nonBbmDetail) => {
-              handlePostSaveNonBbmVerified(savedItem, verifiedStatus, persistedToSheet, nonBbmDetail);
+            onVerified: (verifiedStatus, persistedToSheet, nonBbmDetail, noTransaksiBBM) => {
+              handlePostSaveNonBbmVerified(
+                savedItem,
+                verifiedStatus,
+                persistedToSheet,
+                nonBbmDetail,
+                noTransaksiBBM
+              );
             },
           });
         }
@@ -4478,16 +4490,21 @@ export default function App() {
     [token, spreadsheetId]
   );
 
-  // Non-BBM Receipt AI Verification callbacks (stored in BBMVerified column, surfaced exclusively on Administrator Dashboard)
+  // Non-BBM Receipt AI Verification callbacks (stored in BBMVerified column, surfaced for Approvers & Administrator)
   const handlePostSaveNonBbmVerified = useCallback(
     async (
       item: UsageReportItem,
       nextVerified: string,
       persistedToSheet: boolean,
-      nextDetail?: string
+      nextDetail?: string,
+      nextNoTransaksiBBM?: string
     ) => {
       if (!item?.id || !nextVerified) return;
       const targetIdUpper = item.id.trim().toUpperCase();
+      const hasNewNoTrx = typeof nextNoTransaksiBBM === 'string' && nextNoTransaksiBBM.trim().length > 0;
+      const resolvedNoTransaksi = hasNewNoTrx
+        ? nextNoTransaksiBBM!.trim()
+        : item.noTransaksiBBM || '';
 
       if (!persistedToSheet && token && spreadsheetId) {
         try {
@@ -4496,6 +4513,7 @@ export default function App() {
             bbmVerified: nextVerified,
             nonBbmVerified: nextVerified,
             ...(nextDetail !== undefined ? { nonBbmDetail: nextDetail } : {}),
+            ...(hasNewNoTrx ? { noTransaksiBBM: resolvedNoTransaksi } : {}),
           });
         } catch (err) {
           console.warn('[handlePostSaveNonBbmVerified] Client fallback updateUsageItem failed:', err);
@@ -4510,6 +4528,7 @@ export default function App() {
                 bbmVerified: nextVerified,
                 nonBbmVerified: nextVerified,
                 ...(nextDetail !== undefined ? { nonBbmDetail: nextDetail } : {}),
+                ...(hasNewNoTrx ? { noTransaksiBBM: resolvedNoTransaksi } : {}),
               }
             : u
         );
@@ -4520,6 +4539,7 @@ export default function App() {
         bbmVerified: nextVerified,
         nonBbmVerified: nextVerified,
         nonBbmDetail: nextDetail,
+        ...(hasNewNoTrx ? { noTransaksiBBM: resolvedNoTransaksi } : {}),
       });
     },
     [token, spreadsheetId]
@@ -4530,12 +4550,17 @@ export default function App() {
       item: UsageReportItem,
       nextVerified: string,
       nextDetail: string,
-      alreadyPersistedOnServer?: boolean
+      alreadyPersistedOnServer?: boolean,
+      nextNoTransaksiBBM?: string
     ) => {
       if (activeRole !== Role.ADMINISTRATOR) return;
       const targetIdUpper = item.id.trim().toUpperCase();
       const currentToken = token || 'mock_demo_token';
       const currentSheetId = spreadsheetId || 'mock_sheet_id';
+      const hasNewNoTrx = typeof nextNoTransaksiBBM === 'string' && nextNoTransaksiBBM.trim().length > 0;
+      const resolvedNoTransaksi = hasNewNoTrx
+        ? nextNoTransaksiBBM!.trim()
+        : item.noTransaksiBBM || '';
 
       if (!alreadyPersistedOnServer) {
         await updateUsageItem(currentToken, currentSheetId, {
@@ -4543,6 +4568,7 @@ export default function App() {
           bbmVerified: nextVerified,
           nonBbmVerified: nextVerified,
           nonBbmDetail: nextDetail,
+          noTransaksiBBM: resolvedNoTransaksi,
         });
       }
 
@@ -4554,6 +4580,7 @@ export default function App() {
                 bbmVerified: nextVerified,
                 nonBbmVerified: nextVerified,
                 nonBbmDetail: nextDetail,
+                ...(hasNewNoTrx ? { noTransaksiBBM: resolvedNoTransaksi } : {}),
               }
             : u
         );
@@ -4564,6 +4591,7 @@ export default function App() {
         bbmVerified: nextVerified,
         nonBbmVerified: nextVerified,
         nonBbmDetail: nextDetail,
+        ...(hasNewNoTrx ? { noTransaksiBBM: resolvedNoTransaksi } : {}),
       });
     },
     [activeRole, token, spreadsheetId]
@@ -4964,6 +4992,23 @@ export default function App() {
     return map;
   }, [usageItems]);
 
+  const historiesByRequestIdMap = useMemo(() => {
+    const map = new Map<string, ItemReviewHistory[]>();
+    for (const h of itemReviewHistories) {
+      if (h.requestUid) {
+        const list = map.get(h.requestUid);
+        if (list) list.push(h);
+        else map.set(h.requestUid, [h]);
+      }
+      if (h.itemUid && h.itemUid !== h.requestUid) {
+        const list = map.get(h.itemUid);
+        if (list) list.push(h);
+        else map.set(h.itemUid, [h]);
+      }
+    }
+    return map;
+  }, [itemReviewHistories]);
+
   const getClosingDate = useCallback((req: BudgetRequest): Date | null => {
     const reqItems = usageItemsByRequestIdMap.get(req.id) || [];
     if (reqItems.length > 0) {
@@ -5058,7 +5103,8 @@ export default function App() {
 
   // Filtering Logic for requests list on Dashboard (memoized with O(1) lookups)
   const filteredRequests = useMemo(() => {
-    const normalizedSearchQuery = searchQuery ? searchQuery.toLowerCase() : '';
+    const normalizedSearchQuery = deferredSearchQuery.trim().toLowerCase();
+    const isExplicitEmailSearch = normalizedSearchQuery.includes('@');
     const userEmailLower = userProfile?.email?.toLowerCase() || '';
     const userEmailTrimmedLower = userProfile?.email?.trim().toLowerCase() || '';
 
@@ -5093,10 +5139,10 @@ export default function App() {
       // Role based scoping
       if (activeRole === Role.USER || ((activeRole === Role.MANAGER || activeRole === Role.FINANCE) && dashboardTab === 'SUBMISSION')) {
         // User only sees their own requests in submission mode
-        if (r.userEmail.toLowerCase() !== userEmailLower) return false;
+        if ((r.userEmail || '').toLowerCase() !== userEmailLower) return false;
       } else if (activeRole === Role.MANAGER) {
         // Manager sees requests assigned to them
-        if (userEmailLower && r.managerEmail.toLowerCase() !== userEmailLower) return false;
+        if (userEmailLower && (r.managerEmail || '').toLowerCase() !== userEmailLower) return false;
       }
       // DIREKTUR, FINANCE & ADMINISTRATOR see all requests across the organization!
       // Finance sees everything in APPROVAL mode!
@@ -5110,19 +5156,20 @@ export default function App() {
         }
       }
 
-      // Text search query
+      // Text search query (matched against visible fields; explicit email search supported when typing '@')
       if (normalizedSearchQuery) {
-        const matchId = r.id.toLowerCase().includes(normalizedSearchQuery);
-        const matchDesc = r.keterangan.toLowerCase().includes(normalizedSearchQuery);
-        const matchSite = r.siteId.toLowerCase().includes(normalizedSearchQuery);
-        const matchUser = r.userEmail.toLowerCase().includes(normalizedSearchQuery);
+        const reqEmail = r.userEmail || '';
+        const matchId = (r.id || '').toLowerCase().includes(normalizedSearchQuery);
+        const matchDesc = (r.keterangan || '').toLowerCase().includes(normalizedSearchQuery);
+        const matchSite = (r.siteId || '').toLowerCase().includes(normalizedSearchQuery);
 
-        const requesterProfile = profilesByEmailMap.get(r.userEmail.toLowerCase());
-        const matchName = requesterProfile?.nama ? requesterProfile.nama.toLowerCase().includes(normalizedSearchQuery) : false;
-        const matchUserId = requesterProfile?.userId ? requesterProfile.userId.toLowerCase().includes(normalizedSearchQuery) : false;
+        const requesterProfile = profilesByEmailMap.get(reqEmail.trim().toLowerCase());
+        const visibleRequesterName = requesterProfile?.nama || requesterProfile?.userId || reqEmail;
+        const matchName = visibleRequesterName.toLowerCase().includes(normalizedSearchQuery);
         const matchDivisi = requesterProfile?.divisi ? requesterProfile.divisi.toLowerCase().includes(normalizedSearchQuery) : false;
+        const matchEmail = isExplicitEmailSearch && reqEmail.toLowerCase().includes(normalizedSearchQuery);
 
-        if (!matchId && !matchDesc && !matchSite && !matchUser && !matchName && !matchUserId && !matchDivisi) return false;
+        if (!matchId && !matchDesc && !matchSite && !matchName && !matchDivisi && !matchEmail) return false;
       }
 
       // DIREKTUR Role UID Filter: APPROVAL group = direct subordinates (MANAGER & FINANCE), MONITORING group = all other UIDs
@@ -5167,14 +5214,18 @@ export default function App() {
           } else if (activeRole === Role.FINANCE && dashboardTab !== 'SUBMISSION') {
             if (!isOpBiasaRequest(r)) return false;
             if (r.status !== RequestStatus.APPROVED && r.status !== RequestStatus.PARTIALLY_APPROVED) return false;
-            if (isFinanceApprovedOpRequest(r, itemReviewHistories)) return false;
+            const reqHistories = historiesByRequestIdMap.get(r.id) || [];
+            if (isFinanceApprovedOpRequest(r, reqHistories)) return false;
           } else {
+            const reqHistories = historiesByRequestIdMap.get(r.id) || [];
             const isPendingManager = r.status === RequestStatus.PENDING_APPROVAL;
-            const isPendingFinance = isOpBiasaRequest(r) && (r.status === RequestStatus.APPROVED || r.status === RequestStatus.PARTIALLY_APPROVED) && !isFinanceApprovedOpRequest(r, itemReviewHistories);
+            const isPendingFinance = isOpBiasaRequest(r) && (r.status === RequestStatus.APPROVED || r.status === RequestStatus.PARTIALLY_APPROVED) && !isFinanceApprovedOpRequest(r, reqHistories);
             if (!isPendingManager && !isPendingFinance) return false;
           }
         } else if (statusFilter === 'APPROVED') {
-          if (!isPendingTransferRequest(r, itemReviewHistories, usageItems)) return false;
+          const reqHistories = historiesByRequestIdMap.get(r.id) || [];
+          const reqUsageItems = usageItemsByRequestIdMap.get(r.id) || [];
+          if (!isPendingTransferRequest(r, reqHistories, reqUsageItems)) return false;
         } else if (statusFilter === 'TRANSFERRED') {
           if (r.status !== RequestStatus.TRANSFERRED && r.status !== RequestStatus.TRANSFER_BERTAHAP) return false;
         } else if (statusFilter === 'REPORTING') {
@@ -5249,12 +5300,11 @@ export default function App() {
     dashboardTab,
     userProfile?.email,
     statusFilter,
-    searchQuery,
+    deferredSearchQuery,
     profiles,
     profilesByEmailMap,
-    usageItems,
     usageItemsByRequestIdMap,
-    itemReviewHistories,
+    historiesByRequestIdMap,
     closedUserFilter,
     closedDivisiFilter,
     closedStartDateFilter,
@@ -6058,9 +6108,19 @@ export default function App() {
                           placeholder="Cari UID, nama pemohon, lokasi, keterangan..."
                           value={searchQuery}
                           onChange={(e) => setSearchQuery(e.target.value)}
-                          className="w-full pl-9 pr-4 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:border-indigo-500 focus:bg-white focus:ring-1 focus:ring-indigo-500/30 transition-all outline-none"
+                          className="w-full pl-9 pr-9 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:border-indigo-500 focus:bg-white focus:ring-1 focus:ring-indigo-500/30 transition-all outline-none"
                         />
-                        <Search className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
+                        <Search className="w-4 h-4 text-slate-400 absolute left-3 top-2.5 pointer-events-none" />
+                        {searchQuery && (
+                          <button
+                            type="button"
+                            onClick={() => setSearchQuery('')}
+                            className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 p-0.5 cursor-pointer"
+                            aria-label="Hapus pencarian"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        )}
                       </div>
 
                       {statusFilter === 'CLOSED' && activeRole === Role.FINANCE && (
@@ -6313,6 +6373,7 @@ export default function App() {
                       <div className="space-y-3">
                         {displayedRequests.map((req) => {
                           const reqItems = usageItemsByRequestIdMap.get(req.id) || [];
+                          const reqHistories = historiesByRequestIdMap.get(req.id) || [];
                           const rejectedItems = reqItems.filter(i => i.statusManager === ItemStatus.REJECTED || i.statusAdmin === ItemStatus.REJECTED);
                           const hasRejectedItems = rejectedItems.length > 0;
                           const isFullyApprovedByAdmin = reqItems.length > 0 && reqItems.every(i => i.statusAdmin === ItemStatus.APPROVED);
@@ -6396,8 +6457,8 @@ export default function App() {
                                   <span className="font-semibold text-emerald-600">
                                     {(() => {
                                       const isOp = isOpBiasaRequest(req) || req.id.startsWith('OP-');
-                                      const finApproved = getFinanceApprovedAmount(req, itemReviewHistories, usageItems);
-                                      const hasFinApproval = itemReviewHistories.some(h => (h.requestUid === req.id || h.itemUid === req.id) && h.actionType === 'APPROVAL_FINANCE') ||
+                                      const finApproved = getFinanceApprovedAmount(req, reqHistories, reqItems);
+                                      const hasFinApproval = reqHistories.some(h => (h.requestUid === req.id || h.itemUid === req.id) && h.actionType === 'APPROVAL_FINANCE') ||
                                         !!req.adminComment ||
                                         [RequestStatus.PENDING_PENGAJUAN_TRANSFER, RequestStatus.TRANSFER_BERTAHAP, RequestStatus.TRANSFERRED, RequestStatus.REPORTING, RequestStatus.REVIEW_MANAGER, RequestStatus.REVIEW_ADMIN, RequestStatus.CLOSED].includes(req.status);
 
@@ -6423,7 +6484,7 @@ export default function App() {
                                 </div>
                               </div>
 
-                              {(req.status === RequestStatus.TRANSFER_BERTAHAP || (getTransferBertahap(req, itemReviewHistories, usageItems) && (req.adminActionAmount || 0) > 0)) && (
+                              {(req.status === RequestStatus.TRANSFER_BERTAHAP || (getTransferBertahap(req, reqHistories, reqItems) && (req.adminActionAmount || 0) > 0)) && (
                                 <div className="text-left">
                                   <span className="text-[9px] font-bold text-cyan-700 bg-cyan-50 px-2.5 py-1 rounded-md uppercase tracking-wider border border-cyan-200/60 inline-block">
                                     Transfer Bertahap
@@ -7100,7 +7161,7 @@ export default function App() {
                                         <>
                                           {(req.status === RequestStatus.APPROVED || 
                                              req.status === RequestStatus.PARTIALLY_APPROVED) && (
-                                            isOpBiasaRequest(req) && !isFinanceApprovedOpRequest(req, itemReviewHistories) ? (
+                                            isOpBiasaRequest(req) && !isFinanceApprovedOpRequest(req, reqHistories) ? (
                                               <button
                                                 type="button"
                                                 onClick={() => setReviewBudgetReq(req)}
@@ -7110,7 +7171,7 @@ export default function App() {
                                               </button>
                                             ) : (
                                               <div className="flex flex-col items-end gap-1.5">
-                                                {usageItems.some(i => i.requestId === req.id) && (
+                                                {reqItems.length > 0 && (
                                                   <button
                                                     type="button"
                                                     onClick={() => {
@@ -7134,9 +7195,9 @@ export default function App() {
                                             )
                                           )}
 
-                                          {(req.status === RequestStatus.PENDING_TALANGAN_TRANSFER || req.status === RequestStatus.PENDING_PENGAJUAN_TRANSFER || req.status === RequestStatus.TRANSFER_BERTAHAP || (isOpBiasaRequest(req) && req.status !== RequestStatus.CLOSED && req.status !== RequestStatus.APPROVED && req.status !== RequestStatus.PARTIALLY_APPROVED && req.status !== RequestStatus.PENDING_APPROVAL && req.status !== RequestStatus.REJECTED && req.status !== RequestStatus.CANCELLED && getTransferBertahap(req, itemReviewHistories, usageItems))) && (
+                                          {(req.status === RequestStatus.PENDING_TALANGAN_TRANSFER || req.status === RequestStatus.PENDING_PENGAJUAN_TRANSFER || req.status === RequestStatus.TRANSFER_BERTAHAP || (isOpBiasaRequest(req) && req.status !== RequestStatus.CLOSED && req.status !== RequestStatus.APPROVED && req.status !== RequestStatus.PARTIALLY_APPROVED && req.status !== RequestStatus.PENDING_APPROVAL && req.status !== RequestStatus.REJECTED && req.status !== RequestStatus.CANCELLED && getTransferBertahap(req, reqHistories, reqItems))) && (
                                             <div className="flex flex-col items-end gap-1.5">
-                                              {usageItems.some(i => i.requestId === req.id) && (
+                                              {reqItems.length > 0 && (
                                                 <button
                                                   type="button"
                                                   onClick={() => {

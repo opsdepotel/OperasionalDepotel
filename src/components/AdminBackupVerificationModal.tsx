@@ -1291,11 +1291,11 @@ export const AdminBackupVerificationModal: React.FC<AdminBackupVerificationModal
                   ? 'Semua Backup Genset Terverifikasi'
                   : 'Tidak Ada Data yang Cocok'}
               </h3>
-              <p className="text-xs text-slate-500 mt-1">
-                {pendingBackupActivities.length === 0
-                  ? 'Tidak ada aktivitas dengan IsBackup = TRUE yang belum terverifikasi saat ini.'
-                  : 'Coba ubah kata kunci pencarian untuk menemukan aktivitas backup genset.'}
-              </p>
+              {pendingBackupActivities.length > 0 && (
+                <p className="text-xs text-slate-500 mt-1">
+                  Coba ubah kata kunci pencarian untuk menemukan aktivitas backup genset.
+                </p>
+              )}
             </div>
           ) : (
             <>

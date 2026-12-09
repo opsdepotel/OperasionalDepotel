@@ -96,7 +96,8 @@ interface UsageReportFormProps {
     item: UsageReportItem,
     nonBbmVerified: string,
     persistedToSheet: boolean,
-    nonBbmDetail?: string
+    nonBbmDetail?: string,
+    noTransaksiBBM?: string
   ) => void;
 }
 
@@ -683,10 +684,16 @@ export const UsageReportForm: React.FC<UsageReportFormProps> = ({
           platNomorKendaraan: cleanedPlatNomor,
           isGenset: resolvedIsGenset,
           bbmVerified: isBBM ? finalBbmVerified : preservedNonBbmStatus,
-          noTransaksiBBM:
-            !isBBM || isRejectedItemResubmitByUser || Boolean(selectedFile) || needsPostSaveVerification
-              ? ''
-              : editingItem.noTransaksiBBM || '',
+          noTransaksiBBM: isBBM
+            ? (isRejectedItemResubmitByUser || Boolean(selectedFile) || needsPostSaveVerification
+                ? ''
+                : editingItem.noTransaksiBBM || '')
+            : (editingItem.isBBM ||
+                isRejectedItemResubmitByUser ||
+                Boolean(selectedFile) ||
+                needsNonBbmPostSaveVerification
+                ? ''
+                : editingItem.noTransaksiBBM || ''),
           nonBbmVerified: preservedNonBbmStatus,
           nonBbmDetail:
             isBBM || needsNonBbmPostSaveVerification
@@ -747,8 +754,14 @@ export const UsageReportForm: React.FC<UsageReportFormProps> = ({
           nominalInput: amount,
           tanggalInput: tanggal,
           keteranganInput: keterangan.trim(),
-          onVerified: (verifiedStatus, persistedToSheet, nonBbmDetail) => {
-            onPostSaveNonBbmVerified?.(savedItemForPostSave, verifiedStatus, persistedToSheet, nonBbmDetail);
+          onVerified: (verifiedStatus, persistedToSheet, nonBbmDetail, noTransaksiBBM) => {
+            onPostSaveNonBbmVerified?.(
+              savedItemForPostSave,
+              verifiedStatus,
+              persistedToSheet,
+              nonBbmDetail,
+              noTransaksiBBM
+            );
           },
         });
       }

@@ -13,6 +13,12 @@ export interface NonBbmReceiptSubItem {
   nominal: number;
   isHandwritten: boolean;
   catatan: string;
+  isToll?: boolean;
+  tollGate?: string;
+  receiptTime?: string;
+  receiptRef?: string;
+  tollSignature?: string;
+  duplicateOfRequestUid?: string;
 }
 
 export interface ExtractedNonBbmReceiptData {
@@ -34,6 +40,10 @@ export interface NonBbmVerificationEvaluation {
   hasHandwritten: boolean;
   items: NonBbmReceiptSubItem[];
   summary: string;
+  tollSignatures?: string[];
+  tollSignaturesJoined?: string;
+  hasTollDuplicate?: boolean;
+  duplicateTollUids?: string[];
 }
 
 export interface NonBbmPersistedDetail {
@@ -48,6 +58,16 @@ export interface NonBbmPersistedDetail {
   confidence: number;
   summary: string;
   checkedAt: string;
+}
+
+export interface ParsedTollSignature {
+  raw: string;
+  ymd: string;
+  time: string;
+  hhmm: string;
+  nominal: number;
+  gate: string;
+  ref: string;
 }
 
 /**
@@ -76,6 +96,170 @@ export function parseNonBbmNominal(raw: any): number {
   return Number.isFinite(num) && num > 0 ? Math.round(num) : 0;
 }
 
+function normalizeTollDateToCompactYmd(raw?: string): string {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  const ymd = s.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})/);
+  if (ymd) {
+    const y = Number(ymd[1]);
+    const m = Number(ymd[2]);
+    const d = Number(ymd[3]);
+    if (y >= 2020 && y <= 2099 && m >= 1 && m <= 12 && d >= 1 && d <= 31) {
+      return `${y}${String(m).padStart(2, '0')}${String(d).padStart(2, '0')}`;
+    }
+  }
+  const dmy = s.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{2,4})/);
+  if (dmy) {
+    const d = Number(dmy[1]);
+    const m = Number(dmy[2]);
+    let y = Number(dmy[3]);
+    if (y < 100) y += 2000;
+    if (y >= 2020 && y <= 2099 && m >= 1 && m <= 12 && d >= 1 && d <= 31) {
+      return `${y}${String(m).padStart(2, '0')}${String(d).padStart(2, '0')}`;
+    }
+  }
+  return '';
+}
+
+function normalizeTollTimeTokens(raw?: string): { timeToken: string; hhmm: string } {
+  const s = String(raw || '').trim();
+  if (!s) return { timeToken: '', hhmm: '' };
+  const m = s.match(/(\d{1,2})[:.](\d{2})(?:[:.](\d{2}))?/);
+  if (!m) return { timeToken: '', hhmm: '' };
+  const hh = Number(m[1]);
+  const mm = Number(m[2]);
+  const ss = m[3] !== undefined ? Number(m[3]) : null;
+  if (hh < 0 || hh > 23 || mm < 0 || mm > 59) return { timeToken: '', hhmm: '' };
+  if (ss !== null && (ss < 0 || ss > 59)) return { timeToken: '', hhmm: '' };
+
+  const hhStr = String(hh).padStart(2, '0');
+  const mmStr = String(mm).padStart(2, '0');
+  const hhmm = `${hhStr}${mmStr}`;
+  const timeToken = ss !== null ? `${hhmm}${String(ss).padStart(2, '0')}` : hhmm;
+  return { timeToken, hhmm };
+}
+
+function normalizeTollGateToken(tollGate?: string, jenis?: string): string {
+  const raw = String(tollGate || '').trim() || String(jenis || '').trim();
+  if (!raw) return '';
+  const stripped = raw
+    .toUpperCase()
+    .replace(
+      /\b(STRUK|KARCIS|NOTA|BON|KUITANSI|GERBANG|RAMP|TOLL|TOL|JASA\s*MARGA|JASAMARGA|ASTRA\s*INFRA|ASTRA|HUTAMA\s*KARYA|E-?TOLL|MANDIRI|FLAZZ|BRIZZI|TAPCASH|FLO|GOL(?:ONGAN)?[\s\-]*[1-5IVX]+|GT)\b/g,
+      ' '
+    )
+    .replace(/[^A-Z0-9]/g, '')
+    .trim();
+  return stripped.slice(0, 18);
+}
+
+function normalizeTollRefToken(raw?: string): string {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  const stripped = s
+    .toUpperCase()
+    .replace(/^(?:NO(?:MOR)?\.?\s*)?(?:RESI|REF(?:ERENSI|F)?|TRX|GARDU|KARTU|CARD|TRACE|STAN|SEQ|CN|SN)\s*[:#\-=.]*\s*/i, '')
+    .replace(/[^A-Z0-9]/g, '')
+    .trim();
+  if (!stripped || /^0+$/.test(stripped) || stripped.length < 2) return '';
+  return stripped.slice(0, 16);
+}
+
+export function isPrintedTollReceiptSubItem(item: NonBbmReceiptSubItem): boolean {
+  if (!item || item.isHandwritten) return false;
+  if (item.isToll) return true;
+  const hay = `${item.jenis || ''} ${item.tollGate || ''}`.toLowerCase();
+  return /\b(tol|toll|jasamarga|jasa\s*marga|gerbang\s*tol|e-?toll|etoll)\b/i.test(hay);
+}
+
+export function buildTollReceiptSignature(item: NonBbmReceiptSubItem): string {
+  if (!isPrintedTollReceiptSubItem(item)) return '';
+  const nominal = Math.round(Number(item.nominal) || 0);
+  if (nominal <= 0) return '';
+
+  const ymd = normalizeTollDateToCompactYmd(item.tanggal);
+  const { timeToken } = normalizeTollTimeTokens(item.receiptTime);
+  if (!ymd || !timeToken) return '';
+
+  const gate = normalizeTollGateToken(item.tollGate, item.jenis) || '-';
+  const ref = normalizeTollRefToken(item.receiptRef) || '-';
+  return `TOL|${ymd}|${timeToken}|${nominal}|${gate}|${ref}`;
+}
+
+export function parseTollSignaturesFromStored(raw?: string): ParsedTollSignature[] {
+  const str = String(raw || '').trim();
+  if (!str) return [];
+  const parts = str.split(/[;\n]+/).map((p) => p.trim()).filter(Boolean);
+  const parsed: ParsedTollSignature[] = [];
+
+  for (const part of parts) {
+    if (!part.toUpperCase().startsWith('TOL|')) continue;
+    const segs = part.split('|');
+    if (segs.length < 4) continue;
+    const ymd = String(segs[1] || '').replace(/[^0-9]/g, '');
+    const time = String(segs[2] || '').replace(/[^0-9]/g, '');
+    const nominal = Math.round(Number(segs[3]) || 0);
+    const gate = String(segs[4] || '-').trim().toUpperCase() || '-';
+    const ref = String(segs[5] || '-').trim().toUpperCase() || '-';
+    if (ymd.length !== 8 || (time.length !== 4 && time.length !== 6) || nominal <= 0) continue;
+    parsed.push({
+      raw: part,
+      ymd,
+      time,
+      hhmm: time.slice(0, 4),
+      nominal,
+      gate,
+      ref,
+    });
+  }
+
+  return parsed;
+}
+
+export function areTollSignaturesDuplicate(a: ParsedTollSignature, b: ParsedTollSignature): boolean {
+  if (a.ymd !== b.ymd || a.nominal !== b.nominal || a.hhmm !== b.hhmm) {
+    return false;
+  }
+
+  const bothHaveSeconds = a.time.length === 6 && b.time.length === 6;
+  if (bothHaveSeconds && a.time !== b.time) {
+    return false;
+  }
+
+  const hasRefA = a.ref !== '-' && a.ref.length >= 3;
+  const hasRefB = b.ref !== '-' && b.ref.length >= 3;
+  const refMatches = hasRefA && hasRefB && (a.ref.includes(b.ref) || b.ref.includes(a.ref));
+  if (hasRefA && hasRefB && !refMatches) {
+    return false;
+  }
+
+  const hasGateA = a.gate !== '-' && a.gate.length >= 2;
+  const hasGateB = b.gate !== '-' && b.gate.length >= 2;
+  const gateMatches = hasGateA && hasGateB && (a.gate.includes(b.gate) || b.gate.includes(a.gate));
+  if (hasGateA && hasGateB && !gateMatches) {
+    return false;
+  }
+
+  if (!bothHaveSeconds && !gateMatches && !refMatches) {
+    return false;
+  }
+
+  return true;
+}
+
+export function collectTollSignaturesFromItems(items: NonBbmReceiptSubItem[]): string[] {
+  const unique: string[] = [];
+  const seen = new Set<string>();
+  for (const it of items || []) {
+    const sig = it.tollSignature || buildTollReceiptSignature(it);
+    if (sig && !seen.has(sig)) {
+      seen.add(sig);
+      unique.push(sig);
+    }
+  }
+  return unique;
+}
+
 export function sanitizeExtractedNonBbmReceiptData(raw: any): ExtractedNonBbmReceiptData {
   const safe = raw && typeof raw === 'object' ? raw : {};
 
@@ -84,13 +268,38 @@ export function sanitizeExtractedNonBbmReceiptData(raw: any): ExtractedNonBbmRec
     .map((entry: any) => {
       const obj = entry && typeof entry === 'object' ? entry : {};
       const nominal = parseNonBbmNominal(obj.nominal);
-      return {
-        jenis: String(obj.jenis || '').trim().slice(0, 80) || 'Bon / Nota',
-        tanggal: String(obj.tanggal || '').trim().slice(0, 20),
+      const jenis = String(obj.jenis || '').trim().slice(0, 80) || 'Bon / Nota';
+      const tanggal = String(obj.tanggal || '').trim().slice(0, 20);
+      const isHandwritten = Boolean(obj.isHandwritten);
+      const catatan = String(obj.catatan || '').trim().slice(0, 120);
+      const isToll =
+        Boolean(obj.isToll) ||
+        (!isHandwritten && /\b(tol|toll|jasamarga|jasa\s*marga|gerbang\s*tol|e-?toll|etoll)\b/i.test(jenis));
+      const tollGate = String(obj.tollGate || '').trim().slice(0, 50);
+      const receiptTime = String(obj.receiptTime || '').trim().slice(0, 16);
+      const receiptRef = String(obj.receiptRef || '').trim().slice(0, 30);
+
+      const subItem: NonBbmReceiptSubItem = {
+        jenis,
+        tanggal,
         nominal,
-        isHandwritten: Boolean(obj.isHandwritten),
-        catatan: String(obj.catatan || '').trim().slice(0, 120),
+        isHandwritten,
+        catatan,
+        ...(isToll ? { isToll: true } : {}),
+        ...(tollGate ? { tollGate } : {}),
+        ...(receiptTime ? { receiptTime } : {}),
+        ...(receiptRef ? { receiptRef } : {}),
       };
+
+      const sig = String(obj.tollSignature || '').trim() || buildTollReceiptSignature(subItem);
+      if (sig) {
+        subItem.tollSignature = sig;
+      }
+      if (obj.duplicateOfRequestUid) {
+        subItem.duplicateOfRequestUid = String(obj.duplicateOfRequestUid).trim().slice(0, 40);
+      }
+
+      return subItem;
     })
     .filter((it) => it.nominal > 0);
 
@@ -146,6 +355,10 @@ export function classifyNonBbmVerifiedStatus(raw?: string): 'MATCHED' | 'MISMATC
   return 'MISMATCH';
 }
 
+export function isNonBbmTollDuplicateStatus(raw?: string): boolean {
+  return String(raw || '').trim().toLowerCase().startsWith('duplikat nota tol');
+}
+
 /**
  * Parses summary metrics (totalNota, receiptCount, selisih) directly from a persisted BBMVerified string
  * such as "Sesuai (Rp 30.000 | 3 bon)" or "Selisih Nominal (Nota Rp 30.000 vs Input Rp 35.000 | 3 bon)".
@@ -158,17 +371,17 @@ export function parseNonBbmSummaryFromBbmVerified(
   if (!str) return null;
 
   const nominalInput = Math.max(0, Math.round(Number(nominalInputRaw) || 0));
-  const bonMatch = str.match(/(\d+)\s*bon\b/i);
+  const bonMatch = str.match(/\|\s*(\d+)\s*bon\b/i) || str.match(/(\d+)\s*bon\b/i);
   const receiptCount = bonMatch ? Math.max(0, Number(bonMatch[1]) || 0) : 0;
 
-  // Pattern 1: "Selisih Nominal (Nota Rp 30.000 vs Input Rp 35.000 | 3 bon)"
+  // Pattern 1: "Selisih Nominal (Nota Rp 30.000 vs Input Rp 35.000 | 3 bon)" or "Duplikat Nota Tol ... • Nota Rp 30.000 ..."
   const selisihMatch = str.match(/Nota\s+Rp\s*([0-9.,]+)/i);
   if (selisihMatch && selisihMatch[1]) {
     const totalNota = parseNonBbmNominal(selisihMatch[1]);
     return {
       totalNota,
       receiptCount,
-      selisih: totalNota - nominalInput,
+      selisih: nominalInput > 0 ? totalNota - nominalInput : 0,
     };
   }
 
@@ -200,6 +413,9 @@ export function evaluateNonBbmReceiptVerification(
   const selisih = totalNota - nominalInput;
   const bonCount = extracted.items.length;
 
+  const tollSignatures = collectTollSignaturesFromItems(extracted.items);
+  const tollSignaturesJoined = tollSignatures.join(';');
+
   if (bonCount === 0 || totalNota <= 0) {
     return {
       nonBbmVerified: 'Nota tidak terbaca',
@@ -211,13 +427,62 @@ export function evaluateNonBbmReceiptVerification(
       hasHandwritten: extracted.hasHandwritten,
       items: [],
       summary: extracted.summary || 'Nominal pada nota tidak dapat terbaca.',
+      tollSignatures: [],
+      tollSignaturesJoined: '',
     };
   }
 
   const totalFmt = formatNonBbmRupiah(totalNota);
   const bonLabel = `${bonCount} bon`;
 
-  // When nominalInput is 0 (e.g. standalone lab photo test without input nominal), report extracted total cleanly
+  // Detect intra-photo duplicate toll slips (e.g., identical slip copied twice in the same collage)
+  const parsedOwnSigs: Array<{ idx: number; parsed: ParsedTollSignature }> = [];
+  let intraDuplicateCount = 0;
+  const markedItems = extracted.items.map((item, idx) => {
+    const sigStr = item.tollSignature || buildTollReceiptSignature(item);
+    const parsedList = sigStr ? parseTollSignaturesFromStored(sigStr) : [];
+    const parsedSig = parsedList[0];
+    if (parsedSig) {
+      const matchedEarlier = parsedOwnSigs.find((prev) => areTollSignaturesDuplicate(prev.parsed, parsedSig));
+      if (matchedEarlier) {
+        intraDuplicateCount++;
+        return {
+          ...item,
+          tollSignature: sigStr,
+          duplicateOfRequestUid: 'FOTO_SAMA',
+        };
+      }
+      parsedOwnSigs.push({ idx, parsed: parsedSig });
+      return { ...item, tollSignature: sigStr };
+    }
+    return item;
+  });
+
+  if (intraDuplicateCount > 0) {
+    const mismatchNote =
+      nominalInput > 0 && Math.abs(totalNota - nominalInput) > 100
+        ? `Selisih Nota ${totalFmt} vs Input ${formatNonBbmRupiah(nominalInput)}`
+        : nominalInput > 0
+          ? `Nota ${totalFmt} vs Input ${formatNonBbmRupiah(nominalInput)}`
+          : `Nota ${totalFmt}`;
+    return {
+      nonBbmVerified: `Duplikat Nota Tol (${intraDuplicateCount} bon ganda dalam 1 foto) • ${mismatchNote} | ${bonLabel}`,
+      isMatched: false,
+      totalNota,
+      nominalInput,
+      selisih,
+      receiptCount: bonCount,
+      hasHandwritten: extracted.hasHandwritten,
+      items: markedItems,
+      summary: extracted.summary,
+      tollSignatures,
+      tollSignaturesJoined,
+      hasTollDuplicate: true,
+      duplicateTollUids: ['FOTO_SAMA'],
+    };
+  }
+
+  // When nominalInput is 0 (e.g. standalone photo test without input nominal), report extracted total cleanly
   if (nominalInput <= 0) {
     return {
       nonBbmVerified: `Terbaca (${totalFmt} | ${bonLabel})`,
@@ -227,8 +492,10 @@ export function evaluateNonBbmReceiptVerification(
       selisih: totalNota,
       receiptCount: bonCount,
       hasHandwritten: extracted.hasHandwritten,
-      items: extracted.items,
+      items: markedItems,
       summary: extracted.summary,
+      tollSignatures,
+      tollSignaturesJoined,
     };
   }
 
@@ -245,8 +512,64 @@ export function evaluateNonBbmReceiptVerification(
     selisih,
     receiptCount: bonCount,
     hasHandwritten: extracted.hasHandwritten,
-    items: extracted.items,
+    items: markedItems,
     summary: extracted.summary,
+    tollSignatures,
+    tollSignaturesJoined,
+  };
+}
+
+export function applyCrossRequestTollDuplicatesToEvaluation(
+  evaluation: NonBbmVerificationEvaluation,
+  duplicateMatches: Array<{ itemIndex: number; duplicateOfRequestUid: string }>
+): NonBbmVerificationEvaluation {
+  if (!duplicateMatches || duplicateMatches.length === 0) {
+    return evaluation;
+  }
+
+  const dupByIndex = new Map<number, string>();
+  const uniqueUids: string[] = [];
+  const seenUid = new Set<string>();
+
+  for (const m of duplicateMatches) {
+    if (!dupByIndex.has(m.itemIndex)) {
+      dupByIndex.set(m.itemIndex, m.duplicateOfRequestUid);
+    }
+    const cleanUid = String(m.duplicateOfRequestUid || '').trim();
+    if (cleanUid && !seenUid.has(cleanUid.toUpperCase())) {
+      seenUid.add(cleanUid.toUpperCase());
+      uniqueUids.push(cleanUid);
+    }
+  }
+
+  const updatedItems = evaluation.items.map((it, idx) => {
+    const dupUid = dupByIndex.get(idx);
+    return dupUid ? { ...it, duplicateOfRequestUid: dupUid } : it;
+  });
+
+  const dupCount = dupByIndex.size;
+  const uidLabel =
+    uniqueUids.length <= 2
+      ? uniqueUids.join(', ')
+      : `${uniqueUids.slice(0, 2).join(', ')} (+${uniqueUids.length - 2})`;
+  const totalFmt = formatNonBbmRupiah(evaluation.totalNota);
+  const bonLabel = `${evaluation.receiptCount} bon`;
+  const hasNominalMismatch =
+    evaluation.nominalInput > 0 && Math.abs(evaluation.totalNota - evaluation.nominalInput) > 100;
+  const nominalPart =
+    evaluation.nominalInput > 0
+      ? hasNominalMismatch
+        ? `Selisih Nota ${totalFmt} vs Input ${formatNonBbmRupiah(evaluation.nominalInput)}`
+        : `Nota ${totalFmt} vs Input ${formatNonBbmRupiah(evaluation.nominalInput)}`
+      : `Nota ${totalFmt}`;
+
+  return {
+    ...evaluation,
+    nonBbmVerified: `Duplikat Nota Tol (${dupCount} bon dipakai di ${uidLabel}) • ${nominalPart} | ${bonLabel}`,
+    isMatched: false,
+    items: updatedItems,
+    hasTollDuplicate: true,
+    duplicateTollUids: uniqueUids,
   };
 }
 
@@ -266,6 +589,14 @@ export function serializeNonBbmDetail(detail: NonBbmPersistedDetail): string {
             nominal: Math.round(Number(it.nominal) || 0),
             isHandwritten: Boolean(it.isHandwritten),
             catatan: String(it.catatan || '').slice(0, 80),
+            ...(it.isToll ? { isToll: true } : {}),
+            ...(it.tollGate ? { tollGate: String(it.tollGate).slice(0, 40) } : {}),
+            ...(it.receiptTime ? { receiptTime: String(it.receiptTime).slice(0, 12) } : {}),
+            ...(it.receiptRef ? { receiptRef: String(it.receiptRef).slice(0, 24) } : {}),
+            ...(it.tollSignature ? { tollSignature: String(it.tollSignature).slice(0, 72) } : {}),
+            ...(it.duplicateOfRequestUid
+              ? { duplicateOfRequestUid: String(it.duplicateOfRequestUid).slice(0, 40) }
+              : {}),
           }))
         : [],
       modelUsed: String(detail.modelUsed || '').slice(0, 50),
@@ -300,6 +631,14 @@ export function parseNonBbmDetail(raw?: string): NonBbmPersistedDetail | null {
             nominal: Math.round(Number(it?.nominal) || 0),
             isHandwritten: Boolean(it?.isHandwritten),
             catatan: String(it?.catatan || ''),
+            ...(it?.isToll ? { isToll: true } : {}),
+            ...(it?.tollGate ? { tollGate: String(it.tollGate) } : {}),
+            ...(it?.receiptTime ? { receiptTime: String(it.receiptTime) } : {}),
+            ...(it?.receiptRef ? { receiptRef: String(it.receiptRef) } : {}),
+            ...(it?.tollSignature ? { tollSignature: String(it.tollSignature) } : {}),
+            ...(it?.duplicateOfRequestUid
+              ? { duplicateOfRequestUid: String(it.duplicateOfRequestUid) }
+              : {}),
           }))
         : [],
       modelUsed: String(parsed.modelUsed || ''),

@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useMemo, useState, useDeferredValue, useEffect, useCallback, useRef } from 'react';
+import React, { useMemo, useState, useDeferredValue, useEffect, useCallback } from 'react';
 import { createPortal } from 'react-dom';
 import { BudgetRequest, RequestStatus, UsageReportItem, UserProfile } from '../types';
 import { useBackHandler } from '../hooks/useBackHandler';
@@ -16,7 +16,6 @@ import {
 } from '../lib/nonBbmReceiptVerificationLogic';
 import {
   verifyNonBbmReceiptOnServer,
-  VerifyNonBbmReceiptClientResult,
 } from '../lib/nonBbmReceiptVerifier';
 import {
   X,
@@ -29,11 +28,7 @@ import {
   Image as ImageIcon,
   Loader2,
   Sparkles,
-  UploadCloud,
   PenTool,
-  FlaskConical,
-  ChevronDown,
-  ChevronUp,
 } from 'lucide-react';
 
 interface AdminNonBbmVerificationModalProps {
@@ -48,7 +43,8 @@ interface AdminNonBbmVerificationModalProps {
     item: UsageReportItem,
     nextVerified: string,
     nextDetail: string,
-    alreadyPersistedOnServer?: boolean
+    alreadyPersistedOnServer?: boolean,
+    nextNoTransaksiBBM?: string
   ) => Promise<void>;
   onPreviewDocument?: (doc: { url: string; fileId?: string; title: string }) => void;
 }
@@ -149,21 +145,12 @@ export const AdminNonBbmVerificationModal: React.FC<AdminNonBbmVerificationModal
   const [serverItems, setServerItems] = useState<UsageReportItem[]>([]);
   const [isLoadingServer, setIsLoadingServer] = useState(false);
   const [localOverrides, setLocalOverrides] = useState<
-    Record<string, { nonBbmVerified: string; nonBbmDetail: string }>
+    Record<string, { nonBbmVerified: string; nonBbmDetail: string; noTransaksiBBM?: string }>
   >({});
   const [checkingItemIds, setCheckingItemIds] = useState<Record<string, boolean>>({});
   const [isBatchChecking, setIsBatchChecking] = useState(false);
   const [batchProgress, setBatchProgress] = useState<{ done: number; total: number } | null>(null);
   const [toastMsg, setToastMsg] = useState<{ type: 'success' | 'error' | 'info'; text: string } | null>(null);
-
-  // Standalone Quick Photo Lab (Test any receipt photo live without writing to Sheet)
-  const [isLabOpen, setIsLabOpen] = useState(false);
-  const [labFile, setLabFile] = useState<File | null>(null);
-  const [labPreviewUrl, setLabPreviewUrl] = useState<string | null>(null);
-  const [labNominalInput, setLabNominalInput] = useState('');
-  const [labLoading, setLabLoading] = useState(false);
-  const [labResult, setLabResult] = useState<VerifyNonBbmReceiptClientResult | null>(null);
-  const labFileInputRef = useRef<HTMLInputElement>(null);
 
   const loadServerItems = useCallback(
     async (forceRefresh = false) => {
@@ -187,14 +174,6 @@ export const AdminNonBbmVerificationModal: React.FC<AdminNonBbmVerificationModal
       void loadServerItems(false);
     }
   }, [isOpen, loadServerItems]);
-
-  useEffect(() => {
-    return () => {
-      if (labPreviewUrl) {
-        URL.revokeObjectURL(labPreviewUrl);
-      }
-    };
-  }, [labPreviewUrl]);
 
   const requestMap = useMemo(() => {
     const map = new Map<string, BudgetRequest>();
@@ -261,6 +240,7 @@ export const AdminNonBbmVerificationModal: React.FC<AdminNonBbmVerificationModal
               bbmVerified: ov.nonBbmVerified,
               nonBbmVerified: ov.nonBbmVerified,
               nonBbmDetail: ov.nonBbmDetail,
+              ...(ov.noTransaksiBBM !== undefined ? { noTransaksiBBM: ov.noTransaksiBBM } : {}),
             }
           : item
       );
@@ -345,14 +325,25 @@ export const AdminNonBbmVerificationModal: React.FC<AdminNonBbmVerificationModal
       }
 
       const detailStr = res.nonBbmDetail || '';
+      const tollSigStr = res.noTransaksiBBM || undefined;
       setLocalOverrides((prev) => ({
         ...prev,
-        [key]: { nonBbmVerified: res.nonBbmVerified, nonBbmDetail: detailStr },
+        [key]: {
+          nonBbmVerified: res.nonBbmVerified,
+          nonBbmDetail: detailStr,
+          ...(tollSigStr ? { noTransaksiBBM: tollSigStr } : {}),
+        },
       }));
       setServerItems((prev) =>
         prev.map((it) =>
           it.id.trim().toUpperCase() === key
-            ? { ...it, bbmVerified: res.nonBbmVerified, nonBbmVerified: res.nonBbmVerified, nonBbmDetail: detailStr }
+            ? {
+                ...it,
+                bbmVerified: res.nonBbmVerified,
+                nonBbmVerified: res.nonBbmVerified,
+                nonBbmDetail: detailStr,
+                ...(tollSigStr ? { noTransaksiBBM: tollSigStr } : {}),
+              }
             : it
         )
       );
@@ -360,12 +351,13 @@ export const AdminNonBbmVerificationModal: React.FC<AdminNonBbmVerificationModal
         item,
         res.nonBbmVerified,
         detailStr,
-        Boolean(res.persistedToSheet)
+        Boolean(res.persistedToSheet),
+        tollSigStr
       );
 
       const totalNota = res.evaluation?.totalNota ?? 0;
       setToastMsg({
-        type: res.evaluation?.isMatched ? 'success' : 'info',
+        type: res.hasTollDuplicate ? 'error' : res.evaluation?.isMatched ? 'success' : 'info',
         text: `${item.requestId}: ${res.nonBbmVerified} (Total Nota ${formatIDR(totalNota)} vs Input ${formatIDR(item.nominal)})${res.escalated ? ' • Eskalasi Flash' : ' • Flash-Lite'}.`,
       });
     } catch (err: any) {
@@ -453,35 +445,6 @@ export const AdminNonBbmVerificationModal: React.FC<AdminNonBbmVerificationModal
     }
   };
 
-  const handleLabFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    if (labPreviewUrl) URL.revokeObjectURL(labPreviewUrl);
-    setLabFile(file);
-    setLabPreviewUrl(URL.createObjectURL(file));
-    setLabResult(null);
-  };
-
-  const handleRunLabTest = async () => {
-    if (!labFile) return;
-    setLabLoading(true);
-    setLabResult(null);
-    try {
-      const parsedNom = Number(labNominalInput.replace(/[^0-9]/g, '')) || 0;
-      const res = await verifyNonBbmReceiptOnServer(
-        {
-          file: labFile,
-          nominalInput: parsedNom,
-          persistToSheet: false,
-        },
-        { timeoutMs: 55000 }
-      );
-      setLabResult(res);
-    } finally {
-      setLabLoading(false);
-    }
-  };
-
   if (!isOpen) return null;
 
   return createPortal(
@@ -502,10 +465,6 @@ export const AdminNonBbmVerificationModal: React.FC<AdminNonBbmVerificationModal
                   Khusus Administrator
                 </span>
               </div>
-              <p className="text-[11px] text-slate-300 mt-0.5">
-                Hemat Kuota: <span className="font-semibold text-white">Flash-Lite</span> (utama) &rarr; eskalasi{' '}
-                <span className="font-semibold text-amber-200">Flash</span> hanya saat nominal selisih. Hasil disimpan di kolom <span className="font-mono text-indigo-200">BBMVerified</span>.
-              </p>
             </div>
           </div>
 
@@ -528,175 +487,6 @@ export const AdminNonBbmVerificationModal: React.FC<AdminNonBbmVerificationModal
               <X className="w-4 h-4" />
             </button>
           </div>
-        </div>
-
-        {/* Collapsible Quick Lab Tester */}
-        <div className="bg-indigo-50/70 border-b border-indigo-100 px-4 py-2.5 shrink-0">
-          <button
-            type="button"
-            onClick={() => setIsLabOpen((v) => !v)}
-            className="w-full flex items-center justify-between text-left cursor-pointer"
-          >
-            <div className="flex items-center gap-2">
-              <FlaskConical className="w-4 h-4 text-indigo-600" />
-              <span className="text-xs font-bold text-indigo-900">
-                Uji Foto Nota Cepat (Simulasi tanpa menyimpan ke Sheet)
-              </span>
-            </div>
-            {isLabOpen ? (
-              <ChevronUp className="w-4 h-4 text-indigo-600" />
-            ) : (
-              <ChevronDown className="w-4 h-4 text-indigo-600" />
-            )}
-          </button>
-
-          {isLabOpen && (
-            <div className="mt-3 bg-white rounded-2xl border border-indigo-200 p-3.5 space-y-3">
-              <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-end">
-                <div className="sm:col-span-5">
-                  <label className="block text-[10px] font-bold text-slate-600 uppercase mb-1">
-                    Pilih Foto Nota (1 bon / campuran banyak bon)
-                  </label>
-                  <input
-                    ref={labFileInputRef}
-                    type="file"
-                    accept="image/*"
-                    onChange={handleLabFileSelect}
-                    className="hidden"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => labFileInputRef.current?.click()}
-                    className="w-full px-3 py-2 rounded-xl border border-dashed border-indigo-300 bg-indigo-50/40 hover:bg-indigo-50 text-xs font-semibold text-indigo-700 flex items-center justify-center gap-2 cursor-pointer"
-                  >
-                    <UploadCloud className="w-4 h-4" />
-                    <span className="truncate">{labFile ? labFile.name : 'Pilih Foto Nota...'}</span>
-                  </button>
-                </div>
-
-                <div className="sm:col-span-4">
-                  <label className="block text-[10px] font-bold text-slate-600 uppercase mb-1">
-                    Nominal Input Pembanding (Opsional)
-                  </label>
-                  <input
-                    type="text"
-                    inputMode="numeric"
-                    value={labNominalInput}
-                    onChange={(e) => setLabNominalInput(e.target.value.replace(/[^0-9]/g, ''))}
-                    placeholder="Contoh: 30000"
-                    className="w-full px-3 py-2 rounded-xl border border-slate-200 text-xs font-semibold text-slate-800 focus:outline-none focus:border-indigo-400"
-                  />
-                </div>
-
-                <div className="sm:col-span-3">
-                  <button
-                    type="button"
-                    onClick={handleRunLabTest}
-                    disabled={!labFile || labLoading}
-                    className="w-full py-2 px-3 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:bg-slate-300 text-white font-bold text-xs flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
-                  >
-                    {labLoading ? (
-                      <>
-                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                        <span>Menganalisa...</span>
-                      </>
-                    ) : (
-                      <>
-                        <Sparkles className="w-3.5 h-3.5" />
-                        <span>Analisa Foto</span>
-                      </>
-                    )}
-                  </button>
-                </div>
-              </div>
-
-              {labResult && (
-                <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-3 space-y-2">
-                  {!labResult.success ? (
-                    <div className="text-xs text-rose-700 font-semibold">
-                      {labResult.reason || 'Gagal menganalisa foto nota.'}
-                    </div>
-                  ) : (
-                    <>
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex items-center gap-2 flex-wrap">
-                          <span
-                            className={`text-[10px] font-bold px-2 py-0.5 rounded-md ${
-                              labResult.evaluation?.isMatched
-                                ? 'bg-emerald-100 text-emerald-800'
-                                : 'bg-rose-100 text-rose-800'
-                            }`}
-                          >
-                            {labResult.nonBbmVerified}
-                          </span>
-                          <span className="text-xs font-extrabold text-slate-900 tabular-nums">
-                            Total Nota: {formatIDR(labResult.evaluation?.totalNota || 0)}
-                          </span>
-                          {(labResult.evaluation?.nominalInput || 0) > 0 && (
-                            <span className="text-[11px] text-slate-600 tabular-nums">
-                              vs Input: {formatIDR(labResult.evaluation?.nominalInput || 0)}
-                              {labResult.evaluation?.selisih !== 0 && (
-                                <span className="ml-1 font-bold text-rose-600">
-                                  (Selisih {formatIDR(Math.abs(labResult.evaluation?.selisih || 0))})
-                                </span>
-                              )}
-                            </span>
-                          )}
-                        </div>
-                        <div className="flex items-center gap-1.5 text-[10px] font-semibold">
-                          <span
-                            className={`px-2 py-0.5 rounded ${
-                              labResult.escalated
-                                ? 'bg-amber-100 text-amber-800'
-                                : 'bg-slate-200 text-slate-700'
-                            }`}
-                          >
-                            {labResult.escalated ? 'Eskalasi Flash' : 'Flash-Lite'}
-                          </span>
-                          <span className="text-slate-500">
-                            Keyakinan {labResult.extracted?.confidence ?? 0}%
-                          </span>
-                        </div>
-                      </div>
-
-                      {labResult.evaluation && labResult.evaluation.items.length > 0 && (
-                        <div className="space-y-1 pt-1 border-t border-slate-200">
-                          {labResult.evaluation.items.map((sub, idx) => (
-                            <div
-                              key={idx}
-                              className="flex items-center justify-between gap-2 text-[11px] bg-white px-2.5 py-1.5 rounded-lg border border-slate-100"
-                            >
-                              <div className="min-w-0">
-                                <span className="font-bold text-slate-800">
-                                  {idx + 1}. {sub.jenis}
-                                </span>
-                                {sub.isHandwritten && (
-                                  <span className="ml-1.5 inline-flex items-center gap-0.5 text-[9px] font-bold bg-amber-100 text-amber-800 px-1.5 py-0.5 rounded">
-                                    <PenTool className="w-2.5 h-2.5" /> Tulis Tangan
-                                  </span>
-                                )}
-                                {sub.tanggal && (
-                                  <span className="ml-1.5 text-[10px] text-slate-400">
-                                    ({formatDisplayDate(sub.tanggal)})
-                                  </span>
-                                )}
-                                {sub.catatan && (
-                                  <p className="text-[10px] text-slate-500 truncate">{sub.catatan}</p>
-                                )}
-                              </div>
-                              <span className="font-bold text-slate-900 tabular-nums shrink-0">
-                                {formatIDR(sub.nominal)}
-                              </span>
-                            </div>
-                          ))}
-                        </div>
-                      )}
-                    </>
-                  )}
-                </div>
-              )}
-            </div>
-          )}
         </div>
 
         {/* Toolbar: Tabs, Scope, Search, Safe Batch Button */}
@@ -959,20 +749,39 @@ export const AdminNonBbmVerificationModal: React.FC<AdminNonBbmVerificationModal
                         {detail.items.map((sub, idx) => (
                           <div
                             key={idx}
-                            className="flex items-center justify-between gap-2 text-[11px] bg-slate-50/70 px-2.5 py-1.5 rounded-lg border border-slate-100"
+                            className={`flex items-center justify-between gap-2 text-[11px] px-2.5 py-1.5 rounded-lg border ${
+                              sub.duplicateOfRequestUid
+                                ? 'bg-rose-50/80 border-rose-200'
+                                : 'bg-slate-50/70 border-slate-100'
+                            }`}
                           >
                             <div className="min-w-0">
                               <span className="font-semibold text-slate-800">
                                 {idx + 1}. {sub.jenis}
                               </span>
+                              {sub.tollGate && !sub.jenis.toUpperCase().includes(sub.tollGate.toUpperCase()) && (
+                                <span className="ml-1.5 text-[10px] font-semibold text-indigo-700">
+                                  [{sub.tollGate}]
+                                </span>
+                              )}
                               {sub.isHandwritten && (
                                 <span className="ml-1.5 inline-flex items-center gap-0.5 text-[9px] font-bold bg-amber-100 text-amber-800 px-1.5 py-0.5 rounded">
                                   <PenTool className="w-2.5 h-2.5" /> Tulis Tangan
                                 </span>
                               )}
-                              {sub.tanggal && (
+                              {sub.duplicateOfRequestUid && (
+                                <span className="ml-1.5 inline-flex items-center gap-0.5 text-[9px] font-bold bg-rose-100 text-rose-800 border border-rose-200 px-1.5 py-0.5 rounded">
+                                  <AlertTriangle className="w-2.5 h-2.5" />
+                                  {sub.duplicateOfRequestUid === 'FOTO_SAMA'
+                                    ? 'Duplikat di Foto Sama'
+                                    : `Duplikat (${sub.duplicateOfRequestUid})`}
+                                </span>
+                              )}
+                              {(sub.tanggal || sub.receiptTime) && (
                                 <span className="ml-1.5 text-[10px] text-slate-400">
-                                  ({formatDisplayDate(sub.tanggal)})
+                                  ({[sub.tanggal ? formatDisplayDate(sub.tanggal) : '', sub.receiptTime || '']
+                                    .filter(Boolean)
+                                    .join(' ')})
                                 </span>
                               )}
                               {sub.catatan && (

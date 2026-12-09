@@ -22,7 +22,11 @@ import {
   sanitizeNoTransaksiBbm,
 } from '../lib/bbmReceiptVerificationLogic.js';
 import {
+  applyCrossRequestTollDuplicatesToEvaluation,
+  areTollSignaturesDuplicate,
+  buildTollReceiptSignature,
   evaluateNonBbmReceiptVerification,
+  parseTollSignaturesFromStored,
   sanitizeExtractedNonBbmReceiptData,
   serializeNonBbmDetail,
 } from '../lib/nonBbmReceiptVerificationLogic.js';
@@ -1436,6 +1440,9 @@ async function findDuplicateBbmTransactionOnServer(params: {
       if (cancelledUids.has(rowReqUid.toUpperCase())) continue;
 
       let candidateNoTrans = noTransIdx !== -1 ? String(row[noTransIdx] || '').trim() : '';
+      if (candidateNoTrans.toUpperCase().startsWith('TOL|')) {
+        continue;
+      }
       if (!candidateNoTrans && bbmVerifiedIdx !== -1) {
         const bbmVerStr = String(row[bbmVerifiedIdx] || '').trim();
         const matchFromVer = bbmVerStr.match(/No\.\s*Trans:\s*([A-Za-z0-9\-./]+)/i);
@@ -1477,6 +1484,167 @@ async function findDuplicateBbmTransactionOnServer(params: {
   }
 }
 
+async function findDuplicateTollReceiptsOnServer(params: {
+  spreadsheetId?: string;
+  currentItemId?: string;
+  items: Array<{ tollSignature?: string; isToll?: boolean; isHandwritten?: boolean; jenis?: string; tanggal?: string; nominal?: number; receiptTime?: string; tollGate?: string; receiptRef?: string; catatan?: string }>;
+  googleAccessToken?: string;
+}): Promise<Array<{ itemIndex: number; duplicateOfRequestUid: string }>> {
+  const targetItems: Array<{ itemIndex: number; parsedSig: ReturnType<typeof parseTollSignaturesFromStored>[number] }> = [];
+  for (let idx = 0; idx < (params.items || []).length; idx++) {
+    const it = params.items[idx];
+    const sigStr =
+      it?.tollSignature ||
+      buildTollReceiptSignature({
+        jenis: String(it?.jenis || ''),
+        tanggal: String(it?.tanggal || ''),
+        nominal: Number(it?.nominal) || 0,
+        isHandwritten: Boolean(it?.isHandwritten),
+        catatan: String(it?.catatan || ''),
+        isToll: it?.isToll,
+        tollGate: it?.tollGate,
+        receiptTime: it?.receiptTime,
+        receiptRef: it?.receiptRef,
+      });
+    if (!sigStr) continue;
+    const parsedList = parseTollSignaturesFromStored(sigStr);
+    if (parsedList.length > 0) {
+      targetItems.push({ itemIndex: idx, parsedSig: parsedList[0] });
+    }
+  }
+
+  if (targetItems.length === 0) return [];
+
+  const targetSpreadsheetId =
+    (typeof params.spreadsheetId === 'string' &&
+    params.spreadsheetId.trim() &&
+    params.spreadsheetId !== 'mock_sheet_id'
+      ? params.spreadsheetId.trim()
+      : '') || readServerConfig().spreadsheetId;
+  if (!targetSpreadsheetId) return [];
+
+  try {
+    let laporanRows: any[][] = [];
+    let cancelledUids = new Set<string>();
+    const now = Date.now();
+
+    if (
+      duplicateCheckMemoryCache &&
+      duplicateCheckMemoryCache.spreadsheetId === targetSpreadsheetId &&
+      now - duplicateCheckMemoryCache.timestamp < DUPLICATE_CHECK_CACHE_TTL_MS
+    ) {
+      laporanRows = duplicateCheckMemoryCache.laporanRows;
+      cancelledUids = duplicateCheckMemoryCache.cancelledUids;
+    } else {
+      const activeToken = await resolveActiveSheetsToken(params.googleAccessToken);
+      if (!activeToken) return [];
+
+      const batchRes = await fetch(
+        `https://sheets.googleapis.com/v4/spreadsheets/${targetSpreadsheetId}/values:batchGet?ranges=Laporan&ranges=Pengajuan!A:I`,
+        {
+          headers: { Authorization: `Bearer ${activeToken}` },
+          signal: AbortSignal.timeout(6000),
+        }
+      );
+      if (!batchRes.ok) return [];
+
+      const batchJson = await batchRes.json();
+      const valueRanges: any[] = Array.isArray(batchJson?.valueRanges) ? batchJson.valueRanges : [];
+      laporanRows = Array.isArray(valueRanges[0]?.values) ? valueRanges[0].values : [];
+      const pengajuanRows: any[][] = Array.isArray(valueRanges[1]?.values) ? valueRanges[1].values : [];
+
+      if (pengajuanRows.length > 1) {
+        const pHeaders = (pengajuanRows[0] || []).map((h: any) =>
+          String(h || '').trim().toLowerCase().replace(/[^a-z0-9]/g, '')
+        );
+        let pUidIdx = pHeaders.findIndex((h: string) => h === 'uid' || h === 'requestid');
+        if (pUidIdx === -1) pUidIdx = 0;
+        let pStatusIdx = pHeaders.findIndex((h: string) => h === 'status');
+        if (pStatusIdx === -1) pStatusIdx = 7;
+
+        for (let i = 1; i < pengajuanRows.length; i++) {
+          const pRow = pengajuanRows[i] || [];
+          const pUid = String(pRow[pUidIdx] || '').trim().toUpperCase();
+          const pStatus = String(pRow[pStatusIdx] || '').trim().toUpperCase();
+          if (pUid && pStatus === 'CANCELLED') {
+            cancelledUids.add(pUid);
+          }
+        }
+      }
+
+      duplicateCheckMemoryCache = {
+        spreadsheetId: targetSpreadsheetId,
+        timestamp: now,
+        laporanRows,
+        cancelledUids,
+      };
+    }
+
+    if (laporanRows.length <= 1) return [];
+
+    const lHeaders = (laporanRows[0] || []).map((h: any) =>
+      String(h || '').trim().toLowerCase().replace(/[^a-z0-9]/g, '')
+    );
+    let itemUidIdx = lHeaders.findIndex((h: string) => h === 'itemuid' || h === 'itemid' || h === 'id');
+    if (itemUidIdx === -1) itemUidIdx = 0;
+    let reqUidIdx = lHeaders.findIndex((h: string) => h === 'uid' || h === 'requestid' || h === 'requestuid');
+    if (reqUidIdx === -1) reqUidIdx = 1;
+    let statusManagerIdx = lHeaders.findIndex((h: string) => h === 'statusmanager');
+    if (statusManagerIdx === -1) statusManagerIdx = 7;
+    let statusAdminIdx = lHeaders.findIndex((h: string) => h === 'statusadmin');
+    if (statusAdminIdx === -1) statusAdminIdx = 9;
+    const noTransIdx = lHeaders.findIndex(
+      (h: string) => h === 'notransaksibbm' || h === 'notransaksi' || h === 'nomortransaksibbm'
+    );
+
+    if (noTransIdx === -1) return [];
+
+    const currentItemUpper = String(params.currentItemId || '').trim().toUpperCase();
+    const matches: Array<{ itemIndex: number; duplicateOfRequestUid: string }> = [];
+    const matchedItemIndices = new Set<number>();
+
+    for (let i = 1; i < laporanRows.length; i++) {
+      const row = laporanRows[i] || [];
+      const rowItemId = String(row[itemUidIdx] || '').trim();
+      const rowItemUpper = rowItemId.toUpperCase();
+      const rowReqUid = String(row[reqUidIdx] || '').trim();
+      if (!rowItemId || !rowReqUid) continue;
+      if (currentItemUpper && rowItemUpper === currentItemUpper) continue;
+      if (cancelledUids.has(rowReqUid.toUpperCase())) continue;
+
+      const rowStatusMgr = String(row[statusManagerIdx] || '').trim().toUpperCase();
+      const rowStatusAdm = String(row[statusAdminIdx] || '').trim().toUpperCase();
+      if (rowStatusMgr === 'REJECTED' || rowStatusAdm === 'REJECTED') continue;
+
+      const storedNoTrans = String(row[noTransIdx] || '').trim();
+      if (!storedNoTrans || !storedNoTrans.toUpperCase().includes('TOL|')) continue;
+
+      const rowTollSigs = parseTollSignaturesFromStored(storedNoTrans);
+      if (rowTollSigs.length === 0) continue;
+
+      for (const target of targetItems) {
+        if (matchedItemIndices.has(target.itemIndex)) continue;
+        if (rowTollSigs.some((cand) => areTollSignaturesDuplicate(target.parsedSig, cand))) {
+          matchedItemIndices.add(target.itemIndex);
+          matches.push({
+            itemIndex: target.itemIndex,
+            duplicateOfRequestUid: rowReqUid,
+          });
+        }
+      }
+
+      if (matchedItemIndices.size === targetItems.length) {
+        break;
+      }
+    }
+
+    return matches;
+  } catch (err: any) {
+    console.warn('[verify-non-bbm-receipt] Toll duplicate check warning:', err?.message || err);
+    return [];
+  }
+}
+
 const laporanBbmHeaderIndexCache = new Map<
   string,
   { bbmColIdx: number; noTransColIdx: number; cachedAt: number }
@@ -1488,11 +1656,14 @@ async function updateLaporanBbmVerifiedOnServer(params: {
   itemId: string;
   bbmVerified: string;
   noTransaksiBBM?: string;
+  rawNoTransaksiPreserve?: boolean;
   googleAccessToken?: string;
 }): Promise<boolean> {
   const cleanItemId = String(params.itemId || '').trim();
   const cleanBbmVerified = String(params.bbmVerified || '').trim();
-  const cleanNoTransaksi = sanitizeNoTransaksiBbm(params.noTransaksiBBM);
+  const cleanNoTransaksi = params.rawNoTransaksiPreserve
+    ? String(params.noTransaksiBBM || '').trim().slice(0, 900)
+    : sanitizeNoTransaksiBbm(params.noTransaksiBBM);
   if (!cleanItemId || !cleanBbmVerified) return false;
 
   const targetSpreadsheetId =
@@ -2209,6 +2380,26 @@ const NON_BBM_RECEIPT_EXTRACTION_SCHEMA = {
             description:
               'Catatan singkat sumber angka (misal "Tarif Gol-1, abaikan Saldo Rp 9.900" atau "Cocok dengan terbilang Tujuh belas ribu rupiah").',
           },
+          isToll: {
+            type: Type.BOOLEAN,
+            description:
+              'True jika lembar bon ini merupakan struk pembayaran jalan tol cetak/elektronik (Jasa Marga, Astra Infra, Hutama Karya, e-Toll, TapCash, Flazz, Brizzi, FLO).',
+          },
+          tollGate: {
+            type: Type.STRING,
+            description:
+              'Nama gerbang/ruas tol yang tercetak pada struk tol (misal "TMII 1", "PG TIMUR", "CIKAMPEK UTAMA"). Kosongkan ("") jika bukan struk tol atau tidak terbaca.',
+          },
+          receiptTime: {
+            type: Type.STRING,
+            description:
+              'Jam transaksi yang tercetak pada struk tol dalam format HH:MM:SS (atau HH:MM jika detik tidak tertera, misal "14:25:31"). Kosongkan ("") jika tidak terbaca.',
+          },
+          receiptRef: {
+            type: Type.STRING,
+            description:
+              'Nomor resi/transaksi/gardu/shift atau 4-8 digit akhir nomor kartu e-Toll yang tercetak pada struk tol (misal "8841", "04-1209"). Kosongkan ("") jika tidak terbaca.',
+          },
         },
         required: ['jenis', 'tanggal', 'nominal', 'isHandwritten', 'catatan'],
       },
@@ -2226,18 +2417,22 @@ async function updateLaporanNonBbmVerifiedOnServer(params: {
   itemId: string;
   nonBbmVerified: string;
   nonBbmDetail?: string;
+  noTransaksiBBM?: string;
   googleAccessToken?: string;
 }): Promise<boolean> {
   const cleanItemId = String(params.itemId || '').trim();
   const cleanVerified = String(params.nonBbmVerified || '').trim();
   const cleanDetail = String(params.nonBbmDetail || '').trim();
+  const cleanTollSigs = String(params.noTransaksiBBM || '').trim();
   if (!cleanItemId || !cleanVerified) return false;
 
-  // Persist directly into the existing BBMVerified column (never creating extra columns in Laporan sheet)
+  // Persist directly into the existing BBMVerified & NoTransaksiBBM columns (never creating extra columns in Laporan sheet)
   const persisted = await updateLaporanBbmVerifiedOnServer({
     spreadsheetId: params.spreadsheetId,
     itemId: cleanItemId,
     bbmVerified: cleanVerified,
+    noTransaksiBBM: cleanTollSigs || undefined,
+    rawNoTransaksiPreserve: true,
     googleAccessToken: params.googleAccessToken,
   });
 
@@ -2246,6 +2441,7 @@ async function updateLaporanNonBbmVerifiedOnServer(params: {
       bbmVerified: cleanVerified,
       nonBbmVerified: cleanVerified,
       nonBbmDetail: cleanDetail || undefined,
+      ...(cleanTollSigs ? { noTransaksiBBM: cleanTollSigs } : {}),
     });
   }
 
@@ -2331,9 +2527,10 @@ Tugas Anda:
 Identifikasi SETIAP lembar fisik bon/struk/kuitansi terpisah di dalam foto, baca nominal masing-masing lembar secara akurat, dan masukkan ke array \`items\` (1 lembar fisik bon = 1 objek dalam \`items\`). JANGAN menjumlahkan beberapa bon menjadi satu item.
 
 Pedoman wajib agar pembacaan 100% akurat:
-1. **Struk Tol (Jasamarga / E-Toll / Flazz / Brizzi / TapCash)**:
+1. **Struk Tol (Jasamarga / Astra Infra / Hutama Karya / E-Toll / Flazz / Brizzi / TapCash / FLO)**:
    - Ambil angka **TARIF TOL** (biasanya sejajar dengan jenis kendaraan seperti \`GOL-1 E-TOLL MANDIRI Rp 7.500\` atau \`GOL-1 e-Toll Mandiri Rp 5500\`).
    - **DILARANG KERAS** mengambil angka **SALDO** kartu e-Toll (misal \`SALDO: Rp. 9.900\` atau angka \`Rp. 73.900\` di baris \`CN:\` / \`S/N:\`).
+   - **Identitas Unik Tol (WAJIB diekstrak per lembar struk tol)**: isi \`isToll: true\`, \`tollGate\` (nama gerbang tol seperti \`TMII 1\`, \`PG TIMUR\`), \`receiptTime\` (jam transaksi \`HH:MM:SS\` atau \`HH:MM\` yang tercetak pada struk), dan \`receiptRef\` (nomor resi/gardu/shift atau 4–8 digit terakhir nomor kartu e-Toll seperti \`8841\`, jika tercetak).
 2. **Struk Kasir / Toko / Parkir / Minimarket / Restoran**:
    - Ambil angka **TOTAL / GRAND TOTAL / TOTAL BAYAR / TAGIHAN** untuk seluruh bon tersebut (1 angka total per lembar bon, jangan pecah per baris produk).
    - **DILARANG** mengambil angka Uang Tunai (\`Cash/Tunai\`), Kembalian (\`Change/Kembali\`), PPN terpisah, atau Nomor Seri/Invoice.
@@ -2531,6 +2728,19 @@ Pedoman wajib agar pembacaan 100% akurat:
       });
     }
 
+    // Cross-request Toll Receipt duplicate detection across all active/historical non-rejected Laporan rows
+    if (finalEvaluation.tollSignatures && finalEvaluation.tollSignatures.length > 0) {
+      const crossDuplicates = await findDuplicateTollReceiptsOnServer({
+        spreadsheetId,
+        currentItemId: typeof itemId === 'string' ? itemId : undefined,
+        items: finalEvaluation.items,
+        googleAccessToken,
+      });
+      if (crossDuplicates.length > 0) {
+        finalEvaluation = applyCrossRequestTollDuplicatesToEvaluation(finalEvaluation, crossDuplicates);
+      }
+    }
+
     const detailJson = serializeNonBbmDetail({
       totalNota: finalEvaluation.totalNota,
       nominalInput: finalEvaluation.nominalInput,
@@ -2545,6 +2755,8 @@ Pedoman wajib agar pembacaan 100% akurat:
       checkedAt: new Date().toISOString(),
     });
 
+    const tollSignaturesJoined = finalEvaluation.tollSignaturesJoined || '';
+
     let persistedToSheet = false;
     if (persistToSheet && itemId && finalEvaluation.nonBbmVerified) {
       persistedToSheet = await updateLaporanNonBbmVerifiedOnServer({
@@ -2552,6 +2764,7 @@ Pedoman wajib agar pembacaan 100% akurat:
         itemId: String(itemId),
         nonBbmVerified: finalEvaluation.nonBbmVerified,
         nonBbmDetail: detailJson,
+        noTransaksiBBM: tollSignaturesJoined || undefined,
         googleAccessToken,
       });
     }
@@ -2560,6 +2773,9 @@ Pedoman wajib agar pembacaan 100% akurat:
       success: true,
       nonBbmVerified: finalEvaluation.nonBbmVerified,
       nonBbmDetail: detailJson,
+      noTransaksiBBM: tollSignaturesJoined,
+      hasTollDuplicate: Boolean(finalEvaluation.hasTollDuplicate),
+      duplicateTollUids: finalEvaluation.duplicateTollUids || [],
       persistedToSheet,
       modelUsed,
       escalated,

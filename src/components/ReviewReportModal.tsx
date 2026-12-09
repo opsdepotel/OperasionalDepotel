@@ -13,7 +13,10 @@ import { ZoomableImage } from './ZoomableImage';
 import { FormProgressOverlay } from './FormProgressOverlay';
 import { parseNumericValue } from '../lib/googleApi';
 import { buildKnownPlatIndex, sanitizePlatNomor } from '../lib/platNomorUtils';
-import { classifyNonBbmVerifiedStatus } from '../lib/nonBbmReceiptVerificationLogic';
+import {
+  classifyNonBbmVerifiedStatus,
+  isNonBbmTollDuplicateStatus,
+} from '../lib/nonBbmReceiptVerificationLogic';
 import {
   Shield, ShieldCheck, Check, X, AlertCircle, Info, ExternalLink,
   MessageSquare, Send, CheckCircle2, AlertTriangle, HelpCircle, Eye,
@@ -406,17 +409,20 @@ export const ReviewReportModal: React.FC<ReviewReportModalProps> = ({
                 {!item.isBBM && (role === Role.MANAGER || role === Role.FINANCE || role === Role.DIREKTUR) && (() => {
                   const rawNonBbmVerified = String(item.bbmVerified || item.nonBbmVerified || '').trim();
                   const statusCategory = classifyNonBbmVerifiedStatus(rawNonBbmVerified);
+                  const isTollDuplicate = isNonBbmTollDuplicateStatus(rawNonBbmVerified);
                   const displayNonBbmVerified = rawNonBbmVerified || 'Belum Dicek';
 
                   return (
-                    <div className="flex flex-col items-start pt-0.5">
+                    <div className="flex flex-col items-start gap-1 pt-0.5">
                       <div
                         className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-lg border text-[10px] font-bold max-w-full ${
-                          statusCategory === 'MATCHED'
-                            ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
-                            : statusCategory === 'MISMATCH'
-                              ? 'bg-rose-50 border-rose-200 text-rose-700'
-                              : 'bg-slate-50 border-slate-200 text-slate-600'
+                          isTollDuplicate
+                            ? 'bg-rose-100 border-rose-300 text-rose-900 shadow-xs'
+                            : statusCategory === 'MATCHED'
+                              ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                              : statusCategory === 'MISMATCH'
+                                ? 'bg-rose-50 border-rose-200 text-rose-700'
+                                : 'bg-slate-50 border-slate-200 text-slate-600'
                         }`}
                         title={`Hasil Pemeriksaan AI Nota Non-BBM: ${displayNonBbmVerified}`}
                       >
@@ -427,9 +433,16 @@ export const ReviewReportModal: React.FC<ReviewReportModalProps> = ({
                         ) : (
                           <Clock className="w-3 h-3 text-slate-400 shrink-0" />
                         )}
-                        <span className="font-semibold opacity-75 shrink-0">AI Verification:</span>
+                        <span className="font-semibold opacity-75 shrink-0">
+                          {isTollDuplicate ? 'Peringatan AI:' : 'AI Verification:'}
+                        </span>
                         <span className="break-words">{displayNonBbmVerified}</span>
                       </div>
+                      {isTollDuplicate && (
+                        <p className="text-[10px] font-semibold text-rose-700 bg-rose-50/90 border border-rose-200/80 rounded-md px-2 py-0.5 leading-snug">
+                          Terindikasi nota tol ganda — harap periksa foto bukti sebelum Approved atau Reject.
+                        </p>
+                      )}
                     </div>
                   );
                 })()}

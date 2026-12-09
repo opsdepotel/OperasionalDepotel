@@ -64,3 +64,22 @@ Dalam setiap tahapan eksekusi di masa mendatang, pengembangan wajib **mematuhi s
 2. **Dilarang memodifikasi arsitektur Device ID (Token UUID 4-Layer Vault)** dan logika binding mobile.
 3. **Dilarang memodifikasi modul `fakeGpsDetector.ts`** (5 parameter evaluasi dan toleransi deteksi GPS).
 4. **Dilarang mengubah alur 2-Step Form Dana Talangan Pribadi** dan aturan push notification yang telah berstatus *STRICTLY LOCKED*.
+
+---
+
+## 4. Paket Cadangan Penurunan Kuota Google Sheets API (`PAKET HEMAT KUOTA / OPTIMASI 1-4`)
+
+**Status:** Disimpan / Siap Eksekusi (Menunggu Hasil Monitoring Google Cloud Console)  
+**Target:** Menurunkan lonjakan Google Sheets API Request sebesar **60%–70%** tanpa mengurangi kecepatan maupun akurasi sinkronisasi real-time.
+
+| Kode Paket | Nama Optimasi | Target Modul | Mekanisme & Penghematan |
+| :--- | :--- | :--- | :--- |
+| **`OPTIMASI-1`** | **`RAM-PATCH`** | `src/api/historyRoutes.ts`, `src/api/usageRoutes.ts`, `src/lib/googleApi.ts` | Mengubah invalidasi cache server dari *full wipe* (`cache = null`) menjadi *in-place update* langsung di RAM server saat simpan/approval (**0 Google Request** untuk pembaruan cache pasca-transaksi). |
+| **`OPTIMASI-2`** | **`ROW-INDEX`** | `src/lib/googleApi.ts` (`findRowIndexFast`, `fetchBudgetRequestById`) | Menyimpan cache peta `{ UID -> Nomor Baris }` dari hasil `batchGet` awal agar tidak perlu memanggil `GET !A:A` berulang setiap update/approval (hemat **50%–60%** request transaksi). |
+| **`OPTIMASI-3`** | **`AI-DIRECT-WRITE`** | `src/api/expressApp.ts`, `src/api/usageRoutes.ts` | Memanfaatkan cache indeks baris & header `Laporan` di memori server saat menulis hasil verifikasi AI Nota BBM/Non-BBM tanpa membaca ulang `Laporan!1:1 & A:A` (hemat **1–2 request per foto nota**). |
+| **`OPTIMASI-4`** | **`SINGLE-LOGIN-SYNC`** | `src/App.tsx` | Mencegah pemanggilan `syncAllData` (`batchGet`) ganda saat tombol Masuk ditekan jika sinkronisasi awal baru saja selesai `< 30 detik` sebelumnya (hemat **50% request saat jam login**). |
+
+**Perintah Cepat Eksekusi di Sesi Mendatang:**
+* Eksekusi satuan: `"Jalankan OPTIMASI-1"` / `"Jalankan ROW-INDEX"` (sesuai kode di atas).
+* Eksekusi menyeluruh: `"Jalankan PAKET HEMAT KUOTA (OPTIMASI 1-4)"`.
+

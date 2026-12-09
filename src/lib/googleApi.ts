@@ -2294,7 +2294,12 @@ export async function fetchAllNonBbmUsageItems(
 
 export function updateCachedNonBbmUsageItemInPlace(
   itemId: string,
-  updates: { bbmVerified?: string; nonBbmVerified?: string; nonBbmDetail?: string }
+  updates: {
+    bbmVerified?: string;
+    nonBbmVerified?: string;
+    nonBbmDetail?: string;
+    noTransaksiBBM?: string;
+  }
 ): void {
   const cleanId = (itemId || '').trim().toUpperCase();
   if (!cleanId) return;
@@ -2311,6 +2316,7 @@ export function updateCachedNonBbmUsageItemInPlace(
             ? { bbmVerified: resolvedVerified, nonBbmVerified: resolvedVerified }
             : {}),
           ...(updates.nonBbmDetail !== undefined ? { nonBbmDetail: updates.nonBbmDetail } : {}),
+          ...(updates.noTransaksiBBM !== undefined ? { noTransaksiBBM: updates.noTransaksiBBM } : {}),
         };
       }
     }
@@ -2326,6 +2332,7 @@ export function updateCachedNonBbmUsageItemInPlace(
             ? { bbmVerified: resolvedVerified, nonBbmVerified: resolvedVerified }
             : {}),
           ...(updates.nonBbmDetail !== undefined ? { nonBbmDetail: updates.nonBbmDetail } : {}),
+          ...(updates.noTransaksiBBM !== undefined ? { noTransaksiBBM: updates.noTransaksiBBM } : {}),
         };
       }
     }
@@ -3175,7 +3182,7 @@ function buildLaporanRowForHeaders(
   const cleanBbmVerified = String(
     item.bbmVerified || (!item.isBBM ? item.nonBbmVerified : '') || ''
   ).trim();
-  const cleanNoTransaksiBbm = item.isBBM ? String(item.noTransaksiBBM || '').trim() : '';
+  const cleanNoTransaksiBbm = String(item.noTransaksiBBM || '').trim();
   const cleanNonBbmVerified = !item.isBBM ? String(item.nonBbmVerified || '').trim() : '';
   const cleanNonBbmDetail = !item.isBBM ? String(item.nonBbmDetail || '').trim() : '';
 
