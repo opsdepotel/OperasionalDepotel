@@ -150,7 +150,18 @@ export function setCachedLaporanHeaderIndices(
   });
 }
 
+let usageCacheMutationVersion = 0;
+
+export function getUsageCacheMutationVersion(): number {
+  return usageCacheMutationVersion;
+}
+
+export function bumpUsageCacheMutationVersion(): void {
+  usageCacheMutationVersion++;
+}
+
 export function invalidateUsageCache(): void {
+  usageCacheMutationVersion++;
   cache = null;
   laporanRowNumberCache.clear();
   laporanHeaderIndicesCache.clear();
@@ -308,6 +319,7 @@ export function upsertUsageCacheItemsInPlace(
     }
   }
 
+  usageCacheMutationVersion++;
   cache.timestamp = Date.now();
   return true;
 }
@@ -342,6 +354,7 @@ export function removeUsageCacheItemInPlace(
     }
   }
 
+  usageCacheMutationVersion++;
   cache.timestamp = Date.now();
   return true;
 }

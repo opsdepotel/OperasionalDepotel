@@ -20,6 +20,7 @@ import {
   getCachedLaporanRowNumber,
   getCachedLaporanHeaderIndices,
   setCachedLaporanHeaderIndices,
+  getUsageCacheMutationVersion,
 } from './usageRoutes.js';
 import { activityRouter } from './activityRoutes.js';
 import { authRouter } from './authRoutes.js';
@@ -1310,6 +1311,7 @@ async function expandLaporanGridColumnsIfNeededOnServer(
 interface DuplicateCheckCacheEntry {
   spreadsheetId: string;
   timestamp: number;
+  mutationVersion: number;
   laporanRows: any[][];
   cancelledUids: Set<string>;
 }
@@ -1378,10 +1380,12 @@ async function findDuplicateBbmTransactionOnServer(params: {
     let laporanRows: any[][] = [];
     let cancelledUids = new Set<string>();
     const now = Date.now();
+    const currentMutationVersion = getUsageCacheMutationVersion();
 
     if (
       duplicateCheckMemoryCache &&
       duplicateCheckMemoryCache.spreadsheetId === targetSpreadsheetId &&
+      duplicateCheckMemoryCache.mutationVersion === currentMutationVersion &&
       now - duplicateCheckMemoryCache.timestamp < DUPLICATE_CHECK_CACHE_TTL_MS
     ) {
       laporanRows = duplicateCheckMemoryCache.laporanRows;
@@ -1426,6 +1430,7 @@ async function findDuplicateBbmTransactionOnServer(params: {
       duplicateCheckMemoryCache = {
         spreadsheetId: targetSpreadsheetId,
         timestamp: now,
+        mutationVersion: currentMutationVersion,
         laporanRows,
         cancelledUids,
       };
@@ -1447,6 +1452,10 @@ async function findDuplicateBbmTransactionOnServer(params: {
     if (tanggalIdx === -1) tanggalIdx = 2;
     let nominalIdx = lHeaders.findIndex((h: string) => h === 'nominal' || h === 'nominalrp' || h === 'jumlah');
     if (nominalIdx === -1) nominalIdx = 3;
+    let statusManagerIdx = lHeaders.findIndex((h: string) => h === 'statusmanager');
+    if (statusManagerIdx === -1) statusManagerIdx = 7;
+    let statusAdminIdx = lHeaders.findIndex((h: string) => h === 'statusadmin');
+    if (statusAdminIdx === -1) statusAdminIdx = 9;
     const noTransIdx = lHeaders.findIndex(
       (h: string) => h === 'notransaksibbm' || h === 'notransaksi' || h === 'nomortransaksibbm'
     );
@@ -1464,6 +1473,18 @@ async function findDuplicateBbmTransactionOnServer(params: {
     const targetNominalNota = params.nominalNota ?? null;
     const targetNominalInput = Number(params.nominalInput) || 0;
 
+    // Resolve the current item's parent request UID if present in Laporan so we can label same-UID active item duplicates clearly
+    let currentRequestUidUpper = '';
+    if (currentItemUpper) {
+      for (let i = 1; i < laporanRows.length; i++) {
+        const r = laporanRows[i] || [];
+        if (String(r[itemUidIdx] || '').trim().toUpperCase() === currentItemUpper) {
+          currentRequestUidUpper = String(r[reqUidIdx] || '').trim().toUpperCase();
+          break;
+        }
+      }
+    }
+
     for (let i = 1; i < laporanRows.length; i++) {
       const row = laporanRows[i] || [];
       const rowItemId = String(row[itemUidIdx] || '').trim();
@@ -1472,6 +1493,11 @@ async function findDuplicateBbmTransactionOnServer(params: {
       if (!rowItemId || !rowReqUid) continue;
       if (currentItemUpper && rowItemUpper === currentItemUpper) continue;
       if (cancelledUids.has(rowReqUid.toUpperCase())) continue;
+
+      // Exclude rejected items so a rejected receipt row never blocks a new or corrected item
+      const rowStatusMgr = String(row[statusManagerIdx] || '').trim().toUpperCase();
+      const rowStatusAdm = String(row[statusAdminIdx] || '').trim().toUpperCase();
+      if (rowStatusMgr === 'REJECTED' || rowStatusAdm === 'REJECTED') continue;
 
       let candidateNoTrans = noTransIdx !== -1 ? String(row[noTransIdx] || '').trim() : '';
       if (candidateNoTrans.toUpperCase().startsWith('TOL|')) {
@@ -1489,8 +1515,8 @@ async function findDuplicateBbmTransactionOnServer(params: {
       const rowNorm = normalizeNoTransaksiForComparison(candidateNoTrans);
       if (!rowNorm || rowNorm !== targetNorm) continue;
 
-      // For short sequential numbers (< 6 chars), also verify that either date or nominal matches
-      // so two unrelated SPBUs with short receipt counter numbers on different days/amounts don't collide
+      // For short sequential numbers (< 6 chars), require BOTH date AND nominal to match
+      // so two different fuel refills with short receipt counters on the same date or same amount never collide
       if (targetNorm.length < 6) {
         const rowDate = normalizeReceiptDateToYmd(String(row[tanggalIdx] || ''));
         const rowNominal = parseReceiptNominal(row[nominalIdx]);
@@ -1500,13 +1526,19 @@ async function findDuplicateBbmTransactionOnServer(params: {
         const nominalMatches =
           Boolean(targetNominalNota && rowNominal && Math.abs(rowNominal - targetNominalNota) <= 5) ||
           Boolean(targetNominalInput > 0 && rowNominal && Math.abs(rowNominal - targetNominalInput) <= 5);
-        if (!dateMatches && !nominalMatches) {
+        if (!dateMatches || !nominalMatches) {
           continue;
         }
       }
 
+      const isSameRequestUid =
+        Boolean(currentRequestUidUpper) && rowReqUid.toUpperCase() === currentRequestUidUpper;
+      const duplicateLabel = isSameRequestUid
+        ? `${rowReqUid} [item ${rowItemId}]`
+        : rowReqUid;
+
       return {
-        duplicateOfRequestUid: rowReqUid,
+        duplicateOfRequestUid: duplicateLabel,
         duplicateOfItemId: rowItemId,
       };
     }
@@ -1561,10 +1593,12 @@ async function findDuplicateTollReceiptsOnServer(params: {
     let laporanRows: any[][] = [];
     let cancelledUids = new Set<string>();
     const now = Date.now();
+    const currentMutationVersion = getUsageCacheMutationVersion();
 
     if (
       duplicateCheckMemoryCache &&
       duplicateCheckMemoryCache.spreadsheetId === targetSpreadsheetId &&
+      duplicateCheckMemoryCache.mutationVersion === currentMutationVersion &&
       now - duplicateCheckMemoryCache.timestamp < DUPLICATE_CHECK_CACHE_TTL_MS
     ) {
       laporanRows = duplicateCheckMemoryCache.laporanRows;
@@ -1609,6 +1643,7 @@ async function findDuplicateTollReceiptsOnServer(params: {
       duplicateCheckMemoryCache = {
         spreadsheetId: targetSpreadsheetId,
         timestamp: now,
+        mutationVersion: currentMutationVersion,
         laporanRows,
         cancelledUids,
       };
