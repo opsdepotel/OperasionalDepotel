@@ -1,6 +1,11 @@
 import express from 'express';
-import { google, drive_v3, sheets_v4 } from 'googleapis';
 import stream from 'stream';
+import {
+  createLightDriveClient,
+  createLightSheetsClient,
+  type LightDriveClient,
+  type LightSheetsClient
+} from '../lib/googleRestClient.js';
 import { getServerGoogleAuth, getServiceAccountAuth } from '../lib/serverGoogleAuth.js';
 import { readServerConfig } from './expressApp.js';
 import { requireFirebaseAuth } from './authMiddleware.js';
@@ -181,11 +186,11 @@ async function uploadPhotoToDrive(
   saAuth: any,
   folderId: string,
   photo: { buffer: Buffer; mimeType: string; fileName: string }
-): Promise<{ fileId: string; viewUrl: string; driveClient: drive_v3.Drive; permissionPromise: Promise<any> }> {
+): Promise<{ fileId: string; viewUrl: string; driveClient: LightDriveClient; permissionPromise: Promise<any> }> {
   const attemptUpload = async (
     authClient: any
-  ): Promise<{ fileId: string; viewUrl: string; driveClient: drive_v3.Drive; permissionPromise: Promise<any> }> => {
-    const drive = google.drive({ version: 'v3', auth: authClient });
+  ): Promise<{ fileId: string; viewUrl: string; driveClient: LightDriveClient; permissionPromise: Promise<any> }> => {
+    const drive = createLightDriveClient(authClient);
     const metadata: any = { name: photo.fileName };
     if (folderId) {
       metadata.parents = [folderId];
@@ -246,7 +251,7 @@ async function uploadPhotoToDrive(
 }
 
 async function rollbackDriveFile(
-  driveClient: drive_v3.Drive | null,
+  driveClient: LightDriveClient | null,
   fileId: string
 ): Promise<boolean> {
   if (!driveClient || !fileId) return false;
@@ -408,7 +413,7 @@ activityRouter.post('/', requireFirebaseAuth, async (req, res) => {
 
       const primaryAuth = primaryAuthObj ? primaryAuthObj.auth : saAuth;
       let activeSheetsAuth = primaryAuth;
-      let sheetsClient: sheets_v4.Sheets = google.sheets({ version: 'v4', auth: activeSheetsAuth });
+      let sheetsClient: LightSheetsClient = createLightSheetsClient(activeSheetsAuth);
 
       // STEP 1: Pre-verify Activity sheet accessibility & obtain existing IDs + server GPS audit index BEFORE touching Google Drive.
       // Cold read fetches Activity!A:H in 1 API call; warm requests only read 2 cells (Activity!A1:A2).
@@ -427,7 +432,7 @@ activityRouter.post('/', requireFirebaseAuth, async (req, res) => {
             };
       const existingIds = cacheEntry.ids;
 
-      const populateOrVerifyIds = async (client: sheets_v4.Sheets) => {
+      const populateOrVerifyIds = async (client: LightSheetsClient) => {
         const checkRes = await client.spreadsheets.values.get({
           spreadsheetId,
           range: checkRange
@@ -494,7 +499,7 @@ activityRouter.post('/', requireFirebaseAuth, async (req, res) => {
             primaryReadErr?.message || primaryReadErr
           );
           activeSheetsAuth = saAuth;
-          sheetsClient = google.sheets({ version: 'v4', auth: saAuth });
+          sheetsClient = createLightSheetsClient(saAuth);
           try {
             await populateOrVerifyIds(sheetsClient);
           } catch (saReadErr: any) {
@@ -531,7 +536,7 @@ activityRouter.post('/', requireFirebaseAuth, async (req, res) => {
       // STEP 2: Upload photo to Google Drive (only after Sheets pre-check succeeded)
       let finalBuktiUrl = '';
       let finalBuktiFileId = '';
-      let uploadedDriveClient: drive_v3.Drive | null = null;
+      let uploadedDriveClient: LightDriveClient | null = null;
       let pendingPermissionPromise: Promise<any> | null = null;
 
       if (parsedPhoto) {
@@ -729,7 +734,7 @@ activityRouter.post('/', requireFirebaseAuth, async (req, res) => {
       ];
 
       // STEP 3: Append row to Activity Sheet with transient retry & SA fallback
-      const appendRowWithClient = async (client: sheets_v4.Sheets) => {
+      const appendRowWithClient = async (client: LightSheetsClient) => {
         await client.spreadsheets.values.append({
           spreadsheetId,
           range: 'Activity!A1',
@@ -758,7 +763,7 @@ activityRouter.post('/', requireFirebaseAuth, async (req, res) => {
           // Try switching to Service Account on first failure if available
           if (tryNum === 1 && saAuth && activeSheetsAuth !== saAuth) {
             activeSheetsAuth = saAuth;
-            sheetsClient = google.sheets({ version: 'v4', auth: saAuth });
+            sheetsClient = createLightSheetsClient(saAuth);
           }
           if (tryNum < 2) {
             await sleep(800);

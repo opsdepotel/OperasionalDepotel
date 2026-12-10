@@ -17,25 +17,6 @@ let cachedTokenExpiry = 0;
 let inFlightTokenPromise: Promise<{ token: string; email: string } | null> | null = null;
 
 /**
- * Checks if the backend server has a Google Service Account configured.
- */
-export async function checkServiceAccountStatus(): Promise<ServiceAccountStatus> {
-  try {
-    const res = await fetch('/api/google/status');
-    if (!res.ok) {
-      return { isConfigured: false, serviceAccountEmail: null };
-    }
-    const data = await res.json();
-    return {
-      isConfigured: Boolean(data.isConfigured),
-      serviceAccountEmail: data.serviceAccountEmail || null
-    };
-  } catch {
-    return { isConfigured: false, serviceAccountEmail: null };
-  }
-}
-
-/**
  * Invalidates the cached token, forcing the next call to fetch a fresh token.
  */
 export function invalidateServiceAccountToken(): void {

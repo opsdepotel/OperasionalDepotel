@@ -11,6 +11,7 @@ interface CachedHistoryData {
   active: any[];
   byUid: Map<string, any[]>;
   uidToApplicantEmail: Map<string, string>;
+  closedUids: Set<string>;
   timestamp: number;
   spreadsheetId: string;
 }
@@ -22,6 +23,153 @@ const inFlightHistoryFetches = new Map<string, Promise<CachedHistoryData>>();
 
 export function invalidateHistoryCache(): void {
   cache = null;
+}
+
+const MAX_HISTORY_PATCH_RECORDS = 500;
+
+function normalizeHistoryRecordInput(raw: any, fallbackIdx = 0): any {
+  const nominalRaw = raw?.nominal ?? 0;
+  const cleanNominal =
+    typeof nominalRaw === 'number'
+      ? Number.isFinite(nominalRaw) ? nominalRaw : 0
+      : Number(String(nominalRaw).replace(/[^0-9.-]+/g, '')) || 0;
+
+  const rawBuktiUrl = String(raw?.buktiUrl || '').trim();
+  const safeBuktiUrl = /^(?:https?:\/\/|\/|$)/i.test(rawBuktiUrl) ? rawBuktiUrl.slice(0, 2048) : '';
+
+  return {
+    id: String(raw?.id || `hist_${Date.now()}_${fallbackIdx}`).trim().slice(0, 160),
+    itemUid: String(raw?.itemUid || '').trim().slice(0, 160),
+    requestUid: String(raw?.requestUid || '').trim().slice(0, 160),
+    timestamp: String(raw?.timestamp || '').trim().slice(0, 100),
+    actorRole: String(raw?.actorRole || '').trim().slice(0, 60),
+    actorEmail: String(raw?.actorEmail || '').trim().slice(0, 200),
+    actorNama: String(raw?.actorNama || '').trim().slice(0, 200),
+    actionType: String(raw?.actionType || 'APPROVAL_MANAGER').trim().slice(0, 80),
+    status: String(raw?.status || '').trim().slice(0, 60),
+    catatan: String(raw?.catatan || '').trim().slice(0, 4000),
+    tanggalPenggunaan: String(raw?.tanggalPenggunaan || '').trim().slice(0, 60),
+    nominal: cleanNominal,
+    keterangan: String(raw?.keterangan || '').trim().slice(0, 4000),
+    buktiFileId: String(raw?.buktiFileId || '').trim().slice(0, 200),
+    buktiUrl: safeBuktiUrl
+  };
+}
+
+function upsertHistoryRecordIntoArray(list: any[], record: any): void {
+  const recIdUpper = String(record.id || '').trim().toUpperCase();
+  if (!recIdUpper) {
+    list.push(record);
+    return;
+  }
+  const existingIdx = list.findIndex((r) => String(r?.id || '').trim().toUpperCase() === recIdUpper);
+  if (existingIdx !== -1) {
+    list[existingIdx] = record;
+  } else {
+    list.push(record);
+  }
+}
+
+export function patchHistoryCacheOnRequestChange(params: {
+  spreadsheetId?: string;
+  action: 'upsert_request' | 'delete_request';
+  requestId: string;
+  status?: string;
+  userEmail?: string;
+}): boolean {
+  if (!cache) return false;
+  if (params.spreadsheetId && cache.spreadsheetId !== params.spreadsheetId) return false;
+
+  const uidUpper = String(params.requestId || '').trim().toUpperCase();
+  if (!uidUpper) return false;
+
+  if (params.action === 'delete_request') {
+    cache.closedUids.delete(uidUpper);
+    cache.uidToApplicantEmail.delete(uidUpper);
+    const matchesReq = (r: any) =>
+      String(r?.requestUid || '').trim().toUpperCase() === uidUpper ||
+      String(r?.itemUid || '').trim().toUpperCase() === uidUpper;
+
+    cache.all = cache.all.filter((r) => !matchesReq(r));
+    cache.active = cache.active.filter((r) => !matchesReq(r));
+    cache.byUid.delete(uidUpper);
+    for (const [k, list] of cache.byUid.entries()) {
+      const filtered = list.filter((r) => !matchesReq(r));
+      if (filtered.length === 0) {
+        cache.byUid.delete(k);
+      } else if (filtered.length !== list.length) {
+        cache.byUid.set(k, filtered);
+      }
+    }
+    cache.timestamp = Date.now();
+    return true;
+  }
+
+  // upsert_request
+  if (params.userEmail) {
+    const cleanEmail = String(params.userEmail).trim().toLowerCase();
+    if (cleanEmail) {
+      cache.uidToApplicantEmail.set(uidUpper, cleanEmail);
+    }
+  }
+
+  if (params.status !== undefined) {
+    const isClosed = String(params.status).trim().toUpperCase() === 'CLOSED';
+    if (isClosed) {
+      cache.closedUids.add(uidUpper);
+      cache.active = cache.active.filter(
+        (r) => String(r?.requestUid || '').trim().toUpperCase() !== uidUpper
+      );
+    } else {
+      cache.closedUids.delete(uidUpper);
+      const related = cache.byUid.get(uidUpper) || [];
+      for (const r of related) {
+        if (String(r?.requestUid || '').trim().toUpperCase() === uidUpper) {
+          upsertHistoryRecordIntoArray(cache.active, r);
+        }
+      }
+    }
+  }
+
+  cache.timestamp = Date.now();
+  return true;
+}
+
+export function patchHistoryCacheAppendHistories(params: {
+  spreadsheetId?: string;
+  records: any[];
+}): boolean {
+  if (!cache) return false;
+  if (params.spreadsheetId && cache.spreadsheetId !== params.spreadsheetId) return false;
+  if (!Array.isArray(params.records) || params.records.length === 0) return true;
+  if (params.records.length > MAX_HISTORY_PATCH_RECORDS) {
+    invalidateHistoryCache();
+    return false;
+  }
+
+  for (let idx = 0; idx < params.records.length; idx++) {
+    const rec = normalizeHistoryRecordInput(params.records[idx], idx);
+    upsertHistoryRecordIntoArray(cache.all, rec);
+
+    const rUidUpper = rec.requestUid.toUpperCase();
+    const iUidUpper = rec.itemUid.toUpperCase();
+
+    if (rUidUpper) {
+      if (!cache.byUid.has(rUidUpper)) cache.byUid.set(rUidUpper, []);
+      upsertHistoryRecordIntoArray(cache.byUid.get(rUidUpper)!, rec);
+    }
+    if (iUidUpper && iUidUpper !== rUidUpper) {
+      if (!cache.byUid.has(iUidUpper)) cache.byUid.set(iUidUpper, []);
+      upsertHistoryRecordIntoArray(cache.byUid.get(iUidUpper)!, rec);
+    }
+
+    if (!rUidUpper || !cache.closedUids.has(rUidUpper)) {
+      upsertHistoryRecordIntoArray(cache.active, rec);
+    }
+  }
+
+  cache.timestamp = Date.now();
+  return true;
 }
 
 async function getOrRefreshHistoryCache(spreadsheetId: string, force = false): Promise<CachedHistoryData> {
@@ -86,8 +234,9 @@ async function fetchFreshHistoryCache(spreadsheetId: string): Promise<CachedHist
   const pengajuanRows = valueRanges[0]?.values || [];
   const historyRows = valueRanges[1]?.values || [];
 
-  // 1. Identify active (non-closed) UIDs and map UID to applicant email
+  // 1. Identify active (non-closed) vs closed UIDs and map UID to applicant email
   const activeUids = new Set<string>();
+  const closedUids = new Set<string>();
   const uidToApplicantEmail = new Map<string, string>();
 
   if (pengajuanRows.length > 1) {
@@ -103,7 +252,9 @@ async function fetchFreshHistoryCache(spreadsheetId: string): Promise<CachedHist
       const applicantEmail = String(emailIdx >= 0 ? row[emailIdx] || '' : row[1] || '').trim().toLowerCase();
 
       if (uid) {
-        if (st !== 'CLOSED') {
+        if (st === 'CLOSED') {
+          closedUids.add(uid);
+        } else {
           activeUids.add(uid);
         }
         if (applicantEmail) {
@@ -189,6 +340,7 @@ async function fetchFreshHistoryCache(spreadsheetId: string): Promise<CachedHist
     active,
     byUid,
     uidToApplicantEmail,
+    closedUids,
     timestamp: Date.now(),
     spreadsheetId
   };
@@ -288,6 +440,110 @@ historyRouter.get('/', requireFirebaseAuth, async (req, res) => {
       error: 'Gagal memuat data ItemReviewHistory dari server.',
       data: []
     });
+  }
+});
+
+/**
+ * POST /api/history/patch
+ * Patches the server in-memory ItemReviewHistory cache in-place (OPTIMASI-1: 0 Google Sheets re-fetches).
+ */
+historyRouter.post('/patch', requireFirebaseAuth, async (req, res) => {
+  try {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const rawSheetId = typeof body.spreadsheetId === 'string' ? body.spreadsheetId.trim() : '';
+    const spreadsheetId =
+      rawSheetId && /^[a-zA-Z0-9_-]{10,128}$/.test(rawSheetId)
+        ? rawSheetId
+        : readServerConfig().spreadsheetId;
+    const action = typeof body.action === 'string' ? body.action.trim() : '';
+
+    if (!req.user!.role) {
+      req.user!.role = await resolveUserRole(req.user!.email);
+    }
+    const userRole = req.user!.role;
+    const userEmail = (req.user!.email || '').toLowerCase().trim();
+
+    if (action === 'upsert_request') {
+      const requestId = String(body.request?.id || body.requestId || '').trim();
+      if (!requestId) {
+        return res.status(400).json({ success: false, error: 'requestId wajib diisi.' });
+      }
+      const uidUpper = requestId.toUpperCase();
+      if (userRole === Role.USER && cache && cache.spreadsheetId === spreadsheetId) {
+        const existingOwner = cache.uidToApplicantEmail.get(uidUpper);
+        if (existingOwner && existingOwner !== userEmail) {
+          return res.status(403).json({
+            success: false,
+            error: 'Tidak diizinkan memperbarui cache pengajuan milik pengguna lain.'
+          });
+        }
+      }
+      const resolvedEmail =
+        userRole === Role.USER
+          ? userEmail
+          : typeof body.request?.userEmail === 'string'
+            ? body.request.userEmail
+            : undefined;
+      const patched = patchHistoryCacheOnRequestChange({
+        spreadsheetId,
+        action: 'upsert_request',
+        requestId,
+        status: typeof body.request?.status === 'string' ? body.request.status : undefined,
+        userEmail: resolvedEmail
+      });
+      return res.json({ success: true, patched });
+    }
+
+    if (action === 'delete_request') {
+      const requestId = String(body.requestId || body.request?.id || '').trim();
+      if (!requestId) {
+        return res.status(400).json({ success: false, error: 'requestId wajib diisi.' });
+      }
+      const uidUpper = requestId.toUpperCase();
+      if (userRole === Role.USER && cache && cache.spreadsheetId === spreadsheetId) {
+        const existingOwner = cache.uidToApplicantEmail.get(uidUpper);
+        if (existingOwner && existingOwner !== userEmail) {
+          return res.status(403).json({
+            success: false,
+            error: 'Tidak diizinkan menghapus cache pengajuan milik pengguna lain.'
+          });
+        }
+      }
+      const patched = patchHistoryCacheOnRequestChange({
+        spreadsheetId,
+        action: 'delete_request',
+        requestId
+      });
+      return res.json({ success: true, patched });
+    }
+
+    if (action === 'append_histories') {
+      const records = Array.isArray(body.histories) ? body.histories : [];
+      if (records.length > MAX_HISTORY_PATCH_RECORDS) {
+        invalidateHistoryCache();
+        return res.json({ success: true, patched: false, invalidated: true });
+      }
+      if (userRole === Role.USER) {
+        const hasForeignActor = records.some(
+          (r: any) => r?.actorEmail && String(r.actorEmail).trim().toLowerCase() !== userEmail
+        );
+        if (hasForeignActor) {
+          return res.status(403).json({
+            success: false,
+            error: 'Tidak diizinkan menyisipkan riwayat atas nama pengguna lain.'
+          });
+        }
+      }
+      const patched = patchHistoryCacheAppendHistories({ spreadsheetId, records });
+      return res.json({ success: true, patched });
+    }
+
+    invalidateHistoryCache();
+    return res.json({ success: true, patched: false, invalidated: true });
+  } catch (err: any) {
+    console.warn('[HistoryRouter] /api/history/patch fallback to invalidate:', err?.message || err);
+    invalidateHistoryCache();
+    return res.json({ success: true, patched: false, invalidated: true });
   }
 });
 

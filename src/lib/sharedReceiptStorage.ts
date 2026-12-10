@@ -34,27 +34,6 @@ function openDB(): Promise<IDBDatabase> {
   });
 }
 
-export async function saveSharedReceiptBlob(blob: Blob, fileName?: string): Promise<string> {
-  const db = await openDB();
-  const id = 'share_' + Date.now() + '_' + Math.random().toString(36).substr(2, 6);
-  const record: SharedReceiptRecord = {
-    id,
-    blob,
-    fileName: fileName || `shared_receipt_${Date.now()}.jpg`,
-    mimeType: blob.type || 'image/jpeg',
-    timestamp: Date.now(),
-  };
-
-  return new Promise((resolve, reject) => {
-    const transaction = db.transaction([STORE_NAME], 'readwrite');
-    const store = transaction.objectStore(STORE_NAME);
-    const req = store.put(record);
-
-    req.onsuccess = () => resolve(id);
-    req.onerror = () => reject(req.error);
-  });
-}
-
 export async function getLatestSharedReceipt(): Promise<SharedReceiptRecord | null> {
   try {
     const db = await openDB();
@@ -78,27 +57,6 @@ export async function getLatestSharedReceipt(): Promise<SharedReceiptRecord | nu
   } catch (err) {
     console.error('Gagal mengambil data shared receipt dari IndexedDB:', err);
     return null;
-  }
-}
-
-export async function getAllSharedReceipts(): Promise<SharedReceiptRecord[]> {
-  try {
-    const db = await openDB();
-    return new Promise((resolve, reject) => {
-      const transaction = db.transaction([STORE_NAME], 'readonly');
-      const store = transaction.objectStore(STORE_NAME);
-      const req = store.getAll();
-
-      req.onsuccess = () => {
-        const records = (req.result as SharedReceiptRecord[]) || [];
-        records.sort((a, b) => b.timestamp - a.timestamp);
-        resolve(records);
-      };
-      req.onerror = () => reject(req.error);
-    });
-  } catch (err) {
-    console.error('Gagal mengambil daftar shared receipts dari IndexedDB:', err);
-    return [];
   }
 }
 

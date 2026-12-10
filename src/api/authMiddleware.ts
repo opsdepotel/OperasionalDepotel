@@ -1,5 +1,5 @@
-import { initializeApp, getApps, cert, App } from 'firebase-admin/app';
-import { getAuth, Auth, DecodedIdToken } from 'firebase-admin/auth';
+import type { App } from 'firebase-admin/app';
+import type { Auth, DecodedIdToken } from 'firebase-admin/auth';
 import { Request, Response, NextFunction } from 'express';
 import { Role } from '../types.js';
 import { parseServiceAccountCredentials, getServerAccessToken } from '../lib/serverGoogleAuth.js';
@@ -32,10 +32,15 @@ declare global {
  * Initializes and returns the Firebase Admin Auth instance on the server.
  * Uses environment variable credentials or project ID without exposing secrets.
  */
-export function getFirebaseAuth(): Auth {
+export async function getFirebaseAuth(): Promise<Auth> {
   if (adminAuth) {
     return adminAuth;
   }
+
+  const [{ initializeApp, getApps, cert }, { getAuth }] = await Promise.all([
+    import('firebase-admin/app'),
+    import('firebase-admin/auth')
+  ]);
 
   const existingApps = getApps();
   if (existingApps.length > 0) {
@@ -299,7 +304,7 @@ export async function requireFirebaseAuth(req: Request, res: Response, next: Nex
   const isJwt = typeof idToken === 'string' && idToken.split('.').length === 3;
   if (isJwt) {
     try {
-      const auth = getFirebaseAuth();
+      const auth = await getFirebaseAuth();
       const decodedToken = await auth.verifyIdToken(idToken);
 
       const email = (decodedToken.email || '').toLowerCase().trim();

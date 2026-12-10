@@ -1,7 +1,6 @@
 import { BudgetRequest, UsageReportItem, UserProfile, Role, RequestStatus } from '../types';
 
 export const USER_MURNI_MAX_UNREPORTED_UIDS = 1;
-export const USER_MURNI_MAX_UNREPORTED_TRANSFER_AMOUNT = 300000;
 
 export const isBbmRequest = (r: BudgetRequest): boolean => {
   const reqId = (r.id || '').toUpperCase();

@@ -1,13 +1,26 @@
 import express from 'express';
-import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+import type {
+  GoogleGenAI,
+  ThinkingLevel as GenAiThinkingLevel,
+  Type as GenAiType,
+} from '@google/genai';
 import dotenv from 'dotenv';
 import fs from 'fs';
 import path from 'path';
-import { google } from 'googleapis';
+import { createLightDriveClient } from '../lib/googleRestClient.js';
 import { googleAuthRouter } from './googleRoutes.js';
 import { pushRouter } from './pushRoutes.js';
 import { historyRouter } from './historyRoutes.js';
-import { usageRouter, invalidateUsageCache, updateUsageCacheItemInPlace } from './usageRoutes.js';
+import {
+  usageRouter,
+  invalidateUsageCache,
+  updateUsageCacheItemInPlace,
+  seedLaporanRowAndHeaderCacheFromRows,
+  seedLaporanRowNumbersFromColA,
+  getCachedLaporanRowNumber,
+  getCachedLaporanHeaderIndices,
+  setCachedLaporanHeaderIndices,
+} from './usageRoutes.js';
 import { activityRouter } from './activityRoutes.js';
 import { authRouter } from './authRoutes.js';
 import { requireFirebaseAuth } from './authMiddleware.js';
@@ -97,14 +110,34 @@ export function writeServerConfig(newConfig: Partial<ServerAppConfig>): ServerAp
   return updated;
 }
 
+// Runtime string enum constants matching @google/genai so schema declarations avoid eager 14MB SDK load on cold start
+const Type = {
+  OBJECT: 'OBJECT' as GenAiType,
+  STRING: 'STRING' as GenAiType,
+  NUMBER: 'NUMBER' as GenAiType,
+  INTEGER: 'INTEGER' as GenAiType,
+  BOOLEAN: 'BOOLEAN' as GenAiType,
+  ARRAY: 'ARRAY' as GenAiType,
+};
+
+const ThinkingLevel = {
+  LOW: 'LOW' as GenAiThinkingLevel,
+};
+
 let aiClient: GoogleGenAI | null = null;
-function getGenAI(forceFresh = false): GoogleGenAI {
+let cachedGoogleGenAICtor: (new (opts: any) => GoogleGenAI) | null = null;
+
+async function getGenAI(forceFresh = false): Promise<GoogleGenAI> {
   if (!aiClient || forceFresh) {
     const apiKey = process.env.GEMINI_API_KEY;
     if (!apiKey) {
       throw new Error('GEMINI_API_KEY environment variable is missing.');
     }
-    aiClient = new GoogleGenAI({
+    if (!cachedGoogleGenAICtor) {
+      const mod = await import('@google/genai');
+      cachedGoogleGenAICtor = mod.GoogleGenAI as unknown as new (opts: any) => GoogleGenAI;
+    }
+    aiClient = new cachedGoogleGenAICtor({
       apiKey,
       apiVersion: 'v1beta',
       httpOptions: {
@@ -433,7 +466,7 @@ async function fetchImageAsBase64(
     try {
       const auth = getServiceAccountAuth();
       if (auth) {
-        const drive = google.drive({ version: 'v3', auth });
+        const drive = createLightDriveClient(auth);
 
         const trySaThumb = async (): Promise<{ base64: string; mimeType: string } | null> => {
           try {
@@ -633,7 +666,7 @@ const handleCheckScreenRecapture = async (req: express.Request, res: express.Res
       });
     }
 
-    let ai = getGenAI();
+    let ai = await getGenAI();
 
     const prompt = `Anda adalah seorang ahli forensik digital spesialis Deteksi Pemalsuan & Foto Ulang Layar (Screen Recapture / Spoofing Detection) untuk audit kegiatan operasional lapangan.
 
@@ -796,7 +829,7 @@ Berikan analisis yang objektif, teliti, dan terstruktur dalam format JSON.`;
           if (isSocketReset) {
             sawNetworkError = true;
             // Re-create client to avoid reusing a stale keep-alive connection
-            ai = getGenAI(true);
+            ai = await getGenAI(true);
           }
 
           const isTimeoutErr =
@@ -806,7 +839,7 @@ Berikan analisis yang objektif, teliti, dan terstruktur dalam format JSON.`;
 
           if (isTimeoutErr) {
             sawNetworkError = true;
-            ai = getGenAI(true);
+            ai = await getGenAI(true);
             markGeminiModelCooldown(modelName, modelErr, 90 * 1000);
           }
 
@@ -1068,7 +1101,7 @@ Berikan analisis yang objektif, teliti, dan terstruktur dalam format JSON.`;
             escLower.includes('timed out') ||
             escLower.includes('aborted due to timeout')
           ) {
-            ai = getGenAI(true);
+            ai = await getGenAI(true);
             markGeminiModelCooldown(escalationModel, escalateErr, 90 * 1000);
           }
           console.warn(
@@ -1396,6 +1429,7 @@ async function findDuplicateBbmTransactionOnServer(params: {
         laporanRows,
         cancelledUids,
       };
+      seedLaporanRowAndHeaderCacheFromRows(targetSpreadsheetId, laporanRows);
     }
 
     if (laporanRows.length <= 1) return null;
@@ -1578,6 +1612,7 @@ async function findDuplicateTollReceiptsOnServer(params: {
         laporanRows,
         cancelledUids,
       };
+      seedLaporanRowAndHeaderCacheFromRows(targetSpreadsheetId, laporanRows);
     }
 
     if (laporanRows.length <= 1) return [];
@@ -1684,16 +1719,36 @@ async function updateLaporanBbmVerifiedOnServer(params: {
     let bbmColIdx = -1;
     let noTransColIdx = -1;
 
-    // 1. Check 30-min cached header indices first
+    // 1. Check 30-min cached header indices first (local + shared usageRoutes cache)
     const cachedHdr = laporanBbmHeaderIndexCache.get(targetSpreadsheetId);
     if (cachedHdr && Date.now() - cachedHdr.cachedAt < LAPORAN_BBM_HEADER_CACHE_TTL_MS) {
       bbmColIdx = cachedHdr.bbmColIdx;
       noTransColIdx = cachedHdr.noTransColIdx;
+    } else {
+      const sharedHdr = getCachedLaporanHeaderIndices(targetSpreadsheetId);
+      if (sharedHdr) {
+        bbmColIdx = sharedHdr.bbmColIdx;
+        noTransColIdx = sharedHdr.noTransColIdx;
+        if (bbmColIdx !== -1 && noTransColIdx !== -1) {
+          laporanBbmHeaderIndexCache.set(targetSpreadsheetId, {
+            bbmColIdx,
+            noTransColIdx,
+            cachedAt: Date.now(),
+          });
+        }
+      }
+    }
+
+    // 1b. Check warm shared Laporan row-number cache (seeded from /api/laporan, /api/laporan/patch, and duplicate checks)
+    const sharedCachedRow = getCachedLaporanRowNumber(targetSpreadsheetId, targetIdUpper);
+    if (sharedCachedRow >= 2) {
+      rowNumber = sharedCachedRow;
     }
 
     // 2. Check warm duplicateCheckMemoryCache (populated moments earlier during duplicate check).
     // Laporan rows are never physically deleted (:clear is used), so row indices stay stable.
     if (
+      (rowNumber === -1 || bbmColIdx === -1 || noTransColIdx === -1) &&
       duplicateCheckMemoryCache &&
       duplicateCheckMemoryCache.spreadsheetId === targetSpreadsheetId &&
       Date.now() - duplicateCheckMemoryCache.timestamp < DUPLICATE_CHECK_CACHE_TTL_MS &&
@@ -1718,14 +1773,17 @@ async function updateLaporanBbmVerifiedOnServer(params: {
             noTransColIdx,
             cachedAt: Date.now(),
           });
+          setCachedLaporanHeaderIndices(targetSpreadsheetId, bbmColIdx, noTransColIdx);
         }
       }
 
-      for (let i = 1; i < memRows.length; i++) {
-        const cellVal = String(memRows[i]?.[0] || '').trim().toUpperCase();
-        if (cellVal === targetIdUpper) {
-          rowNumber = i + 1;
-          break;
+      if (rowNumber === -1) {
+        for (let i = 1; i < memRows.length; i++) {
+          const cellVal = String(memRows[i]?.[0] || '').trim().toUpperCase();
+          if (cellVal === targetIdUpper) {
+            rowNumber = i + 1;
+            break;
+          }
         }
       }
     }
@@ -1740,6 +1798,7 @@ async function updateLaporanBbmVerifiedOnServer(params: {
         if (!colARes.ok) return false;
         const colAJson = await colARes.json();
         const colAValues: any[][] = Array.isArray(colAJson?.values) ? colAJson.values : [];
+        seedLaporanRowNumbersFromColA(targetSpreadsheetId, colAValues);
         for (let i = 1; i < colAValues.length; i++) {
           const cellVal = String(colAValues[i]?.[0] || '').trim().toUpperCase();
           if (cellVal === targetIdUpper) {
@@ -1764,6 +1823,7 @@ async function updateLaporanBbmVerifiedOnServer(params: {
           ? readRanges[0].values[0].map((h: any) => String(h || '').trim())
           : [];
         const colAValues: any[][] = Array.isArray(readRanges[1]?.values) ? readRanges[1].values : [];
+        seedLaporanRowNumbersFromColA(targetSpreadsheetId, colAValues);
 
         if (rowNumber === -1) {
           for (let i = 1; i < colAValues.length; i++) {
@@ -1787,6 +1847,7 @@ async function updateLaporanBbmVerifiedOnServer(params: {
       if (retryColARes.ok) {
         const retryJson = await retryColARes.json();
         const retryRows: any[][] = Array.isArray(retryJson?.values) ? retryJson.values : [];
+        seedLaporanRowNumbersFromColA(targetSpreadsheetId, retryRows);
         for (let i = 1; i < retryRows.length; i++) {
           const cellVal = String(retryRows[i]?.[0] || '').trim().toUpperCase();
           if (cellVal === targetIdUpper) {
@@ -1877,6 +1938,7 @@ async function updateLaporanBbmVerifiedOnServer(params: {
       noTransColIdx,
       cachedAt: Date.now(),
     });
+    setCachedLaporanHeaderIndices(targetSpreadsheetId, bbmColIdx, noTransColIdx);
 
     const colLetter = columnIndexToLetter(bbmColIdx);
     const batchData: { range: string; values: string[][] }[] = [
@@ -2055,7 +2117,7 @@ Pedoman penting pembacaan struk SPBU Indonesia:
 
     let ai: GoogleGenAI;
     try {
-      ai = getGenAI();
+      ai = await getGenAI();
     } catch (initErr: any) {
       console.warn('[verify-bbm-receipt] Gemini client unavailable:', initErr?.message || initErr);
       return res.json({
@@ -2142,7 +2204,7 @@ Pedoman penting pembacaan struk SPBU Indonesia:
             errLower.includes('timed out') ||
             errLower.includes('aborted due to timeout')
           ) {
-            ai = getGenAI(true);
+            ai = await getGenAI(true);
             markGeminiModelCooldown(m, err, 90 * 1000);
           } else if (
             errStr.includes('ECONNRESET') ||
@@ -2151,7 +2213,7 @@ Pedoman penting pembacaan struk SPBU Indonesia:
             errStr.includes('ETIMEDOUT') ||
             errStr.includes('socket')
           ) {
-            ai = getGenAI(true);
+            ai = await getGenAI(true);
           }
         }
       }
@@ -2237,7 +2299,7 @@ Pedoman penting pembacaan struk SPBU Indonesia:
         String(primaryErr?.message || primaryErr).slice(0, 180)
       );
       try {
-        ai = getGenAI(true);
+        ai = await getGenAI(true);
         const fallbackRes = await runCascade(FALLBACK_MODELS);
         finalExtracted = fallbackRes.extracted;
         finalEvaluation = evaluateBbmReceiptVerification(fallbackRes.extracted, verificationInput);
@@ -2544,7 +2606,7 @@ Pedoman wajib agar pembacaan 100% akurat:
 
     let ai: GoogleGenAI;
     try {
-      ai = getGenAI();
+      ai = await getGenAI();
     } catch (initErr: any) {
       console.warn('[verify-non-bbm-receipt] Gemini client unavailable:', initErr?.message || initErr);
       return res.json({
@@ -2627,7 +2689,7 @@ Pedoman wajib agar pembacaan 100% akurat:
             errLower.includes('timed out') ||
             errLower.includes('aborted due to timeout')
           ) {
-            ai = getGenAI(true);
+            ai = await getGenAI(true);
             markGeminiModelCooldown(m, err, 90 * 1000);
           } else if (
             errStr.includes('ECONNRESET') ||
@@ -2636,7 +2698,7 @@ Pedoman wajib agar pembacaan 100% akurat:
             errStr.includes('ETIMEDOUT') ||
             errStr.includes('socket')
           ) {
-            ai = getGenAI(true);
+            ai = await getGenAI(true);
           }
         }
       }
@@ -2699,7 +2761,7 @@ Pedoman wajib agar pembacaan 100% akurat:
         String(primaryErr?.message || primaryErr).slice(0, 180)
       );
       try {
-        ai = getGenAI(true);
+        ai = await getGenAI(true);
         const fallbackRes = await runCascade(FALLBACK_MODELS);
         finalExtracted = fallbackRes.extracted;
         finalEvaluation = evaluateNonBbmReceiptVerification(fallbackRes.extracted, parsedNominalInput);

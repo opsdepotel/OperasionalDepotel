@@ -1,4 +1,4 @@
-import { google } from 'googleapis';
+import { OAuth2Client, JWT } from 'google-auth-library';
 import dotenv from 'dotenv';
 
 dotenv.config({ override: true });
@@ -29,7 +29,7 @@ export function getServerOAuthClient() {
 
   if (refreshToken && clientId && clientSecret) {
     if (!cachedOAuthClient) {
-      const oauth2Client = new google.auth.OAuth2(
+      const oauth2Client = new OAuth2Client(
         clientId,
         clientSecret,
         'https://developers.google.com/oauthplayground'
@@ -134,7 +134,7 @@ export function getServiceAccountAuth() {
 
   const credentials = parseServiceAccountCredentials();
   if (credentials && credentials.client_email && credentials.private_key) {
-    const auth = new google.auth.JWT({
+    const auth = new JWT({
       email: credentials.client_email,
       key: credentials.private_key,
       scopes
@@ -158,7 +158,7 @@ export async function getServerGoogleAuth(): Promise<{ auth: any; type: 'oauth' 
     return null;
   }
 
-  const oauth2Client = new google.auth.OAuth2();
+  const oauth2Client = new OAuth2Client();
   oauth2Client.setCredentials({ access_token: tokenResult.token });
 
   return {
@@ -282,16 +282,5 @@ export function getServiceAccountStatus() {
     isConfigured: Boolean(auth),
     serviceAccountEmail: credentials?.client_email || null
   };
-}
-
-/**
- * Invalidates cached auth clients and token info, forcing a fresh token fetch on next request.
- */
-export function invalidateServerTokens(): void {
-  cachedAuthClient = null;
-  cachedTokenInfo = null;
-  cachedOAuthClient = null;
-  cachedOAuthTokenInfo = null;
-  oauthFailureCooldownUntil = 0;
 }
 

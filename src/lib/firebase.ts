@@ -264,18 +264,6 @@ export const isGoogleTokenExpired = (): boolean => {
   return Date.now() - cachedTokenTimestamp > 3000000;
 };
 
-/**
- * Gets the remaining valid time of the current Google OAuth token in minutes (0 to 60)
- */
-export const getTokenRemainingMinutes = (): number => {
-  if (!cachedAccessToken) return 0;
-  if (!cachedTokenTimestamp) return 60;
-  const elapsedMs = Date.now() - cachedTokenTimestamp;
-  const totalMs = 3600000; // 60 minutes
-  const remainingMs = Math.max(0, totalMs - elapsedMs);
-  return Math.floor(remainingMs / 60000);
-};
-
 export const logout = async () => {
   try {
     if (auth) {

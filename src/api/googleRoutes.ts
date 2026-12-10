@@ -1,6 +1,7 @@
 import express from 'express';
-import { google } from 'googleapis';
+import { OAuth2Client } from 'google-auth-library';
 import stream from 'stream';
+import { createLightDriveClient, createLightSheetsClient } from '../lib/googleRestClient.js';
 import {
   getServerGoogleAuth,
   getServerAccessToken,
@@ -102,7 +103,7 @@ googleAuthRouter.get('/photo-file/:fileId', async (req, res) => {
       return res.status(500).send('Server Google Auth unavailable');
     }
 
-    const serviceDrive = google.drive({ version: 'v3', auth: authObj.auth });
+    const serviceDrive = createLightDriveClient(authObj.auth);
     
     // Get metadata for content-type
     const meta = await serviceDrive.files.get({
@@ -144,7 +145,7 @@ googleAuthRouter.get('/oauth-auth-url', (req, res) => {
     const protocol = req.protocol || 'http';
     const redirectUri = `${protocol}://${host}/api/google/oauth-callback`;
 
-    const oauth2Client = new google.auth.OAuth2(clientId, clientSecret, redirectUri);
+    const oauth2Client = new OAuth2Client(clientId, clientSecret, redirectUri);
     const authUrl = oauth2Client.generateAuthUrl({
       access_type: 'offline',
       prompt: 'consent',
@@ -185,7 +186,7 @@ googleAuthRouter.get('/oauth-callback', async (req, res) => {
     const protocol = req.protocol || 'http';
     const redirectUri = `${protocol}://${host}/api/google/oauth-callback`;
 
-    const oauth2Client = new google.auth.OAuth2(clientId, clientSecret, redirectUri);
+    const oauth2Client = new OAuth2Client(clientId, clientSecret, redirectUri);
     const { tokens } = await oauth2Client.getToken(code);
 
     const refreshToken = tokens.refresh_token;
@@ -248,7 +249,7 @@ googleAuthRouter.post('/upload-receipt', async (req, res) => {
       });
     }
 
-    const drive = google.drive({ version: 'v3', auth: authObj.auth });
+    const drive = createLightDriveClient(authObj.auth);
 
     // Clean base64 data
     let cleanBase64 = base64Data;
@@ -332,7 +333,7 @@ googleAuthRouter.post('/upload-receipt', async (req, res) => {
       const saAuth = getServiceAccountAuth();
       if (saAuth) {
         try {
-          const saDrive = google.drive({ version: 'v3', auth: saAuth });
+          const saDrive = createLightDriveClient(saAuth);
           const saMetadata: any = {
             name: fileName || `bukti_${Date.now()}.jpg`,
           };
@@ -468,7 +469,7 @@ googleAuthRouter.post('/backup', async (req, res) => {
     } = req.body || {};
 
     if (!authObj && userToken) {
-      const oauth2Client = new google.auth.OAuth2();
+      const oauth2Client = new OAuth2Client();
       oauth2Client.setCredentials({ access_token: userToken });
       authObj = { auth: oauth2Client, type: 'oauth' };
     }
@@ -480,7 +481,7 @@ googleAuthRouter.post('/backup', async (req, res) => {
       });
     }
 
-    const drive = google.drive({ version: 'v3', auth: authObj.auth });
+    const drive = createLightDriveClient(authObj.auth);
 
     // 1. Verify Target Backup Folder accessibility
     let targetFolderName = 'Google Drive Cadangan';
@@ -719,7 +720,7 @@ googleAuthRouter.post('/backup', async (req, res) => {
         }
 
         if (replacementsToMake.length > 0) {
-          const sheets = google.sheets({ version: 'v4', auth: authObj.auth });
+          const sheets = createLightSheetsClient(authObj.auth);
           const requests = replacementsToMake.slice(0, 100).map(r => ({
             findReplace: {
               find: r.masterId,
@@ -796,8 +797,8 @@ googleAuthRouter.post('/photo-migration', async (req, res) => {
     } = req.body || {};
 
     const authObj = await getServerGoogleAuth();
-    const sheets = google.sheets({ version: 'v4', auth: authObj.auth });
-    const serviceDrive = google.drive({ version: 'v3', auth: authObj.auth });
+    const sheets = createLightSheetsClient(authObj?.auth);
+    const serviceDrive = createLightDriveClient(authObj?.auth);
     const spreadsheetId = '1H39tuO0E_WLJUtl6ebzH4w3kd76XZa9rMLadwDuxwQs';
 
     // Helper to extract file ID from URL or ID string
@@ -1172,9 +1173,9 @@ googleAuthRouter.post('/photo-migration', async (req, res) => {
       // Prioritize userToken (depotel@vgd4.my.id, the activeFolderId owner) for authority to move/remove children
       let driveClient = serviceDrive;
       if (userToken && userToken !== 'mock_demo_token') {
-        const userAuth = new google.auth.OAuth2();
+        const userAuth = new OAuth2Client();
         userAuth.setCredentials({ access_token: userToken });
-        driveClient = google.drive({ version: 'v3', auth: userAuth });
+        driveClient = createLightDriveClient(userAuth);
       }
 
       for (const fId of itemsToMove) {

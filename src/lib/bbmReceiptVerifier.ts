@@ -300,8 +300,3 @@ export function triggerPostSaveBbmVerification(
     }
   })();
 }
-
-export function getFileFingerprint(file?: File | null): string {
-  if (!file) return '';
-  return `${file.name}_${file.size}_${file.lastModified}`;
-}

@@ -1,14 +1,15 @@
 import express from 'express';
 import { getServerAccessToken } from '../lib/serverGoogleAuth.js';
 import { readServerConfig } from './expressApp.js';
-import { requireFirebaseAuth } from './authMiddleware.js';
-import { UsageReportItem, ItemStatus } from '../types.js';
+import { requireFirebaseAuth, resolveUserRole } from './authMiddleware.js';
+import { UsageReportItem, ItemStatus, Role } from '../types.js';
 
 export const usageRouter = express.Router();
 
 interface CachedUsageData {
   all: UsageReportItem[];
   byUid: Map<string, UsageReportItem[]>;
+  byId: Map<string, UsageReportItem>;
   timestamp: number;
   spreadsheetId: string;
 }
@@ -18,8 +19,141 @@ const CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutes TTL (invalidated immediately 
 const FORCE_REFRESH_COOLDOWN_MS = 10 * 1000; // 10 seconds cooldown to protect Google Sheets quota & Vercel CPU
 const inFlightUsageFetches = new Map<string, Promise<CachedUsageData>>();
 
+// Shared server-side Laporan row-number (1-based) & header column-index caches (OPTIMASI-3: AI-DIRECT-WRITE)
+const LAPORAN_ROW_INDEX_TTL_MS = 10 * 60 * 1000;
+const LAPORAN_HEADER_INDICES_TTL_MS = 30 * 60 * 1000;
+const MAX_USAGE_PATCH_ITEMS = 500;
+const laporanRowNumberCache = new Map<string, { byItemId: Map<string, number>; cachedAt: number }>();
+const laporanHeaderIndicesCache = new Map<
+  string,
+  { bbmColIdx: number; noTransColIdx: number; cachedAt: number }
+>();
+
+export function parseRowNumberFromUpdatedRange(updatedRange?: unknown): number {
+  if (typeof updatedRange !== 'string' || !updatedRange || updatedRange.length > 200) return -1;
+  const match = updatedRange.match(/![A-Z]{1,3}(\d{1,7})(?::[A-Z]{1,3}\d{1,7})?$/i);
+  if (!match || !match[1]) return -1;
+  const rowNum = parseInt(match[1], 10);
+  return Number.isFinite(rowNum) && rowNum >= 2 && rowNum <= 1_000_000 ? rowNum : -1;
+}
+
+export function seedLaporanRowAndHeaderCacheFromRows(spreadsheetId: string, rows: any[][]): void {
+  if (!spreadsheetId || !Array.isArray(rows) || rows.length === 0) return;
+  const now = Date.now();
+  const headerRow = Array.isArray(rows[0]) ? rows[0] : [];
+  const colMap = buildColumnIndexMap(headerRow);
+
+  const bbmIdx =
+    colMap.get('bbmverified') ??
+    colMap.get('verifikasibbm') ??
+    colMap.get('bbmverification') ??
+    -1;
+  const noTransIdx =
+    colMap.get('notransaksibbm') ??
+    colMap.get('notransaksi') ??
+    colMap.get('nomortransaksibbm') ??
+    -1;
+
+  if (bbmIdx !== -1 || noTransIdx !== -1) {
+    const existingHdr = laporanHeaderIndicesCache.get(spreadsheetId);
+    laporanHeaderIndicesCache.set(spreadsheetId, {
+      bbmColIdx: bbmIdx !== -1 ? bbmIdx : (existingHdr?.bbmColIdx ?? -1),
+      noTransColIdx: noTransIdx !== -1 ? noTransIdx : (existingHdr?.noTransColIdx ?? -1),
+      cachedAt: now
+    });
+  }
+
+  const itemUidIdx =
+    colMap.get('itemuid') ?? colMap.get('itemid') ?? colMap.get('id') ?? 0;
+
+  if (rows.length > 1) {
+    const byItemId = new Map<string, number>();
+    for (let i = 1; i < rows.length; i++) {
+      const row = rows[i];
+      if (!Array.isArray(row)) continue;
+      const itemIdUpper = String(row[itemUidIdx] || '').trim().toUpperCase();
+      if (itemIdUpper) {
+        byItemId.set(itemIdUpper, i + 1); // 1-based Google Sheet row number
+      }
+    }
+    laporanRowNumberCache.set(spreadsheetId, { byItemId, cachedAt: now });
+  }
+}
+
+export function seedLaporanRowNumbersFromColA(spreadsheetId: string, colARows: any[][]): void {
+  if (!spreadsheetId || !Array.isArray(colARows) || colARows.length <= 1) return;
+  const now = Date.now();
+  const byItemId = new Map<string, number>();
+  for (let i = 1; i < colARows.length; i++) {
+    const itemIdUpper = String(colARows[i]?.[0] || '').trim().toUpperCase();
+    if (itemIdUpper) {
+      byItemId.set(itemIdUpper, i + 1);
+    }
+  }
+  laporanRowNumberCache.set(spreadsheetId, { byItemId, cachedAt: now });
+}
+
+export function setLaporanRowNumberInCache(spreadsheetId: string, itemId: string, rowNumber: number): void {
+  if (!spreadsheetId || !itemId || !Number.isFinite(rowNumber) || rowNumber < 2 || rowNumber > 1_000_000) return;
+  const idUpper = itemId.trim().toUpperCase();
+  if (!idUpper) return;
+  const now = Date.now();
+  const existing = laporanRowNumberCache.get(spreadsheetId);
+  if (existing && now - existing.cachedAt < LAPORAN_ROW_INDEX_TTL_MS) {
+    existing.byItemId.set(idUpper, Math.floor(rowNumber));
+    existing.cachedAt = now;
+  } else {
+    const byItemId = new Map<string, number>();
+    byItemId.set(idUpper, Math.floor(rowNumber));
+    laporanRowNumberCache.set(spreadsheetId, { byItemId, cachedAt: now });
+  }
+}
+
+export function removeLaporanRowNumberFromCache(spreadsheetId: string, itemId: string): void {
+  if (!spreadsheetId || !itemId) return;
+  const existing = laporanRowNumberCache.get(spreadsheetId);
+  if (existing) {
+    existing.byItemId.delete(itemId.trim().toUpperCase());
+  }
+}
+
+export function getCachedLaporanRowNumber(spreadsheetId: string, itemId: string): number {
+  if (!spreadsheetId || !itemId) return -1;
+  const existing = laporanRowNumberCache.get(spreadsheetId);
+  if (!existing || Date.now() - existing.cachedAt >= LAPORAN_ROW_INDEX_TTL_MS) {
+    return -1;
+  }
+  return existing.byItemId.get(itemId.trim().toUpperCase()) ?? -1;
+}
+
+export function getCachedLaporanHeaderIndices(
+  spreadsheetId: string
+): { bbmColIdx: number; noTransColIdx: number } | null {
+  if (!spreadsheetId) return null;
+  const entry = laporanHeaderIndicesCache.get(spreadsheetId);
+  if (!entry || Date.now() - entry.cachedAt >= LAPORAN_HEADER_INDICES_TTL_MS) {
+    return null;
+  }
+  return { bbmColIdx: entry.bbmColIdx, noTransColIdx: entry.noTransColIdx };
+}
+
+export function setCachedLaporanHeaderIndices(
+  spreadsheetId: string,
+  bbmColIdx: number,
+  noTransColIdx: number
+): void {
+  if (!spreadsheetId) return;
+  laporanHeaderIndicesCache.set(spreadsheetId, {
+    bbmColIdx,
+    noTransColIdx,
+    cachedAt: Date.now()
+  });
+}
+
 export function invalidateUsageCache(): void {
   cache = null;
+  laporanRowNumberCache.clear();
+  laporanHeaderIndicesCache.clear();
 }
 
 export function updateUsageCacheItemInPlace(
@@ -35,22 +169,181 @@ export function updateUsageCacheItemInPlace(
   const targetIdUpper = itemId.trim().toUpperCase();
   if (!targetIdUpper) return;
 
+  const applyUpdates = (item: UsageReportItem) => {
+    if (updates.bbmVerified !== undefined) {
+      item.bbmVerified = updates.bbmVerified;
+    }
+    if (updates.noTransaksiBBM !== undefined && updates.noTransaksiBBM !== '') {
+      item.noTransaksiBBM = updates.noTransaksiBBM;
+    }
+    if (updates.nonBbmVerified !== undefined) {
+      item.nonBbmVerified = updates.nonBbmVerified;
+    }
+    if (updates.nonBbmDetail !== undefined) {
+      item.nonBbmDetail = updates.nonBbmDetail;
+    }
+  };
+
+  const indexed = cache.byId.get(targetIdUpper);
+  if (indexed) {
+    applyUpdates(indexed);
+    return;
+  }
+
   for (const item of cache.all) {
     if (item.id.trim().toUpperCase() === targetIdUpper) {
-      if (updates.bbmVerified !== undefined) {
-        item.bbmVerified = updates.bbmVerified;
-      }
-      if (updates.noTransaksiBBM !== undefined && updates.noTransaksiBBM !== '') {
-        item.noTransaksiBBM = updates.noTransaksiBBM;
-      }
-      if (updates.nonBbmVerified !== undefined) {
-        item.nonBbmVerified = updates.nonBbmVerified;
-      }
-      if (updates.nonBbmDetail !== undefined) {
-        item.nonBbmDetail = updates.nonBbmDetail;
-      }
+      applyUpdates(item);
+      cache.byId.set(targetIdUpper, item);
     }
   }
+}
+
+function normalizeUsageItemInput(raw: any): UsageReportItem | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const id = String(raw.id || '').trim().slice(0, 160);
+  const requestId = String(raw.requestId || '').trim().slice(0, 160);
+  if (!id || !requestId) return null;
+
+  const cleanPlat = String(raw.platNomorKendaraan || '')
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9]/g, '')
+    .slice(0, 24);
+
+  const bbmVerified = String(
+    raw.bbmVerified !== undefined
+      ? raw.bbmVerified
+      : !raw.isBBM && raw.nonBbmVerified !== undefined
+        ? raw.nonBbmVerified
+        : ''
+  )
+    .trim()
+    .slice(0, 1000);
+
+  const rawBuktiUrl = String(raw.buktiUrl || '').trim();
+  const safeBuktiUrl = /^(?:https?:\/\/|\/|$)/i.test(rawBuktiUrl) ? rawBuktiUrl.slice(0, 2048) : '';
+
+  const validStatuses = new Set<string>(Object.values(ItemStatus));
+  const rawMgrStatus = String(raw.statusManager || ItemStatus.PENDING).trim();
+  const rawAdmStatus = String(raw.statusAdmin || ItemStatus.PENDING).trim();
+
+  return {
+    id,
+    requestId,
+    tanggalPenggunaan: String(raw.tanggalPenggunaan || '').trim().slice(0, 60),
+    nominal: parseNumericServer(raw.nominal),
+    keterangan: String(raw.keterangan || '').trim().slice(0, 4000),
+    buktiUrl: safeBuktiUrl,
+    buktiFileId: String(raw.buktiFileId || '').trim().slice(0, 200),
+    statusManager: (validStatuses.has(rawMgrStatus) ? rawMgrStatus : ItemStatus.PENDING) as ItemStatus,
+    managerComment: String(raw.managerComment || '').trim().slice(0, 2000),
+    statusAdmin: (validStatuses.has(rawAdmStatus) ? rawAdmStatus : ItemStatus.PENDING) as ItemStatus,
+    adminComment: String(raw.adminComment || '').trim().slice(0, 2000),
+    updatedAt: String(raw.updatedAt || raw.timestamp || '').trim().slice(0, 100),
+    timestamp: String(raw.timestamp || raw.updatedAt || '').trim().slice(0, 100),
+    isBBM: Boolean(raw.isBBM),
+    platNomorKendaraan: cleanPlat,
+    isGenset: raw.isGenset === true ? true : raw.isGenset === false ? false : undefined,
+    bbmVerified,
+    noTransaksiBBM: String(raw.noTransaksiBBM || '').trim().slice(0, 900),
+    nonBbmVerified:
+      raw.nonBbmVerified !== undefined
+        ? String(raw.nonBbmVerified).trim().slice(0, 1000)
+        : !raw.isBBM
+          ? bbmVerified
+          : '',
+    nonBbmDetail: raw.nonBbmDetail !== undefined ? String(raw.nonBbmDetail).trim().slice(0, 8000) : ''
+  };
+}
+
+export function upsertUsageCacheItemsInPlace(
+  spreadsheetId: string | undefined,
+  rawItems: any[]
+): boolean {
+  if (!cache) return false;
+  if (spreadsheetId && cache.spreadsheetId !== spreadsheetId) return false;
+  if (!Array.isArray(rawItems) || rawItems.length === 0) return true;
+  if (rawItems.length > MAX_USAGE_PATCH_ITEMS) {
+    invalidateUsageCache();
+    return false;
+  }
+
+  for (const rawItem of rawItems) {
+    const normalized = normalizeUsageItemInput(rawItem);
+    if (!normalized) continue;
+
+    const idUpper = normalized.id.toUpperCase();
+    const uidUpper = normalized.requestId.toUpperCase();
+    const existing = cache.byId.get(idUpper);
+
+    if (existing) {
+      const oldUidUpper = String(existing.requestId || '').trim().toUpperCase();
+      if (oldUidUpper && oldUidUpper !== uidUpper) {
+        const oldBucket = cache.byUid.get(oldUidUpper);
+        if (oldBucket) {
+          const filtered = oldBucket.filter((i) => i.id.trim().toUpperCase() !== idUpper);
+          if (filtered.length > 0) cache.byUid.set(oldUidUpper, filtered);
+          else cache.byUid.delete(oldUidUpper);
+        }
+        const newBucket = cache.byUid.get(uidUpper) || [];
+        newBucket.push(existing);
+        cache.byUid.set(uidUpper, newBucket);
+      }
+      // Preserve existing AI columns when incoming patch payload omits them
+      const merged: UsageReportItem = {
+        ...existing,
+        ...normalized,
+        bbmVerified: normalized.bbmVerified || existing.bbmVerified || '',
+        noTransaksiBBM: normalized.noTransaksiBBM || existing.noTransaksiBBM || '',
+        nonBbmVerified: normalized.nonBbmVerified || existing.nonBbmVerified || '',
+        nonBbmDetail: normalized.nonBbmDetail || existing.nonBbmDetail || ''
+      };
+      Object.assign(existing, merged);
+    } else {
+      cache.all.push(normalized);
+      cache.byId.set(idUpper, normalized);
+      const bucket = cache.byUid.get(uidUpper) || [];
+      bucket.push(normalized);
+      cache.byUid.set(uidUpper, bucket);
+    }
+  }
+
+  cache.timestamp = Date.now();
+  return true;
+}
+
+export function removeUsageCacheItemInPlace(
+  spreadsheetId: string | undefined,
+  itemId: string
+): boolean {
+  if (!cache || !itemId) return false;
+  if (spreadsheetId && cache.spreadsheetId !== spreadsheetId) return false;
+
+  const idUpper = itemId.trim().toUpperCase();
+  if (!idUpper) return false;
+
+  const existing = cache.byId.get(idUpper);
+  cache.byId.delete(idUpper);
+  cache.all = cache.all.filter((i) => i.id.trim().toUpperCase() !== idUpper);
+
+  if (existing) {
+    const uidUpper = String(existing.requestId || '').trim().toUpperCase();
+    const bucket = cache.byUid.get(uidUpper);
+    if (bucket) {
+      const filtered = bucket.filter((i) => i.id.trim().toUpperCase() !== idUpper);
+      if (filtered.length > 0) cache.byUid.set(uidUpper, filtered);
+      else cache.byUid.delete(uidUpper);
+    }
+  } else {
+    for (const [k, bucket] of cache.byUid.entries()) {
+      const filtered = bucket.filter((i) => i.id.trim().toUpperCase() !== idUpper);
+      if (filtered.length === 0) cache.byUid.delete(k);
+      else if (filtered.length !== bucket.length) cache.byUid.set(k, filtered);
+    }
+  }
+
+  cache.timestamp = Date.now();
+  return true;
 }
 
 const LAPORAN_HEADERS = [
@@ -274,6 +567,7 @@ async function fetchFreshUsageCache(spreadsheetId: string): Promise<CachedUsageD
 
   const data = await res.json();
   const rows: any[][] = data.values || [];
+  seedLaporanRowAndHeaderCacheFromRows(spreadsheetId, rows);
   const colMap = buildColumnIndexMap(rows[0]);
   const itemsById = new Map<string, UsageReportItem>();
 
@@ -297,6 +591,7 @@ async function fetchFreshUsageCache(spreadsheetId: string): Promise<CachedUsageD
   cache = {
     all: items,
     byUid,
+    byId: itemsById,
     timestamp: Date.now(),
     spreadsheetId
   };
@@ -394,6 +689,100 @@ usageRouter.get('/', requireFirebaseAuth, async (req, res) => {
       success: false,
       error: error.message || 'Gagal memuat item laporan on-demand dari server.'
     });
+  }
+});
+
+/**
+ * POST /api/laporan/patch
+ * Patches the server in-memory Laporan cache and row-number index in-place (OPTIMASI-1 & OPTIMASI-3).
+ */
+usageRouter.post('/patch', requireFirebaseAuth, async (req, res) => {
+  try {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const rawSheetId = typeof body.spreadsheetId === 'string' ? body.spreadsheetId.trim() : '';
+    const spreadsheetId =
+      rawSheetId && /^[a-zA-Z0-9_-]{10,128}$/.test(rawSheetId)
+        ? rawSheetId
+        : readServerConfig().spreadsheetId;
+    const action = typeof body.action === 'string' ? body.action.trim() : '';
+
+    if (!req.user!.role) {
+      req.user!.role = await resolveUserRole(req.user!.email);
+    }
+    const userRole = req.user!.role;
+
+    const hasUnauthorizedApprovalEscalation = (rawItems: any[]): boolean => {
+      if (userRole !== Role.USER) return false;
+      for (const raw of rawItems) {
+        if (!raw || typeof raw !== 'object') continue;
+        const idUpper = String(raw.id || '').trim().toUpperCase();
+        const existing = cache && cache.spreadsheetId === spreadsheetId ? cache.byId.get(idUpper) : undefined;
+        const nextMgr = String(raw.statusManager || '').trim().toUpperCase();
+        const nextAdm = String(raw.statusAdmin || '').trim().toUpperCase();
+        if (existing) {
+          if (nextMgr === ItemStatus.APPROVED && existing.statusManager !== ItemStatus.APPROVED) return true;
+          if (nextAdm === ItemStatus.APPROVED && existing.statusAdmin !== ItemStatus.APPROVED) return true;
+        } else {
+          if (nextMgr === ItemStatus.APPROVED || nextAdm === ItemStatus.APPROVED) return true;
+        }
+      }
+      return false;
+    };
+
+    if (action === 'upsert' && body.item && typeof body.item === 'object') {
+      if (hasUnauthorizedApprovalEscalation([body.item])) {
+        invalidateUsageCache();
+        return res.status(403).json({
+          success: false,
+          error: 'Tidak diizinkan memperbarui status persetujuan item laporan.'
+        });
+      }
+      const itemId = String(body.item.id || '').trim();
+      const parsedRowNum =
+        typeof body.rowNumber === 'number' &&
+        Number.isFinite(body.rowNumber) &&
+        body.rowNumber >= 2 &&
+        body.rowNumber <= 1_000_000
+          ? Math.floor(body.rowNumber)
+          : parseRowNumberFromUpdatedRange(body.updatedRange);
+      if (itemId && parsedRowNum >= 2) {
+        setLaporanRowNumberInCache(spreadsheetId, itemId, parsedRowNum);
+      }
+      const patched = upsertUsageCacheItemsInPlace(spreadsheetId, [body.item]);
+      return res.json({ success: true, patched, rowCached: parsedRowNum >= 2 });
+    }
+
+    if (action === 'batch_upsert' && Array.isArray(body.items)) {
+      if (body.items.length > MAX_USAGE_PATCH_ITEMS) {
+        invalidateUsageCache();
+        return res.json({ success: true, patched: false, invalidated: true });
+      }
+      if (hasUnauthorizedApprovalEscalation(body.items)) {
+        invalidateUsageCache();
+        return res.status(403).json({
+          success: false,
+          error: 'Tidak diizinkan memperbarui status persetujuan item laporan.'
+        });
+      }
+      const patched = upsertUsageCacheItemsInPlace(spreadsheetId, body.items);
+      return res.json({ success: true, patched });
+    }
+
+    if (action === 'delete') {
+      const itemId = String(body.itemId || body.item?.id || '').trim();
+      if (itemId) {
+        removeLaporanRowNumberFromCache(spreadsheetId, itemId);
+      }
+      const patched = removeUsageCacheItemInPlace(spreadsheetId, itemId);
+      return res.json({ success: true, patched });
+    }
+
+    invalidateUsageCache();
+    return res.json({ success: true, patched: false, invalidated: true });
+  } catch (err: any) {
+    console.warn('[UsageRouter] /api/laporan/patch fallback to invalidate:', err?.message || err);
+    invalidateUsageCache();
+    return res.json({ success: true, patched: false, invalidated: true });
   }
 });
 

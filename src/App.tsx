@@ -52,6 +52,7 @@ import {
   fetchResetDeviceLogs,
   createResetDeviceLog,
   fetchItemReviewHistories,
+  fetchActiveItemReviewHistories,
   createItemReviewHistory,
   createBatchItemReviewHistories,
   purgeOrphanItemReviewHistories,
@@ -1232,6 +1233,7 @@ export default function App() {
   const loadedForUserKeyRef = useRef<string | null>(null);
   const inFlightSyncPromiseRef = useRef<Promise<UserProfile[]> | null>(null);
   const lastSyncCompletedAtRef = useRef<number>(0);
+  const lastSyncSheetIdRef = useRef<string | null>(null);
 
   // When auth completes for a new session/user, load spreadsheet & data once (silent token rotation does not re-trigger)
   useEffect(() => {
@@ -1651,6 +1653,7 @@ export default function App() {
         }
       }
       lastSyncCompletedAtRef.current = Date.now();
+      lastSyncSheetIdRef.current = sheetId;
       return mergedProfs;
     } catch (err: any) {
       console.error('syncAllData error:', err);
@@ -2146,6 +2149,7 @@ export default function App() {
     clearStoredSession();
     setUserProfile(null);
     lastSyncCompletedAtRef.current = 0;
+    lastSyncSheetIdRef.current = null;
 
     // 2. Clear volatile user-specific state & form memory
     setSelectedRequest(null);
@@ -2183,6 +2187,7 @@ export default function App() {
     clearStoredSession();
     loadedForUserKeyRef.current = null;
     lastSyncCompletedAtRef.current = 0;
+    lastSyncSheetIdRef.current = null;
     setUser(null);
     setToken(null);
     setNeedsAuth(true);
@@ -2367,15 +2372,47 @@ export default function App() {
       setProfiles(updatedProfs);
       safeSetJson('op_app_cached_profiles', updatedProfs);
 
+      // Store verified session token once device validation succeeds so post-login warm cache reads are authenticated
+      if (authData?.sessionToken) {
+        storeSessionToken(authData.sessionToken);
+      }
+
       let syncedProfiles: UserProfile[] = updatedProfs;
+      const isRecentInitialSyncFresh =
+        !inFlightSyncPromiseRef.current &&
+        lastSyncCompletedAtRef.current > 0 &&
+        Date.now() - lastSyncCompletedAtRef.current < 30_000 &&
+        lastSyncSheetIdRef.current === sheetId &&
+        requests.length > 0 &&
+        updatedProfs.length > 0;
+
       if (currentToken && sheetId) {
-        try {
-          const freshSyncedProfs = await syncAllData(currentToken, sheetId);
-          if (freshSyncedProfs && freshSyncedProfs.length > 0) {
-            syncedProfiles = freshSyncedProfs;
+        if (isRecentInitialSyncFresh) {
+          // OPTIMASI-4 (SINGLE-LOGIN-SYNC): Initial batchGet finished < 30s ago — skip duplicate batchGet on login.
+          // Hydrate active histories from warm server RAM cache if pre-login history list was empty.
+          if (itemReviewHistories.length === 0) {
+            try {
+              const warmHistories = await fetchActiveItemReviewHistories(currentToken, sheetId, false);
+              if (warmHistories && warmHistories.length > 0) {
+                const sortedHist = [...warmHistories].sort(
+                  (a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime()
+                );
+                setItemReviewHistories(sortedHist);
+                safeSetJson('op_app_cached_item_review_histories', sortedHist, 50);
+              }
+            } catch (histErr) {
+              console.warn('[SINGLE-LOGIN-SYNC] Warm history hydration skipped:', histErr);
+            }
           }
-        } catch (syncErr) {
-          console.warn('Background sync on login encountered an error, continuing locally:', syncErr);
+        } else {
+          try {
+            const freshSyncedProfs = await syncAllData(currentToken, sheetId);
+            if (freshSyncedProfs && freshSyncedProfs.length > 0) {
+              syncedProfiles = freshSyncedProfs;
+            }
+          } catch (syncErr) {
+            console.warn('Background sync on login encountered an error, continuing locally:', syncErr);
+          }
         }
       }
 

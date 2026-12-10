@@ -53,16 +53,6 @@ export const safeSetJson = (key: string, data: any, maxTrimItems: number = 50): 
   }
 };
 
-export const safeGetJson = <T>(key: string, fallback: T): T => {
-  try {
-    const item = localStorage.getItem(key);
-    return item ? JSON.parse(item) : fallback;
-  } catch (error) {
-    console.warn(`[SafeStorage] Failed to read or parse "${key}" from localStorage:`, error);
-    return fallback;
-  }
-};
-
 export const safeRemoveItem = (key: string): void => {
   try {
     localStorage.removeItem(key);

@@ -1139,8 +1139,6 @@ const setMockData = <T>(key: string, data: T): void => {
   }
 };
 
-export const defaultUsers: UserProfile[] = [];
-
 /**
  * Safely merges multiple sources of UserProfile arrays.
  * Deduplicates by email (or userId) so no valid user profile is lost during partial syncs or network glitches.
@@ -1290,82 +1288,6 @@ export async function findOrCreateFolder(token: string): Promise<string> {
   console.log('Menggunakan ID folder Google Drive yang ditetapkan:', DRIVE_FOLDER_ID);
   localStorage.setItem(DRIVE_FOLDER_ID_KEY, DRIVE_FOLDER_ID);
   return DRIVE_FOLDER_ID;
-}
-
-// Helper to compress image or data URL so it strictly fits within Google Sheets cell limit (< 50,000 chars)
-export async function compressDataUrlForGoogleSheetsCell(input: string | File): Promise<string> {
-  const MAX_CELL_CHARS = 40000; // Target safe max length
-
-  let rawDataUrl = '';
-  if (typeof input !== 'string') {
-    rawDataUrl = await new Promise<string>((resolve) => {
-      const reader = new FileReader();
-      reader.onload = (e) => resolve((e.target?.result as string) || '');
-      reader.onerror = () => resolve('');
-      reader.readAsDataURL(input);
-    });
-  } else {
-    rawDataUrl = input;
-  }
-
-  if (!rawDataUrl || rawDataUrl.length <= MAX_CELL_CHARS) {
-    return rawDataUrl;
-  }
-
-  // Non-browser or missing canvas check
-  if (typeof window === 'undefined' || typeof Image === 'undefined') {
-    return rawDataUrl.substring(0, MAX_CELL_CHARS);
-  }
-
-  return new Promise<string>((resolve) => {
-    const img = new Image();
-    img.crossOrigin = 'anonymous';
-    img.onload = () => {
-      try {
-        const attemptCompress = (dim: number, q: number): string => {
-          let width = img.width;
-          let height = img.height;
-          if (width > height) {
-            if (width > dim) {
-              height = Math.round((height * dim) / width);
-              width = dim;
-            }
-          } else {
-            if (height > dim) {
-              width = Math.round((width * dim) / height);
-              height = dim;
-            }
-          }
-
-          const canvas = document.createElement('canvas');
-          canvas.width = Math.max(width, 1);
-          canvas.height = Math.max(height, 1);
-          const ctx = canvas.getContext('2d');
-          if (!ctx) return '';
-          ctx.drawImage(img, 0, 0, width, height);
-          return canvas.toDataURL('image/jpeg', q);
-        };
-
-        let result = attemptCompress(500, 0.45);
-        if (result.length > MAX_CELL_CHARS) {
-          result = attemptCompress(380, 0.35);
-        }
-        if (result.length > MAX_CELL_CHARS) {
-          result = attemptCompress(280, 0.25);
-        }
-        if (result.length > MAX_CELL_CHARS) {
-          result = result.substring(0, MAX_CELL_CHARS);
-        }
-        resolve(result || rawDataUrl.substring(0, MAX_CELL_CHARS));
-      } catch (err) {
-        resolve(rawDataUrl.substring(0, MAX_CELL_CHARS));
-      }
-    };
-    img.onerror = () => {
-      resolve(rawDataUrl.substring(0, MAX_CELL_CHARS));
-    };
-    img.src = rawDataUrl;
-  });
 }
 
 async function fileToBase64(file: File): Promise<string> {
@@ -1599,9 +1521,12 @@ export async function fetchBudgetRequests(token: string, spreadsheetId: string):
   } catch (hdrErr) {
     console.warn('Could not auto-verify Pengajuan headers:', hdrErr);
   }
-  return parseSheetRows<BudgetRequest>(PENGAJUAN_HEADERS, data.values, mapToBudgetRequest).filter(
+  const parsedReqs = parseSheetRows<BudgetRequest>(PENGAJUAN_HEADERS, data.values, mapToBudgetRequest).filter(
     r => Boolean(r.id && r.id.trim() !== '')
   );
+  seedKnownPengajuanUids(spreadsheetId, parsedReqs.map(r => r.id));
+  seedSheetRowIndexFromTable(spreadsheetId, 'Pengajuan', data.values || [], 'UID', ['id', 'pengajuanuid', 'request_uid', 'requestid']);
+  return parsedReqs;
 }
 
 // Lightweight single-row live fetch for a specific BudgetRequest UID (0 Vercel CPU; direct Google Sheets API)
@@ -1618,41 +1543,73 @@ export async function fetchBudgetRequestById(
     return list.find(r => r.id.trim().toLowerCase() === cleanUid.toLowerCase()) || null;
   }
 
-  const rowIdx = await findRowIndexFast(
-    token,
-    spreadsheetId,
-    'Pengajuan',
-    'UID',
-    cleanUid,
-    ['id', 'pengajuanuid'],
-    'Gagal memeriksa status terbaru pengajuan di database.'
-  );
+  const fetchRowAtSheetIdx = async (sheetRowIdx: number): Promise<BudgetRequest | null> => {
+    const batchUrl = `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values:batchGet?ranges=${encodeURIComponent('Pengajuan!1:1')}&ranges=${encodeURIComponent(`Pengajuan!${sheetRowIdx}:${sheetRowIdx}`)}`;
+    const res = await fetch(batchUrl, {
+      headers: { Authorization: `Bearer ${token}` },
+      cache: 'no-store'
+    });
+
+    if (res.status === 401) {
+      throw new Error('[HTTP 401] Request had invalid authentication credentials.');
+    }
+    if (!res.ok) {
+      throw new Error('Gagal membaca detail status terbaru pengajuan dari database.');
+    }
+
+    const data = await res.json();
+    const valueRanges: any[] = data.valueRanges || [];
+    const headerRow: any[] = valueRanges[0]?.values?.[0] || PENGAJUAN_HEADERS;
+    const targetRow: any[] | undefined = valueRanges[1]?.values?.[0];
+
+    if (!targetRow || targetRow.length === 0) return null;
+
+    const parsed = parseSheetRows<BudgetRequest>(PENGAJUAN_HEADERS, [headerRow, targetRow], mapToBudgetRequest);
+    return parsed[0] || null;
+  };
+
+  const cachedRowIdx = getCachedSheetRowIndex(spreadsheetId, 'Pengajuan', cleanUid);
+  const rowIdx = cachedRowIdx !== -1
+    ? cachedRowIdx
+    : await findRowIndexFast(
+        token,
+        spreadsheetId,
+        'Pengajuan',
+        'UID',
+        cleanUid,
+        ['id', 'pengajuanuid'],
+        'Gagal memeriksa status terbaru pengajuan di database.'
+      );
 
   if (rowIdx === -1) return null;
 
-  const sheetRowIdx = rowIdx + 1; // 1-indexed
-  const batchUrl = `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values:batchGet?ranges=${encodeURIComponent('Pengajuan!1:1')}&ranges=${encodeURIComponent(`Pengajuan!${sheetRowIdx}:${sheetRowIdx}`)}`;
-  const res = await fetch(batchUrl, {
-    headers: { Authorization: `Bearer ${token}` },
-    cache: 'no-store'
-  });
-
-  if (res.status === 401) {
-    throw new Error('[HTTP 401] Request had invalid authentication credentials.');
-  }
-  if (!res.ok) {
-    throw new Error('Gagal membaca detail status terbaru pengajuan dari database.');
+  const firstAttempt = await fetchRowAtSheetIdx(rowIdx + 1);
+  if (firstAttempt && firstAttempt.id.trim().toUpperCase() === cleanUid.toUpperCase()) {
+    return firstAttempt;
   }
 
-  const data = await res.json();
-  const valueRanges: any[] = data.valueRanges || [];
-  const headerRow: any[] = valueRanges[0]?.values?.[0] || PENGAJUAN_HEADERS;
-  const targetRow: any[] | undefined = valueRanges[1]?.values?.[0];
+  // Self-heal if cached row index was stale due to external manual edits in Google Sheets
+  if (cachedRowIdx !== -1) {
+    clearSheetRowIndexCache(spreadsheetId, 'Pengajuan');
+    const liveRowIdx = await findRowIndexFast(
+      token,
+      spreadsheetId,
+      'Pengajuan',
+      'UID',
+      cleanUid,
+      ['id', 'pengajuanuid'],
+      'Gagal memeriksa status terbaru pengajuan di database.',
+      { skipCache: true }
+    );
+    if (liveRowIdx === -1) return null;
+    const liveAttempt = await fetchRowAtSheetIdx(liveRowIdx + 1);
+    if (liveAttempt && liveAttempt.id.trim().toUpperCase() === cleanUid.toUpperCase()) {
+      return liveAttempt;
+    }
+    return liveAttempt;
+  }
 
-  if (!targetRow || targetRow.length === 0) return null;
-
-  const parsed = parseSheetRows<BudgetRequest>(PENGAJUAN_HEADERS, [headerRow, targetRow], mapToBudgetRequest);
-  return parsed[0] || null;
+  return firstAttempt;
 }
 
 // Fetch Usage Report Items
@@ -1669,6 +1626,8 @@ export async function fetchUsageItems(token: string, spreadsheetId: string): Pro
   }
   if (!res.ok) return [];
   const data = await res.json();
+  seedLaporanHeadersFromSyncRow(spreadsheetId, data.values?.[0]);
+  seedSheetRowIndexFromTable(spreadsheetId, 'Laporan', data.values || [], 'ItemUID', ['id', 'item_uid']);
   return parseSheetRows<UsageReportItem>(LAPORAN_HEADERS, data.values, mapToUsageItem).filter(
     item => Boolean(item.id && item.id.trim() !== '' && item.requestId && item.requestId.trim() !== '')
   );
@@ -1714,6 +1673,7 @@ export async function fetchUserActivities(token: string, spreadsheetId: string):
   }
   if (!res.ok) return [];
   const data = await res.json();
+  seedSheetRowIndexFromTable(spreadsheetId, 'Activity', data.values || [], 'ActivityID', ['id', 'activity_id']);
   return parseSheetRows<UserActivity>(ACTIVITY_HEADERS, data.values, mapToUserActivity);
 }
 
@@ -1793,6 +1753,28 @@ export function notifyServerHistoryCacheInvalidated(): void {
   } catch {}
 }
 
+export function notifyServerHistoryCachePatched(payload: {
+  spreadsheetId?: string;
+  action: 'upsert_request' | 'delete_request' | 'append_histories';
+  request?: { id: string; status?: string; userEmail?: string };
+  requestId?: string;
+  histories?: ItemReviewHistory[];
+}): void {
+  lastHistoryCacheVersionTs = Date.now();
+  const sessionToken = getStoredSessionToken();
+  if (!sessionToken || sessionToken === 'mock_demo_token') return;
+  try {
+    fetch('/api/history/patch', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${sessionToken}`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify(payload)
+    }).catch(() => {});
+  } catch {}
+}
+
 export function notifyServerUsageCacheInvalidated(): void {
   lastUsageCacheVersionTs = Date.now();
   const sessionToken = getStoredSessionToken();
@@ -1805,10 +1787,143 @@ export function notifyServerUsageCacheInvalidated(): void {
   } catch {}
 }
 
+export async function notifyServerUsageCachePatched(
+  payload: {
+    spreadsheetId?: string;
+    action: 'upsert' | 'batch_upsert' | 'delete';
+    item?: UsageReportItem;
+    items?: UsageReportItem[];
+    itemId?: string;
+    updatedRange?: string;
+    rowNumber?: number;
+  },
+  awaitShort = false
+): Promise<void> {
+  lastUsageCacheVersionTs = Date.now();
+  const sessionToken = getStoredSessionToken();
+  if (!sessionToken || sessionToken === 'mock_demo_token') return;
+  try {
+    const reqPromise = fetch('/api/laporan/patch', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${sessionToken}`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify(payload),
+      ...(awaitShort && typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+        ? { signal: AbortSignal.timeout(1500) }
+        : {})
+    }).then(() => undefined).catch(() => undefined);
+
+    if (awaitShort) {
+      await reqPromise;
+    }
+  } catch {}
+}
+
 export function invalidateClientActiveHistoriesCache(): void {
   clientActiveHistoriesCache = null;
   clientAllHistoriesCache = null;
   lastHistoryCacheVersionTs = Date.now();
+}
+
+export function patchClientHistoriesOnRequestChange(
+  action: 'upsert' | 'delete',
+  requestId: string,
+  status?: string
+): void {
+  const uidUpper = String(requestId || '').trim().toUpperCase();
+  if (!uidUpper) return;
+  lastHistoryCacheVersionTs = Date.now();
+
+  if (action === 'delete') {
+    const matchesReq = (h: ItemReviewHistory) =>
+      String(h.requestUid || '').trim().toUpperCase() === uidUpper ||
+      String(h.itemUid || '').trim().toUpperCase() === uidUpper;
+
+    if (clientActiveHistoriesCache) {
+      clientActiveHistoriesCache = {
+        ...clientActiveHistoriesCache,
+        data: clientActiveHistoriesCache.data.filter(h => !matchesReq(h)),
+        timestamp: Date.now()
+      };
+    }
+    if (clientAllHistoriesCache) {
+      clientAllHistoriesCache = {
+        ...clientAllHistoriesCache,
+        data: clientAllHistoriesCache.data.filter(h => !matchesReq(h)),
+        timestamp: Date.now()
+      };
+    }
+    uidReviewHistoriesMemoryCache.delete(uidUpper);
+    return;
+  }
+
+  // upsert: remove from active cache when closed so active cache reflects live status without full re-fetch
+  if (status && String(status).trim().toUpperCase() === 'CLOSED' && clientActiveHistoriesCache) {
+    clientActiveHistoriesCache = {
+      ...clientActiveHistoriesCache,
+      data: clientActiveHistoriesCache.data.filter(
+        h => String(h.requestUid || '').trim().toUpperCase() !== uidUpper
+      ),
+      timestamp: Date.now()
+    };
+  }
+}
+
+export function patchClientHistoriesOnAppend(logs: ItemReviewHistory[]): void {
+  if (!Array.isArray(logs) || logs.length === 0) return;
+  lastHistoryCacheVersionTs = Date.now();
+  const now = Date.now();
+
+  const mergeIntoList = (existing: ItemReviewHistory[], incoming: ItemReviewHistory[]): ItemReviewHistory[] => {
+    const next = [...existing];
+    for (const log of incoming) {
+      const logIdUpper = String(log.id || '').trim().toUpperCase();
+      const idx = logIdUpper ? next.findIndex(r => String(r.id || '').trim().toUpperCase() === logIdUpper) : -1;
+      if (idx !== -1) {
+        next[idx] = log;
+      } else {
+        next.unshift(log);
+      }
+    }
+    return next;
+  };
+
+  if (clientActiveHistoriesCache) {
+    clientActiveHistoriesCache = {
+      ...clientActiveHistoriesCache,
+      data: mergeIntoList(clientActiveHistoriesCache.data, logs),
+      timestamp: now
+    };
+  }
+
+  if (clientAllHistoriesCache) {
+    clientAllHistoriesCache = {
+      ...clientAllHistoriesCache,
+      data: mergeIntoList(clientAllHistoriesCache.data, logs),
+      timestamp: now
+    };
+  }
+
+  for (const log of logs) {
+    const rUid = String(log.requestUid || '').trim().toUpperCase();
+    const iUid = String(log.itemUid || '').trim().toUpperCase();
+    if (rUid && uidReviewHistoriesMemoryCache.has(rUid)) {
+      const entry = uidReviewHistoriesMemoryCache.get(rUid)!;
+      uidReviewHistoriesMemoryCache.set(rUid, {
+        data: mergeIntoList(entry.data, [log]),
+        timestamp: now
+      });
+    }
+    if (iUid && iUid !== rUid && uidReviewHistoriesMemoryCache.has(iUid)) {
+      const entry = uidReviewHistoriesMemoryCache.get(iUid)!;
+      uidReviewHistoriesMemoryCache.set(iUid, {
+        data: mergeIntoList(entry.data, [log]),
+        timestamp: now
+      });
+    }
+  }
 }
 
 /**
@@ -1996,11 +2111,6 @@ export async function fetchHistoryForUid(
  * In-memory client cache for full closed usage items
  */
 const closedUsageItemsMemoryCache = new Map<string, UsageReportItem[]>();
-
-export function cacheClosedUsageItems(uid: string, items: UsageReportItem[]): void {
-  if (!uid) return;
-  closedUsageItemsMemoryCache.set(uid.toUpperCase().trim(), items);
-}
 
 export function getCachedClosedUsageItems(uid: string): UsageReportItem[] | undefined {
   if (!uid) return undefined;
@@ -2288,6 +2398,88 @@ export async function fetchAllNonBbmUsageItems(
   } finally {
     if (allNonBbmUsageInFlight.get(cacheKey) === requestPromise) {
       allNonBbmUsageInFlight.delete(cacheKey);
+    }
+  }
+}
+
+export function patchClientUsageCachesOnUpsert(items: UsageReportItem[]): void {
+  if (!Array.isArray(items) || items.length === 0) return;
+  lastUsageCacheVersionTs = Date.now();
+  const now = Date.now();
+
+  for (const item of items) {
+    const cleanId = String(item.id || '').trim().toUpperCase();
+    const cleanReqId = String(item.requestId || '').trim().toUpperCase();
+    if (!cleanId) continue;
+
+    if (cleanReqId && closedUsageItemsMemoryCache.has(cleanReqId)) {
+      const list = closedUsageItemsMemoryCache.get(cleanReqId)!;
+      const idx = list.findIndex(i => String(i.id || '').trim().toUpperCase() === cleanId);
+      const next = idx !== -1 ? list.map((x, k) => (k === idx ? { ...x, ...item } : x)) : [...list, item];
+      closedUsageItemsMemoryCache.set(cleanReqId, next);
+    }
+
+    for (const [k, entry] of allBbmUsageMemoryCache.entries()) {
+      if (!Array.isArray(entry.data)) continue;
+      const idx = entry.data.findIndex(i => String(i.id || '').trim().toUpperCase() === cleanId);
+      if (item.isBBM) {
+        const next = idx !== -1
+          ? entry.data.map((x, j) => (j === idx ? { ...x, ...item } : x))
+          : [...entry.data, item];
+        allBbmUsageMemoryCache.set(k, { data: next, timestamp: now });
+      } else if (idx !== -1) {
+        allBbmUsageMemoryCache.set(k, {
+          data: entry.data.filter((_, j) => j !== idx),
+          timestamp: now
+        });
+      }
+    }
+
+    for (const [k, entry] of allNonBbmUsageMemoryCache.entries()) {
+      if (!Array.isArray(entry.data)) continue;
+      const idx = entry.data.findIndex(i => String(i.id || '').trim().toUpperCase() === cleanId);
+      if (!item.isBBM) {
+        const next = idx !== -1
+          ? entry.data.map((x, j) => (j === idx ? { ...x, ...item } : x))
+          : [...entry.data, item];
+        allNonBbmUsageMemoryCache.set(k, { data: next, timestamp: now });
+      } else if (idx !== -1) {
+        allNonBbmUsageMemoryCache.set(k, {
+          data: entry.data.filter((_, j) => j !== idx),
+          timestamp: now
+        });
+      }
+    }
+  }
+}
+
+export function patchClientUsageCachesOnDelete(itemId: string): void {
+  const cleanId = String(itemId || '').trim().toUpperCase();
+  if (!cleanId) return;
+  lastUsageCacheVersionTs = Date.now();
+  const now = Date.now();
+
+  for (const [uidKey, list] of closedUsageItemsMemoryCache.entries()) {
+    if (!Array.isArray(list)) continue;
+    const next = list.filter(i => String(i.id || '').trim().toUpperCase() !== cleanId);
+    if (next.length !== list.length) {
+      closedUsageItemsMemoryCache.set(uidKey, next);
+    }
+  }
+
+  for (const [k, entry] of allBbmUsageMemoryCache.entries()) {
+    if (!Array.isArray(entry.data)) continue;
+    const next = entry.data.filter(i => String(i.id || '').trim().toUpperCase() !== cleanId);
+    if (next.length !== entry.data.length) {
+      allBbmUsageMemoryCache.set(k, { data: next, timestamp: now });
+    }
+  }
+
+  for (const [k, entry] of allNonBbmUsageMemoryCache.entries()) {
+    if (!Array.isArray(entry.data)) continue;
+    const next = entry.data.filter(i => String(i.id || '').trim().toUpperCase() !== cleanId);
+    if (next.length !== entry.data.length) {
+      allNonBbmUsageMemoryCache.set(k, { data: next, timestamp: now });
     }
   }
 }
@@ -2621,6 +2813,7 @@ export async function fetchAllDatabaseTables(
 
   try {
     if (forceRefresh) {
+      clearSheetRowIndexCache(spreadsheetId);
       notifyServerUsageCacheInvalidated();
     }
     const activeHistoriesPromise = fetchActiveItemReviewHistories(token, spreadsheetId, forceRefresh).catch(() => []);
@@ -2678,6 +2871,11 @@ export async function fetchAllDatabaseTables(
       const requests = parseSheetRows<BudgetRequest>(PENGAJUAN_HEADERS, rowsByKey.pengajuan, mapToBudgetRequest);
       seedKnownPengajuanUids(spreadsheetId, requests.map(r => r.id));
       seedLaporanHeadersFromSyncRow(spreadsheetId, rowsByKey.laporan?.[0]);
+      // OPTIMASI-2: Seed in-memory row index maps from batchGet so subsequent updates/approvals skip GET !A:A
+      seedSheetRowIndexFromTable(spreadsheetId, 'Pengajuan', rowsByKey.pengajuan, 'UID', ['id', 'pengajuanuid', 'request_uid', 'requestid']);
+      seedSheetRowIndexFromTable(spreadsheetId, 'Laporan', rowsByKey.laporan, 'ItemUID', ['id', 'item_uid']);
+      seedSheetRowIndexFromTable(spreadsheetId, 'Activity', rowsByKey.activity, 'ActivityID', ['id', 'activity_id']);
+
       const rawUsageItems = parseSheetRows<UsageReportItem>(LAPORAN_HEADERS, rowsByKey.laporan, mapToUsageItem).filter(
         item => Boolean(item.id && item.id.trim() !== '' && item.requestId && item.requestId.trim() !== '')
       );
@@ -2847,8 +3045,155 @@ export async function createBudgetRequest(
       throw new Error(`Gagal menyimpan pengajuan: ${txt}`);
     }
 
-    invalidateClientActiveHistoriesCache();
-    notifyServerHistoryCacheInvalidated();
+    try {
+      const appendJson = await appendRes.json().catch(() => null);
+      const appendedRowIdx = parseStartRowIndexFromUpdatedRange(appendJson?.updates?.updatedRange);
+      if (appendedRowIdx >= 1) {
+        setCachedSheetRowIndex(spreadsheetId, 'Pengajuan', req.id, appendedRowIdx);
+      }
+    } catch {}
+
+    patchClientHistoriesOnRequestChange('upsert', req.id, req.status);
+    notifyServerHistoryCachePatched({
+      spreadsheetId,
+      action: 'upsert_request',
+      request: { id: req.id, status: req.status, userEmail: req.userEmail }
+    });
+}
+
+// OPTIMASI-2: Client in-memory Row Index Map cache { `${spreadsheetId}:${sheetNameLower}` -> Map<ID_UPPER, 0BasedRowIdx> }
+const SHEET_ROW_INDEX_TTL_MS = 30 * 60 * 1000;
+const sheetRowIndexCache = new Map<string, { rowsById: Map<string, number>; seededAt: number }>();
+
+function getSheetRowIndexCacheKey(spreadsheetId: string, sheetName: string): string {
+  return `${spreadsheetId}:${String(sheetName || '').trim().toLowerCase()}`;
+}
+
+export function parseStartRowIndexFromUpdatedRange(updatedRange?: string): number {
+  if (typeof updatedRange !== 'string' || !updatedRange) return -1;
+  const match = updatedRange.match(/![A-Z]+(\d+)/i);
+  if (!match || !match[1]) return -1;
+  const rowNum1Based = parseInt(match[1], 10);
+  return Number.isFinite(rowNum1Based) && rowNum1Based >= 2 ? rowNum1Based - 1 : -1;
+}
+
+function seedSheetRowIndexFromTable(
+  spreadsheetId: string,
+  sheetName: string,
+  rows: any[][],
+  primaryHeader: string,
+  fallbackHeaders: string[] = []
+): void {
+  if (!spreadsheetId || !sheetName || !Array.isArray(rows) || rows.length <= 1) return;
+  const sheetHeaders = (rows[0] || []).map((h) => String(h || '').trim());
+  const searchHeaders = [primaryHeader, ...fallbackHeaders].map((h) =>
+    h.toLowerCase().replace(/[^a-z0-9]/g, '')
+  );
+
+  let colIdx = -1;
+  for (let c = 0; c < sheetHeaders.length; c++) {
+    const shNorm = sheetHeaders[c].toLowerCase().replace(/[^a-z0-9]/g, '');
+    if (searchHeaders.includes(shNorm)) {
+      colIdx = c;
+      break;
+    }
+  }
+  if (colIdx === -1) colIdx = 0;
+
+  const map = new Map<string, number>();
+  for (let i = 1; i < rows.length; i++) {
+    const cellVal = String(rows[i]?.[colIdx] || '').trim().toUpperCase();
+    if (cellVal) {
+      map.set(cellVal, i);
+    }
+  }
+  sheetRowIndexCache.set(getSheetRowIndexCacheKey(spreadsheetId, sheetName), {
+    rowsById: map,
+    seededAt: Date.now()
+  });
+}
+
+function seedSheetRowIndexFromColA(
+  spreadsheetId: string,
+  sheetName: string,
+  colARows: any[][]
+): void {
+  if (!spreadsheetId || !sheetName || !Array.isArray(colARows) || colARows.length <= 1) return;
+  const map = new Map<string, number>();
+  for (let i = 1; i < colARows.length; i++) {
+    const cellVal = String(colARows[i]?.[0] || '').trim().toUpperCase();
+    if (cellVal) {
+      map.set(cellVal, i);
+    }
+  }
+  sheetRowIndexCache.set(getSheetRowIndexCacheKey(spreadsheetId, sheetName), {
+    rowsById: map,
+    seededAt: Date.now()
+  });
+}
+
+function getCachedSheetRowIndex(
+  spreadsheetId: string,
+  sheetName: string,
+  targetValue: string
+): number {
+  if (!spreadsheetId || !sheetName || !targetValue) return -1;
+  const entry = sheetRowIndexCache.get(getSheetRowIndexCacheKey(spreadsheetId, sheetName));
+  if (!entry || Date.now() - entry.seededAt >= SHEET_ROW_INDEX_TTL_MS) {
+    return -1;
+  }
+  const idx = entry.rowsById.get(String(targetValue).trim().toUpperCase());
+  return typeof idx === 'number' && idx >= 1 ? idx : -1;
+}
+
+function setCachedSheetRowIndex(
+  spreadsheetId: string,
+  sheetName: string,
+  targetValue: string,
+  rowIdx: number
+): void {
+  if (!spreadsheetId || !sheetName || !targetValue || !Number.isFinite(rowIdx) || rowIdx < 1) return;
+  const key = getSheetRowIndexCacheKey(spreadsheetId, sheetName);
+  const idUpper = String(targetValue).trim().toUpperCase();
+  const entry = sheetRowIndexCache.get(key);
+  const now = Date.now();
+  if (entry && now - entry.seededAt < SHEET_ROW_INDEX_TTL_MS) {
+    entry.rowsById.set(idUpper, rowIdx);
+    entry.seededAt = now;
+  } else {
+    const rowsById = new Map<string, number>();
+    rowsById.set(idUpper, rowIdx);
+    sheetRowIndexCache.set(key, { rowsById, seededAt: now });
+  }
+}
+
+function deleteCachedSheetRowIndex(
+  spreadsheetId: string,
+  sheetName: string,
+  targetValue: string
+): void {
+  if (!spreadsheetId || !sheetName || !targetValue) return;
+  const entry = sheetRowIndexCache.get(getSheetRowIndexCacheKey(spreadsheetId, sheetName));
+  if (entry) {
+    entry.rowsById.delete(String(targetValue).trim().toUpperCase());
+  }
+}
+
+export function clearSheetRowIndexCache(spreadsheetId?: string, sheetName?: string): void {
+  if (!spreadsheetId) {
+    sheetRowIndexCache.clear();
+    return;
+  }
+  if (sheetName) {
+    sheetRowIndexCache.delete(getSheetRowIndexCacheKey(spreadsheetId, sheetName));
+    return;
+  }
+  const prefix = `${spreadsheetId}:`;
+  for (const k of Array.from(sheetRowIndexCache.keys())) {
+    if (k.startsWith(prefix)) {
+      sheetRowIndexCache.delete(k);
+    }
+  }
 }
 
 // Helper to find 0-indexed row position in a 2D sheet array by header name and target value
@@ -2910,8 +3255,16 @@ async function findRowIndexFast(
   primaryHeader: string,
   targetValue: string,
   fallbackHeaders: string[],
-  readErrorMessage: string
+  readErrorMessage: string,
+  options?: { skipCache?: boolean }
 ): Promise<number> {
+  if (!options?.skipCache) {
+    const cachedIdx = getCachedSheetRowIndex(spreadsheetId, sheetName, targetValue);
+    if (cachedIdx !== -1) {
+      return cachedIdx;
+    }
+  }
+
   const colARes = await fetch(
     `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${sheetName}!A:A`,
     { cache: 'no-store', headers: { Authorization: `Bearer ${token}` } }
@@ -2924,6 +3277,10 @@ async function findRowIndexFast(
     const colAHeaderNorm = String(colARows[0]?.[0] || '').trim().toLowerCase().replace(/[^a-z0-9]/g, '');
     const expectedHeadersNorm = [primaryHeader, ...fallbackHeaders].map(h => h.toLowerCase().replace(/[^a-z0-9]/g, ''));
     const normalizedTarget = String(targetValue || '').trim().toLowerCase();
+
+    if (expectedHeadersNorm.includes(colAHeaderNorm)) {
+      seedSheetRowIndexFromColA(spreadsheetId, sheetName, colARows);
+    }
 
     for (let i = 1; i < colARows.length; i++) {
       if (String(colARows[i]?.[0] || '').trim().toLowerCase() === normalizedTarget) {
@@ -2945,6 +3302,7 @@ async function findRowIndexFast(
 
   const data = await res.json();
   const rows: any[][] = data.values || [];
+  seedSheetRowIndexFromTable(spreadsheetId, sheetName, rows, primaryHeader, fallbackHeaders);
   return findRowIndexByHeaderAndValue(rows, primaryHeader, targetValue, fallbackHeaders);
 }
 
@@ -3010,9 +3368,12 @@ export async function updateBudgetRequest(token: string, spreadsheetId: string, 
     throw new Error(`Gagal mengupdate pengajuan: ${await updateRes.text()}`);
   }
 
-  invalidateClientActiveHistoriesCache();
-  invalidateUidReviewHistoryCache(req.id);
-  notifyServerHistoryCacheInvalidated();
+  patchClientHistoriesOnRequestChange('upsert', req.id, req.status);
+  notifyServerHistoryCachePatched({
+    spreadsheetId,
+    action: 'upsert_request',
+    request: { id: req.id, status: req.status, userEmail: req.userEmail }
+  });
 }
 
 // Convert 0-based column index to A1 column letter (0 -> A, 14 -> O, 16 -> Q, 26 -> AA)
@@ -3294,8 +3655,28 @@ export async function createUsageItem(token: string, spreadsheetId: string, item
     throw new Error('Gagal menyimpan item laporan.');
   }
 
-  invalidateClosedUsageItemsCache(item.requestId);
-  notifyServerUsageCacheInvalidated();
+  let updatedRangeStr = '';
+  let appendedRowIdx = -1;
+  try {
+    const appendJson = await appendRes.json().catch(() => null);
+    updatedRangeStr = String(appendJson?.updates?.updatedRange || '');
+    appendedRowIdx = parseStartRowIndexFromUpdatedRange(updatedRangeStr);
+    if (appendedRowIdx >= 1) {
+      setCachedSheetRowIndex(spreadsheetId, 'Laporan', item.id, appendedRowIdx);
+    }
+  } catch {}
+
+  patchClientUsageCachesOnUpsert([item]);
+  await notifyServerUsageCachePatched(
+    {
+      spreadsheetId,
+      action: 'upsert',
+      item,
+      updatedRange: updatedRangeStr || undefined,
+      rowNumber: appendedRowIdx >= 1 ? appendedRowIdx + 1 : undefined
+    },
+    true
+  );
 }
 
 // Update Laporan Item
@@ -3345,11 +3726,16 @@ export async function updateUsageItem(token: string, spreadsheetId: string, item
     throw new Error('Gagal mengupdate item laporan.');
   }
 
-  invalidateClosedUsageItemsCache(item.requestId);
-  notifyServerUsageCacheInvalidated();
+  patchClientUsageCachesOnUpsert([item]);
+  notifyServerUsageCachePatched({
+    spreadsheetId,
+    action: 'upsert',
+    item,
+    rowNumber: sheetRowIdx
+  });
 }
 
-// Batch Update multiple Laporan Items using 1 read + 1 values:batchUpdate request (saves 2*(N-1) API calls)
+// Batch Update multiple Laporan Items using cached row indices (0 read requests when warm) + 1 values:batchUpdate request
 export async function batchUpdateUsageItems(
   token: string,
   spreadsheetId: string,
@@ -3368,32 +3754,51 @@ export async function batchUpdateUsageItems(
     return;
   }
 
-  // 1. Read Laporan!A:A and live headers once to build exact row map and column order
-  const [colARes, liveHeaders] = await Promise.all([
-    fetch(
-      `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/Laporan!A:A`,
-      { headers: { Authorization: `Bearer ${token}` } }
-    ),
-    getLiveLaporanHeaders(token, spreadsheetId)
-  ]);
-  if (colARes.status === 401) {
-    throw new Error('[HTTP 401] Request had invalid authentication credentials.');
-  }
-  if (!colARes.ok) {
-    throw new Error('Gagal membaca daftar baris laporan untuk batch update.');
-  }
-
-  const colAData = await colARes.json();
-  const colARows: any[][] = colAData.values || [];
+  // 1. Check in-memory row index map first; only read Laporan!A:A if any item is missing from cache
   const rowIndexMap = new Map<string, number>();
-
-  for (let i = 1; i < colARows.length; i++) {
-    const cellId = String(colARows[i]?.[0] || '').trim().toLowerCase();
-    if (cellId) {
-      rowIndexMap.set(cellId, i);
+  let hasCacheMiss = false;
+  for (const item of items) {
+    const idLower = String(item.id || '').trim().toLowerCase();
+    const cachedRowIdx = idLower ? getCachedSheetRowIndex(spreadsheetId, 'Laporan', idLower) : -1;
+    if (cachedRowIdx !== -1) {
+      rowIndexMap.set(idLower, cachedRowIdx);
+    } else {
+      hasCacheMiss = true;
     }
   }
 
+  const liveHeadersPromise = getLiveLaporanHeaders(token, spreadsheetId);
+
+  if (hasCacheMiss) {
+    const colARes = await fetch(
+      `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/Laporan!A:A`,
+      { cache: 'no-store', headers: { Authorization: `Bearer ${token}` } }
+    );
+    if (colARes.status === 401) {
+      throw new Error('[HTTP 401] Request had invalid authentication credentials.');
+    }
+    if (!colARes.ok) {
+      throw new Error('Gagal membaca daftar baris laporan untuk batch update.');
+    }
+
+    const colAData = await colARes.json();
+    const colARows: any[][] = colAData.values || [];
+    rowIndexMap.clear();
+
+    const colAHeaderNorm = String(colARows[0]?.[0] || '').trim().toLowerCase().replace(/[^a-z0-9]/g, '');
+    if (['itemuid', 'id', 'item_uid', 'itemid'].includes(colAHeaderNorm)) {
+      seedSheetRowIndexFromColA(spreadsheetId, 'Laporan', colARows);
+    }
+
+    for (let i = 1; i < colARows.length; i++) {
+      const cellId = String(colARows[i]?.[0] || '').trim().toLowerCase();
+      if (cellId) {
+        rowIndexMap.set(cellId, i);
+      }
+    }
+  }
+
+  const liveHeaders = await liveHeadersPromise;
   const batchData: Array<{ range: string; values: any[][] }> = [];
   const unmatchedItems: UsageReportItem[] = [];
 
@@ -3457,8 +3862,12 @@ export async function batchUpdateUsageItems(
     await updateUsageItem(token, spreadsheetId, unmatched);
   }
 
-  invalidateClosedUsageItemsCache();
-  notifyServerUsageCacheInvalidated();
+  patchClientUsageCachesOnUpsert(items);
+  notifyServerUsageCachePatched({
+    spreadsheetId,
+    action: 'batch_upsert',
+    items
+  });
 }
 
 // Delete Laporan Item
@@ -3498,8 +3907,13 @@ export async function deleteUsageItem(token: string, spreadsheetId: string, item
     throw new Error('Gagal menghapus item laporan.');
   }
 
-  invalidateClosedUsageItemsCache();
-  notifyServerUsageCacheInvalidated();
+  deleteCachedSheetRowIndex(spreadsheetId, 'Laporan', itemId);
+  patchClientUsageCachesOnDelete(itemId);
+  notifyServerUsageCachePatched({
+    spreadsheetId,
+    action: 'delete',
+    itemId
+  });
 }
 
 // Delete Budget Request (Pengajuan UID)
@@ -3540,9 +3954,13 @@ export async function deleteBudgetRequest(token: string, spreadsheetId: string, 
     throw new Error('Gagal menghapus pengajuan UID di database.');
   }
 
-  invalidateClientActiveHistoriesCache();
-  invalidateUidReviewHistoryCache(requestId);
-  notifyServerHistoryCacheInvalidated();
+  deleteCachedSheetRowIndex(spreadsheetId, 'Pengajuan', requestId);
+  patchClientHistoriesOnRequestChange('delete', requestId);
+  notifyServerHistoryCachePatched({
+    spreadsheetId,
+    action: 'delete_request',
+    requestId
+  });
 }
 
 // Create User Activity
@@ -3641,6 +4059,14 @@ export async function createUserActivity(token: string, spreadsheetId: string, a
     const txt = await appendRes.text();
     throw new Error(`Gagal menyimpan kegiatan: ${txt}`);
   }
+
+  try {
+    const appendJson = await appendRes.json().catch(() => null);
+    const appendedRowIdx = parseStartRowIndexFromUpdatedRange(appendJson?.updates?.updatedRange);
+    if (appendedRowIdx >= 1) {
+      setCachedSheetRowIndex(spreadsheetId, 'Activity', activity.id, appendedRowIdx);
+    }
+  } catch {}
 }
 
 // Update User Activity (e.g. AI Screen Recapture results, corrections, etc.)
@@ -3854,10 +4280,13 @@ export async function createBatchItemReviewHistories(token: string, spreadsheetI
     throw new Error(`Gagal menyimpan Riwayat Review Item: ${txt}`);
   }
 
-  // Invalidate client and server on-demand history cache immediately for real-time consistency
-  invalidateClientActiveHistoriesCache();
-  invalidateUidReviewHistoryCache();
-  notifyServerHistoryCacheInvalidated();
+  // Patch client and server on-demand history cache in-place (OPTIMASI-1: 0 Google Sheets re-fetches)
+  patchClientHistoriesOnAppend(logs);
+  notifyServerHistoryCachePatched({
+    spreadsheetId,
+    action: 'append_histories',
+    histories: logs
+  });
 }
 
 // Purge orphan ItemReviewHistory entries that do not correspond to any valid BudgetRequest or UsageReportItem
@@ -3911,13 +4340,6 @@ export async function purgeOrphanItemReviewHistories(
   }
 
   return { purgedCount, remainingCount: validHistories.length };
-}
-
-// Fetch single profile
-export async function fetchUserProfile(token: string, spreadsheetId: string, email: string): Promise<UserProfile | null> {
-  const profiles = await fetchProfiles(token, spreadsheetId);
-  const found = profiles.find(p => p.email.toLowerCase() === email.toLowerCase());
-  return found || null;
 }
 
 // Save profile

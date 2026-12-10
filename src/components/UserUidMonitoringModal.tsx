@@ -1101,5 +1101,3 @@ export const UserUidMonitoringModal: React.FC<UserUidMonitoringModalProps> = ({
     </div>
   );
 };
-
-export const UserUidMonitoringPanel = UserUidMonitoringModal;
