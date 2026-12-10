@@ -158,3 +158,54 @@ export async function requestGoogleAccessTokenClientSide(
     }
   });
 }
+
+/**
+ * Lightweight GIS OAuth token request (basic openid/email/profile only, no Drive/Sheets scopes)
+ * used as fallback for Firebase Auth signInWithCredential when popup OAuth hits a client-secret mismatch.
+ */
+export function requestBasicGoogleAccessTokenForFirebase(): Promise<string> {
+  const startTokenFlow = (): Promise<string> =>
+    new Promise<string>((resolve, reject) => {
+      try {
+        if (!(window as any).google?.accounts?.oauth2) {
+          reject(new Error('Google Identity Services SDK belum siap. Silakan klik sekali lagi.'));
+          return;
+        }
+        const client = (window as any).google.accounts.oauth2.initTokenClient({
+          client_id: CLIENT_ID,
+          scope: 'openid email profile',
+          callback: (tokenResponse: any) => {
+            if (!tokenResponse) {
+              reject(new Error('Tidak ada respon token dari Google.'));
+              return;
+            }
+            if (tokenResponse.error) {
+              reject(new Error(`Google OAuth error: ${tokenResponse.error_description || tokenResponse.error}`));
+              return;
+            }
+            if (!tokenResponse.access_token) {
+              reject(new Error('Token Google tidak ditemukan.'));
+              return;
+            }
+            resolve(tokenResponse.access_token);
+          },
+          error_callback: (err: any) => {
+            reject(new Error(err?.message || 'Dialog otentikasi Google dibatalkan atau ditutup.'));
+          }
+        });
+
+        client.requestAccessToken({ prompt: 'select_account' });
+      } catch (initErr: any) {
+        reject(initErr);
+      }
+    });
+
+  // CRITICAL: When GIS is already preloaded, invoke requestAccessToken synchronously inside the click gesture
+  // without awaiting any microtask so Safari/Chrome never block the popup window.
+  if (typeof window !== 'undefined' && (window as any).google?.accounts?.oauth2) {
+    return startTokenFlow();
+  }
+
+  return loadGoogleGsiScript().then(() => startTokenFlow());
+}
+

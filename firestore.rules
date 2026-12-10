@@ -1,0 +1,202 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Pillar 1 / Global Safety Net: Default-deny catch-all
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Primitive Helpers ---
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isOwner(uid) {
+      return isVerifiedUser() && request.auth.uid == uid;
+    }
+
+    // Presence owner allows both verified Google sessions and Firebase Anonymous sessions
+    // (explicitly enabled so UserID/Password mobile users can report their own presence securely)
+    function isPresenceOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    // Trusted Admin Check (STRICT: requires verified Google account; anonymous users can NEVER be admin)
+    function isAdmin() {
+      return isVerifiedUser() && (
+        request.auth.token.email == 'ops.depotel@gmail.com' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    // --- Validation Blueprints (Synced verbatim with firebase-blueprint.json) ---
+    function isValidAdminUser(data, adminId) {
+      return data.keys().hasAll(['uid', 'email', 'createdAt']) &&
+        data.keys().hasOnly(['uid', 'email', 'createdAt']) &&
+        data.uid is string &&
+        isValidId(data.uid) &&
+        data.uid == adminId &&
+        data.email is string &&
+        data.email.size() >= 3 &&
+        data.email.size() <= 200 &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidPresenceRole(role) {
+      return role is string &&
+        role.size() >= 1 &&
+        role.size() <= 32 &&
+        role in ['USER', 'MANAGER', 'FINANCE', 'DIREKTUR', 'ADMINISTRATOR'];
+    }
+
+    function isValidPresenceStatus(status) {
+      return status is string &&
+        status.size() >= 1 &&
+        status.size() <= 16 &&
+        status in ['online', 'idle', 'offline'];
+    }
+
+    function isValidDeviceType(deviceType) {
+      return deviceType is string &&
+        deviceType.size() >= 1 &&
+        deviceType.size() <= 16 &&
+        deviceType in ['mobile', 'desktop'];
+    }
+
+    function isValidUserPresence(data, docUid) {
+      return data.keys().hasAll([
+          'uid',
+          'email',
+          'userId',
+          'nama',
+          'role',
+          'divisi',
+          'subDivisi',
+          'status',
+          'deviceType',
+          'activeView',
+          'createdAt',
+          'lastSeenAt'
+        ]) &&
+        data.keys().hasOnly([
+          'uid',
+          'email',
+          'userId',
+          'nama',
+          'role',
+          'divisi',
+          'subDivisi',
+          'status',
+          'deviceType',
+          'activeView',
+          'createdAt',
+          'lastSeenAt'
+        ]) &&
+        data.uid is string &&
+        isValidId(data.uid) &&
+        data.uid == docUid &&
+        data.email is string &&
+        data.email.size() >= 3 &&
+        data.email.size() <= 200 &&
+        data.userId is string &&
+        data.userId.size() <= 100 &&
+        data.nama is string &&
+        data.nama.size() >= 1 &&
+        data.nama.size() <= 120 &&
+        isValidPresenceRole(data.role) &&
+        data.divisi is string &&
+        data.divisi.size() <= 80 &&
+        data.subDivisi is string &&
+        data.subDivisi.size() <= 80 &&
+        isValidPresenceStatus(data.status) &&
+        isValidDeviceType(data.deviceType) &&
+        data.activeView is string &&
+        data.activeView.size() >= 1 &&
+        data.activeView.size() <= 80 &&
+        data.createdAt is timestamp &&
+        data.lastSeenAt is timestamp;
+    }
+
+    // --- Collection: /admins/{adminId} ---
+    match /admins/{adminId} {
+      allow get: if isVerifiedUser() && isValidId(adminId) && (isOwner(adminId) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isVerifiedUser() &&
+        isValidId(adminId) &&
+        isValidAdminUser(incoming(), adminId) &&
+        incoming().createdAt == request.time &&
+        isAdmin();
+      allow update: if isVerifiedUser() &&
+        isValidId(adminId) &&
+        isValidAdminUser(incoming(), adminId) &&
+        incoming().uid == existing().uid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['email']) &&
+        isAdmin();
+      allow delete: if isVerifiedUser() && isValidId(adminId) && isAdmin();
+    }
+
+    // --- Collection: /user_presence/{uid} ---
+    match /user_presence/{uid} {
+      // PII Isolation: Only the document owner (own session UID) or a verified admin may read a single presence doc
+      allow get: if isSignedIn() && isValidId(uid) && (isPresenceOwner(uid) || isAdmin());
+      // Secure List Query: Strictly restricted to verified Google Administrators only
+      allow list: if isAdmin();
+
+      // Create: Authenticated user (Google or Anonymous presence session) creates ONLY their own presence record
+      allow create: if isSignedIn() &&
+        isValidId(uid) &&
+        isValidUserPresence(incoming(), uid) &&
+        incoming().uid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().lastSeenAt == request.time &&
+        isPresenceOwner(uid);
+
+      // Update: Validation blueprint wraps entire update logic; action-based allowlist
+      allow update: if isSignedIn() &&
+        isValidId(uid) &&
+        isValidUserPresence(incoming(), uid) &&
+        incoming().uid == existing().uid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().lastSeenAt == request.time && (
+          isAdmin() ||
+          (
+            isPresenceOwner(uid) &&
+            incoming().uid == request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'email',
+              'userId',
+              'nama',
+              'role',
+              'divisi',
+              'subDivisi',
+              'status',
+              'deviceType',
+              'activeView',
+              'lastSeenAt'
+            ])
+          )
+        );
+
+      // Delete: Owner or verified admin may clean up a presence record
+      allow delete: if isSignedIn() && isValidId(uid) && (isPresenceOwner(uid) || isAdmin());
+    }
+  }
+}

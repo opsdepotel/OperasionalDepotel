@@ -8,6 +8,7 @@ import { createPortal } from 'react-dom';
 import { useBackHandler } from './hooks/useBackHandler';
 import { User } from 'firebase/auth';
 import { initAuth, logout, isGoogleTokenExpired, isPersonalGoogleSession } from './lib/firebase';
+import { useUserPresenceHeartbeat, markCurrentUserOffline } from './lib/presenceService';
 import { fetchServiceAccountToken, isServiceAccountTokenExpired, submitActivityViaServer } from './lib/serviceAccountClient';
 import firebaseConfig from '../firebase-applet-config.json';
 import {
@@ -1072,6 +1073,9 @@ export default function App() {
       }
     }
   }, [userProfile?.email]);
+
+  // Lightweight Firebase Firestore real-time presence heartbeat (direct client <-> Firebase, 0 server/Sheets calls)
+  useUserPresenceHeartbeat(userProfile, activeRole, activeView);
 
   // Check for received shared receipts from IndexedDB
   useEffect(() => {
@@ -2164,6 +2168,11 @@ export default function App() {
   };
 
   const handleLogout = async () => {
+    // 0. Mark Firebase real-time presence offline cleanly before clearing local session / Firebase auth
+    if (userProfile) {
+      await markCurrentUserOffline(userProfile, activeRole, activeView);
+    }
+
     // 1. Clear DIOMS user session (Server-Signed Token & Local identity)
     clearStoredSession();
     setUserProfile(null);

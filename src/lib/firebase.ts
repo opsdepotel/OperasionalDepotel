@@ -4,22 +4,110 @@
  */
 
 import { initializeApp } from 'firebase/app';
-import { getAuth, signInWithPopup, GoogleAuthProvider, onAuthStateChanged, User } from 'firebase/auth';
+import { getAuth, signInWithPopup, signInWithCredential, signInAnonymously, GoogleAuthProvider, onAuthStateChanged, User } from 'firebase/auth';
+import { getFirestore, doc, getDocFromServer, Firestore } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 import { fetchServiceAccountToken } from './serviceAccountClient';
-import { requestGoogleAccessTokenClientSide } from './googleClientAuth';
+import { requestGoogleAccessTokenClientSide, requestBasicGoogleAccessTokenForFirebase } from './googleClientAuth';
 
 let app: any = null;
 let auth: any = null;
+let db: Firestore | null = null;
 
 try {
   app = initializeApp(firebaseConfig);
   auth = getAuth(app);
+  const firestoreDatabaseId = (firebaseConfig as { firestoreDatabaseId?: string }).firestoreDatabaseId;
+  db = firestoreDatabaseId ? getFirestore(app, firestoreDatabaseId) : getFirestore(app);
 } catch (e) {
   console.error('Firebase initialization error:', e);
 }
 
-export { auth };
+async function testConnection() {
+  if (!db) return;
+  try {
+    await getDocFromServer(doc(db, 'test', 'connection'));
+  } catch (error) {
+    if (error instanceof Error && error.message.includes('the client is offline')) {
+      console.error('Please check your Firebase configuration.');
+    }
+  }
+}
+void testConnection();
+
+export { auth, db };
+
+export const basicGoogleProvider = new GoogleAuthProvider();
+basicGoogleProvider.setCustomParameters({ prompt: 'select_account' });
+
+/**
+ * Lightweight Firebase Google Sign-In (basic identity only, no Drive/Sheets scopes)
+ * used for real-time Firestore presence & Admin monitoring without affecting Service Account tokens.
+ */
+export const signInFirebaseGoogleBasic = async (): Promise<User | null> => {
+  if (!auth) {
+    throw new Error('Firebase Auth gagal diinisialisasi.');
+  }
+
+  // Prefer GIS + signInWithCredential directly (invoked synchronously inside user click gesture)
+  // because Firebase signInWithPopup fails with client-secret mismatch in this environment,
+  // and calling a second popup after an async failure gets blocked by browser popup blockers.
+  if (typeof window !== 'undefined' && (window as any).google?.accounts?.oauth2) {
+    const accessToken = await requestBasicGoogleAccessTokenForFirebase();
+    const credential = GoogleAuthProvider.credential(null, accessToken);
+    const credResult = await signInWithCredential(auth, credential);
+    return credResult.user;
+  }
+
+  // If GIS wasn't preloaded yet, try standard popup first (still inside user click gesture)
+  try {
+    const result = await signInWithPopup(auth, basicGoogleProvider);
+    return result.user;
+  } catch (error: any) {
+    const code = String(error?.code || '');
+    const msg = String(error?.message || error || '');
+    const isClientSecretOrPopupFallback =
+      code === 'auth/invalid-credential' ||
+      code === 'auth/internal-error' ||
+      msg.includes('invalid_client') ||
+      msg.includes('client secret is invalid');
+
+    if (isClientSecretOrPopupFallback) {
+      const accessToken = await requestBasicGoogleAccessTokenForFirebase();
+      const credential = GoogleAuthProvider.credential(null, accessToken);
+      const credResult = await signInWithCredential(auth, credential);
+      return credResult.user;
+    }
+
+    throw error;
+  }
+};
+
+let anonymousSignInInFlight: Promise<User | null> | null = null;
+
+/**
+ * Ensures a lightweight Firebase Anonymous Auth session exists for app users who logged in
+ * via UserID/Password (without Google Sign-In) so their online presence can be securely
+ * written to their own /user_presence/{uid} Firestore document.
+ * Never overrides an existing verified Google session.
+ */
+export const ensureFirebaseAnonymousSession = async (): Promise<User | null> => {
+  if (!auth) return null;
+  if (auth.currentUser) return auth.currentUser;
+  if (anonymousSignInInFlight) return anonymousSignInInFlight;
+
+  anonymousSignInInFlight = signInAnonymously(auth)
+    .then((cred) => cred.user)
+    .catch((err) => {
+      console.warn('[FirebasePresence] Anonymous sign-in skipped:', err?.code || err?.message || err);
+      return null;
+    })
+    .finally(() => {
+      anonymousSignInInFlight = null;
+    });
+
+  return anonymousSignInInFlight;
+};
 
 export const provider = new GoogleAuthProvider();
 // Add Google Sheets and Google Drive scopes
@@ -231,7 +319,7 @@ export const getAccessToken = async (): Promise<string | null> => {
 
 export const getFirebaseIdToken = async (forceRefresh = false): Promise<string | null> => {
   try {
-    if (auth && auth.currentUser) {
+    if (auth && auth.currentUser && !auth.currentUser.isAnonymous) {
       return await auth.currentUser.getIdToken(forceRefresh);
     }
   } catch (e: any) {
@@ -289,7 +377,13 @@ export const logout = async () => {
  */
 export const isPersonalGoogleSession = (): boolean => {
   try {
-    return !!(auth && auth.currentUser && auth.currentUser.uid && auth.currentUser.uid !== 'service_account');
+    return !!(
+      auth &&
+      auth.currentUser &&
+      auth.currentUser.uid &&
+      auth.currentUser.uid !== 'service_account' &&
+      !auth.currentUser.isAnonymous
+    );
   } catch {
     return false;
   }

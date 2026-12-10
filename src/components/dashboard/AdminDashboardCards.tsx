@@ -32,6 +32,9 @@ const AdminDatabaseToolsCard = lazy(() =>
 const AdminPhotoMigrationCard = lazy(() =>
   import('../AdminPhotoMigrationCard').then(m => ({ default: m.AdminPhotoMigrationCard }))
 );
+const AdminOnlineUsersCard = lazy(() =>
+  import('../AdminOnlineUsersCard').then(m => ({ default: m.AdminOnlineUsersCard }))
+);
 
 const isBbmUsageItemCommon = (item: UsageReportItem) =>
   item.requestId.startsWith('BBMDS') ||
@@ -221,6 +224,11 @@ export const AdminDashboardCards: React.FC<AdminDashboardCardsProps> = ({
           </div>
         </div>
       </div>
+
+      {/* Kartu Real-Time Monitoring User Online (Eksklusif Administrator) */}
+      <Suspense fallback={null}>
+        <AdminOnlineUsersCard currentAdminEmail={email} />
+      </Suspense>
 
       {/* Primary Action Card: Kelola User */}
       {onManageUsers && (

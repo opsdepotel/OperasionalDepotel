@@ -1,0 +1,125 @@
+{
+  "entities": {
+    "AdminUser": {
+      "title": "AdminUser",
+      "description": "Trusted administrator access record keyed by Firebase Auth UID for Firestore RBAC.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the administrator."
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 200,
+          "description": "Verified Google email address of the administrator."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the admin grant was created."
+        }
+      },
+      "required": ["uid", "email", "createdAt"]
+    },
+    "UserPresence": {
+      "title": "UserPresence",
+      "description": "Real-time online presence record for an authenticated application user, readable exclusively by the user themselves or verified administrators.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID matching the document ID and request.auth.uid."
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 200,
+          "description": "Application user email address (PII, restricted to owner and admin)."
+        },
+        "userId": {
+          "type": "string",
+          "maxLength": 100,
+          "description": "Application User ID from the organization directory."
+        },
+        "nama": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Display name of the logged-in user."
+        },
+        "role": {
+          "type": "string",
+          "enum": ["USER", "MANAGER", "FINANCE", "DIREKTUR", "ADMINISTRATOR"],
+          "maxLength": 32,
+          "description": "Active application role."
+        },
+        "divisi": {
+          "type": "string",
+          "maxLength": 80,
+          "description": "Division of the user."
+        },
+        "subDivisi": {
+          "type": "string",
+          "maxLength": 80,
+          "description": "Sub-division of the user."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["online", "idle", "offline"],
+          "maxLength": 16,
+          "description": "Current real-time presence state."
+        },
+        "deviceType": {
+          "type": "string",
+          "enum": ["mobile", "desktop"],
+          "maxLength": 16,
+          "description": "Whether the user is accessing from mobile or desktop."
+        },
+        "activeView": {
+          "type": "string",
+          "maxLength": 80,
+          "description": "Current view identifier in the application."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Immutable server timestamp when the presence record was first created."
+        },
+        "lastSeenAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the latest presence heartbeat or state change."
+        }
+      },
+      "required": [
+        "uid",
+        "email",
+        "userId",
+        "nama",
+        "role",
+        "divisi",
+        "subDivisi",
+        "status",
+        "deviceType",
+        "activeView",
+        "createdAt",
+        "lastSeenAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/admins/{adminId}": {
+      "schema": { "$ref": "#/entities/AdminUser" },
+      "description": "Trusted administrator registry for Firestore RBAC."
+    },
+    "/user_presence/{uid}": {
+      "schema": { "$ref": "#/entities/UserPresence" },
+      "description": "Real-time user online presence documents keyed by Firebase Auth UID."
+    }
+  }
+}
