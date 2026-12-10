@@ -5,7 +5,7 @@
 
 import React, { useState, useRef, useEffect, useMemo } from 'react';
 import { UserProfile, Role, BudgetRequest, UsageReportItem, ItemReviewHistory, SiteInfo, RequestStatus, ItemStatus } from '../types';
-import { ArrowLeft, User, Search, CreditCard, Camera, Upload, CheckCircle2, AlertCircle, Loader2, Paperclip, ShieldCheck, Eye, Calendar, Clock, History, ChevronDown, ChevronUp } from 'lucide-react';
+import { ArrowLeft, User, Search, CreditCard, Camera, Upload, CheckCircle2, AlertCircle, Loader2, Paperclip, ShieldCheck, Eye, Calendar, Clock, History, ChevronDown, ChevronUp, X } from 'lucide-react';
 import { parseNumericValue, formatDivisiSubDivisi } from '../lib/googleApi';
 import { getFinanceApprovedAmount, getTransferBertahap } from '../App';
 import { OP_TimeLine } from './OP_TimeLine';
@@ -24,6 +24,8 @@ interface TransferListPanelProps {
   onPreviewDocument?: (doc: { url: string; fileId?: string; title: string }) => void;
   onUpdateTransfer?: (requestId: string, adminComment: string, file: File | null) => Promise<void>;
   onAuthError?: () => void;
+  externalSearchQuery?: string;
+  onExternalSearchQueryChange?: (value: string) => void;
 }
 
 export const TransferListPanel: React.FC<TransferListPanelProps> = ({
@@ -39,7 +41,9 @@ export const TransferListPanel: React.FC<TransferListPanelProps> = ({
   onClose,
   onPreviewDocument,
   onUpdateTransfer,
-  onAuthError
+  onAuthError,
+  externalSearchQuery,
+  onExternalSearchQueryChange
 }) => {
   const getTodayDateStr = () => {
     try {
@@ -54,7 +58,9 @@ export const TransferListPanel: React.FC<TransferListPanelProps> = ({
   };
 
   const [selectedDate, setSelectedDate] = useState<string>(getTodayDateStr());
-  const [searchQuery, setSearchQuery] = useState('');
+  const [localSearchQuery, setLocalSearchQuery] = useState('');
+  const searchQuery = externalSearchQuery !== undefined ? externalSearchQuery : localSearchQuery;
+  const setSearchQuery = onExternalSearchQueryChange ?? setLocalSearchQuery;
   const [selectedRequest, setSelectedRequest] = useState<BudgetRequest | null>(null);
   const [adminComment, setAdminComment] = useState('');
   const [error, setError] = useState<string | null>(null);
@@ -848,8 +854,18 @@ export const TransferListPanel: React.FC<TransferListPanelProps> = ({
               placeholder="Cari UID, nama pemohon, email, site, atau keterangan..."
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              className="w-full pl-10 pr-4 py-2 text-xs bg-white border border-slate-200 rounded-xl focus:ring-1 focus:ring-indigo-500 focus:border-indigo-500 outline-none"
+              className="w-full pl-10 pr-9 py-2 text-xs bg-white border border-slate-200 rounded-xl focus:ring-1 focus:ring-indigo-500 focus:border-indigo-500 outline-none"
             />
+            {searchQuery && (
+              <button
+                type="button"
+                onClick={() => setSearchQuery('')}
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 p-0.5 cursor-pointer"
+                aria-label="Hapus pencarian"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
           </div>
         </div>
       </div>

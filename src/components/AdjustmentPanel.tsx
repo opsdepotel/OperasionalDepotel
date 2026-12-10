@@ -34,6 +34,8 @@ interface AdjustmentPanelProps {
   onAuthError?: () => void;
   initialUserEmail?: string;
   initialFile?: File | null;
+  externalSearchQuery?: string;
+  onExternalSearchQueryChange?: (value: string) => void;
 }
 
 export const AdjustmentPanel: React.FC<AdjustmentPanelProps> = ({
@@ -47,13 +49,19 @@ export const AdjustmentPanel: React.FC<AdjustmentPanelProps> = ({
   onClose,
   onAuthError,
   initialUserEmail,
-  initialFile
+  initialFile,
+  externalSearchQuery,
+  onExternalSearchQueryChange
 }) => {
-  const [searchQuery, setSearchQuery] = useState('');
+  const [localSearchQuery, setLocalSearchQuery] = useState('');
+  const searchQuery = externalSearchQuery !== undefined ? externalSearchQuery : localSearchQuery;
+  const setSearchQuery = onExternalSearchQueryChange ?? setLocalSearchQuery;
   const [selectedUser, setSelectedUser] = useState<UserProfile | null>(null);
   const [activeSubView, setActiveSubView] = useState<'main' | 'history'>('main');
   const [userTabFilter, setUserTabFilter] = useState<'LEBIH' | 'KURANG' | 'BALANCED'>('LEBIH');
-  const [historySearchQuery, setHistorySearchQuery] = useState('');
+  const [localHistorySearchQuery, setLocalHistorySearchQuery] = useState('');
+  const historySearchQuery = externalSearchQuery !== undefined ? externalSearchQuery : localHistorySearchQuery;
+  const setHistorySearchQuery = onExternalSearchQueryChange ?? setLocalHistorySearchQuery;
   const [financialReportsUserEmail, setFinancialReportsUserEmail] = useState<string | null>(null);
   const [talanganReportUserEmail, setTalanganReportUserEmail] = useState<string | null>(null);
   const [adjustmentType, setAdjustmentType] = useState('');
@@ -1217,8 +1225,18 @@ export const AdjustmentPanel: React.FC<AdjustmentPanelProps> = ({
             placeholder="Cari user berdasarkan nama atau email..."
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
-            className="w-full pl-10 pr-4 py-2 text-xs bg-white border border-slate-200 rounded-xl focus:ring-1 focus:ring-indigo-500 focus:border-indigo-500 outline-none"
+            className="w-full pl-10 pr-9 py-2 text-xs bg-white border border-slate-200 rounded-xl focus:ring-1 focus:ring-indigo-500 focus:border-indigo-500 outline-none"
           />
+          {searchQuery && (
+            <button
+              type="button"
+              onClick={() => setSearchQuery('')}
+              className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 p-0.5 rounded-full hover:bg-slate-100 cursor-pointer"
+              aria-label="Hapus pencarian"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          )}
         </div>
       </div>
 

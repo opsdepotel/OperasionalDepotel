@@ -13,7 +13,8 @@ import {
   Table2,
   Timer,
   FileText,
-  ArrowUpDown
+  ArrowUpDown,
+  X
 } from 'lucide-react';
 import { BudgetRequest, ItemReviewHistory, UsageReportItem, UserProfile, RequestStatus } from '../types';
 import { fetchAllItemReviewHistories, getCachedClosedUsageItems } from '../lib/googleApi';
@@ -32,6 +33,8 @@ interface AdminResponseTimeModalProps {
   usageItems?: UsageReportItem[];
   histories?: ItemReviewHistory[];
   profiles: UserProfile[];
+  externalSearchQuery?: string;
+  onExternalSearchQueryChange?: (value: string) => void;
 }
 
 export interface ResponseTimeRow {
@@ -134,7 +137,9 @@ export const AdminResponseTimeModal: React.FC<AdminResponseTimeModalProps> = ({
   requests,
   usageItems = [],
   histories = [],
-  profiles
+  profiles,
+  externalSearchQuery,
+  onExternalSearchQueryChange
 }) => {
   // View tab state: 'table' | 'chart' | 'transfer-to-report'
   const [activeTab, setActiveTab] = useState<'table' | 'chart' | 'transfer-to-report'>('table');
@@ -144,7 +149,9 @@ export const AdminResponseTimeModal: React.FC<AdminResponseTimeModalProps> = ({
   const [selectedSubDivisi, setSelectedSubDivisi] = useState<string>('ALL');
   const [selectedMonth, setSelectedMonth] = useState<number>(0); // 0 = All months, 1..12
   const [selectedYear, setSelectedYear] = useState<string>('ALL');
-  const [searchQuery, setSearchQuery] = useState<string>('');
+  const [localSearchQuery, setLocalSearchQuery] = useState<string>('');
+  const searchQuery = externalSearchQuery !== undefined ? externalSearchQuery : localSearchQuery;
+  const setSearchQuery = onExternalSearchQueryChange ?? setLocalSearchQuery;
   const [responseTimeSort, setResponseTimeSort] = useState<'default' | 'slowest' | 'fastest'>('default');
   const [currentPage, setCurrentPage] = useState<number>(1);
   const itemsPerPage = 30;
@@ -743,7 +750,7 @@ export const AdminResponseTimeModal: React.FC<AdminResponseTimeModalProps> = ({
           {/* Search (Tabel mode only) */}
           {activeTab === 'table' && (
             <div className="lg:col-span-2 relative">
-              <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+              <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
               <input
                 type="text"
                 value={searchQuery}
@@ -752,8 +759,21 @@ export const AdminResponseTimeModal: React.FC<AdminResponseTimeModalProps> = ({
                   setCurrentPage(1);
                 }}
                 placeholder="Cari UID OP-, pemohon, status..."
-                className="w-full pl-9 pr-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 shadow-2xs font-medium"
+                className="w-full pl-9 pr-8 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 shadow-2xs font-medium"
               />
+              {searchQuery && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSearchQuery('');
+                    setCurrentPage(1);
+                  }}
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 p-0.5 cursor-pointer"
+                  aria-label="Hapus pencarian"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
             </div>
           )}
 

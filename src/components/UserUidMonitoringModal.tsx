@@ -40,6 +40,8 @@ interface UserUidMonitoringModalProps {
   usageItems: UsageReportItem[];
   currentRole?: Role;
   currentUserEmail?: string;
+  externalSearchQuery?: string;
+  onExternalSearchQueryChange?: (value: string) => void;
 }
 
 export const UserUidMonitoringModal: React.FC<UserUidMonitoringModalProps> = ({
@@ -49,9 +51,13 @@ export const UserUidMonitoringModal: React.FC<UserUidMonitoringModalProps> = ({
   requests,
   usageItems,
   currentRole,
-  currentUserEmail
+  currentUserEmail,
+  externalSearchQuery,
+  onExternalSearchQueryChange
 }) => {
-  const [searchQuery, setSearchQuery] = useState('');
+  const [localSearchQuery, setLocalSearchQuery] = useState('');
+  const searchQuery = externalSearchQuery !== undefined ? externalSearchQuery : localSearchQuery;
+  const setSearchQuery = onExternalSearchQueryChange ?? setLocalSearchQuery;
   const [filterTab, setFilterTab] = useState<'ALL' | 'BLOCKED' | 'NORMAL'>('ALL');
   const [subordinateOnly, setSubordinateOnly] = useState<boolean>(currentRole === Role.MANAGER);
   const [selectedDetailUserEmail, setSelectedDetailUserEmail] = useState<string | null>(null);
@@ -773,8 +779,18 @@ export const UserUidMonitoringModal: React.FC<UserUidMonitoringModalProps> = ({
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               placeholder="Cari nama, email, atasan..."
-              className="w-full pl-9 pr-3 py-2 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-800 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500"
+              className="w-full pl-9 pr-8 py-2 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-800 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500"
             />
+            {searchQuery && (
+              <button
+                type="button"
+                onClick={() => setSearchQuery('')}
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 p-0.5 cursor-pointer"
+                aria-label="Hapus pencarian"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
           </div>
         </div>
 

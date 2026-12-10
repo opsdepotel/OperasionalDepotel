@@ -9,7 +9,6 @@ import { useBackHandler } from './hooks/useBackHandler';
 import { User } from 'firebase/auth';
 import { initAuth, logout, isGoogleTokenExpired, isPersonalGoogleSession } from './lib/firebase';
 import { fetchServiceAccountToken, isServiceAccountTokenExpired, submitActivityViaServer } from './lib/serviceAccountClient';
-import { resolveStrictDepotelToken, uploadReceiptFileStrictDepotel } from './lib/photoMigration';
 import firebaseConfig from '../firebase-applet-config.json';
 import {
   getOfflineTalanganRequests,
@@ -88,21 +87,21 @@ import {
   LOGGED_IN_USER_KEY
 } from './lib/sessionClient';
 
-// Components (eagerly loaded for first paint & dashboard)
+// Components (eagerly loaded for first paint & auth shell)
 import { Header } from './components/Header';
-import { DashboardStats } from './components/DashboardStats';
-import { ZoomableImage } from './components/ZoomableImage';
 import { FormProgressOverlay } from './components/FormProgressOverlay';
 import { AppLoginForm } from './components/AppLoginForm';
 import { PwaInstallBanner } from './components/PwaInstallBanner';
-import { OP_TimeLine } from './components/OP_TimeLine';
 import { SharedReceiptRecord, getLatestSharedReceipt, deleteSharedReceipt, clearAllSharedReceipts } from './lib/sharedReceiptStorage';
 import type { ManualActivitySubmitData } from './components/AdminManualActivityModal';
 import { checkUserMurniSubmissionStatus } from './lib/uidMonitoringUtils';
 import { checkAllDevicePermissions, DevicePermissionsStatus } from './lib/devicePermissions';
 import { subscribeToPushNotifications, triggerPushNotification, parsePushSubscriptions } from './lib/pushNotifications';
 
-// Lazy-loaded heavy views & conditional modals (Point 1: Code Splitting)
+// Lazy-loaded dashboard, role-split views & conditional modals (Code Splitting for mobile speed)
+const DashboardStats = lazy(() => import('./components/DashboardStats').then(m => ({ default: m.DashboardStats })));
+const ZoomableImage = lazy(() => import('./components/ZoomableImage').then(m => ({ default: m.ZoomableImage })));
+const OP_TimeLine = lazy(() => import('./components/OP_TimeLine').then(m => ({ default: m.OP_TimeLine })));
 const ProfileSetup = lazy(() => import('./components/ProfileSetup').then(m => ({ default: m.ProfileSetup })));
 const ProfileSettings = lazy(() => import('./components/ProfileSettings').then(m => ({ default: m.ProfileSettings })));
 const BudgetRequestForm = lazy(() => import('./components/BudgetRequestForm').then(m => ({ default: m.BudgetRequestForm })));
@@ -130,6 +129,17 @@ const AdminNonBbmVerificationModal = lazy(() => import('./components/AdminNonBbm
 const ViewSuspenseFallback = (
   <div className="bg-white border border-slate-200 rounded-2xl p-8 text-center text-xs text-slate-400 animate-pulse">
     Memuat tampilan...
+  </div>
+);
+
+const DashboardStatsSuspenseFallback = (
+  <div className="space-y-4 animate-pulse">
+    <div className="h-16 bg-slate-100 rounded-2xl border border-slate-200" />
+    <div className="grid grid-cols-2 sm:grid-cols-3 gap-4">
+      <div className="h-28 bg-white rounded-2xl border border-slate-200" />
+      <div className="h-28 bg-white rounded-2xl border border-slate-200" />
+      <div className="h-28 bg-white rounded-2xl border border-slate-200 col-span-2 sm:col-span-1" />
+    </div>
   </div>
 );
 
@@ -880,16 +890,25 @@ export default function App() {
   const [closedEndDateFilter, setClosedEndDateFilter] = useState<string>('');
   const [closedPage, setClosedPage] = useState<number>(1);
   const [closedPageSize, setClosedPageSize] = useState<number>(30);
+  const [activeListLimit, setActiveListLimit] = useState<number>(25);
   const closedListTopRef = useRef<HTMLDivElement | null>(null);
 
-  // Reset search query when switching dashboard filter, role, or tab
+  // Reset search query when switching role
   useEffect(() => {
     setSearchQuery('');
-  }, [statusFilter, activeRole, dashboardTab]);
+  }, [activeRole]);
 
-  // Reset pagination to page 1 whenever filters or role/tab change
+  // Reset search query when switching dashboard filter or tab (preserved strictly for Role.FINANCE)
+  useEffect(() => {
+    if (activeRole !== Role.FINANCE) {
+      setSearchQuery('');
+    }
+  }, [statusFilter, dashboardTab, activeRole]);
+
+  // Reset pagination to page 1 and progressive list limit whenever filters or role/tab change
   useEffect(() => {
     setClosedPage(1);
+    setActiveListLimit(25);
   }, [
     statusFilter,
     deferredSearchQuery,
@@ -4271,6 +4290,7 @@ export default function App() {
         finalBuktiFileId = mockId;
       } else {
         // Pengaman Kepemilikan Drive: Wajib menggunakan token yang terverifikasi milik depotel@vgd4.my.id
+        const { resolveStrictDepotelToken, uploadReceiptFileStrictDepotel } = await import('./lib/photoMigration');
         const depotelAuth = await resolveStrictDepotelToken(activeToken);
         if (!depotelAuth.isDepotel || !depotelAuth.token) {
           throw new Error(
@@ -5392,16 +5412,21 @@ export default function App() {
     };
   }, [statusFilter, activeRole, requests, profilesByEmailMap]);
 
-  // Pagination slice for CLOSED list to avoid rendering 2,500+ cards at once
+  // Pagination slice for CLOSED list & progressive render slice for non-CLOSED lists (smooth mobile scroll)
   const isClosedListPaginated = statusFilter === 'CLOSED';
   const totalClosedCount = sortedRequests.length;
   const totalClosedPages = isClosedListPaginated ? Math.max(1, Math.ceil(totalClosedCount / closedPageSize)) : 1;
   const safeClosedPage = Math.min(closedPage, totalClosedPages);
   const displayedRequests = useMemo(() => {
-    if (!isClosedListPaginated) return sortedRequests;
-    const startIdx = (safeClosedPage - 1) * closedPageSize;
-    return sortedRequests.slice(startIdx, startIdx + closedPageSize);
-  }, [isClosedListPaginated, sortedRequests, safeClosedPage, closedPageSize]);
+    if (isClosedListPaginated) {
+      const startIdx = (safeClosedPage - 1) * closedPageSize;
+      return sortedRequests.slice(startIdx, startIdx + closedPageSize);
+    }
+    return sortedRequests.slice(0, activeListLimit);
+  }, [isClosedListPaginated, sortedRequests, safeClosedPage, closedPageSize, activeListLimit]);
+  const remainingActiveRequestsCount = isClosedListPaginated
+    ? 0
+    : Math.max(0, sortedRequests.length - displayedRequests.length);
 
   const getStatusBadgeStyles = (status: RequestStatus) => {
     switch (status) {
@@ -5893,6 +5918,8 @@ export default function App() {
               onAuthError={handleGoogleAuthError}
               initialUserEmail={adjustmentInitialUser?.email}
               initialFile={sharedFilePrefill?.file}
+              externalSearchQuery={activeRole === Role.FINANCE ? searchQuery : undefined}
+              onExternalSearchQueryChange={activeRole === Role.FINANCE ? setSearchQuery : undefined}
             />
           </Suspense>
         ) : activeView === 'transfer-list' && userProfile ? (
@@ -5911,6 +5938,8 @@ export default function App() {
               onPreviewDocument={setPreviewDocument}
               onUpdateTransfer={handleUpdateTransferDetails}
               onAuthError={handleGoogleAuthError}
+              externalSearchQuery={activeRole === Role.FINANCE ? searchQuery : undefined}
+              onExternalSearchQueryChange={activeRole === Role.FINANCE ? setSearchQuery : undefined}
             />
           </Suspense>
         ) : activeView === 'activities' && userProfile ? (
@@ -5946,6 +5975,8 @@ export default function App() {
               usageItems={usageItems}
               histories={itemReviewHistories}
               profiles={profiles}
+              externalSearchQuery={activeRole === Role.FINANCE ? searchQuery : undefined}
+              onExternalSearchQueryChange={activeRole === Role.FINANCE ? setSearchQuery : undefined}
             />
           </Suspense>
         ) : activeView === 'user-uid-monitoring' && userProfile ? (
@@ -5958,6 +5989,8 @@ export default function App() {
               currentRole={activeRole}
               currentUserEmail={userProfile.email}
               onClose={() => setActiveView('dashboard')}
+              externalSearchQuery={activeRole === Role.FINANCE ? searchQuery : undefined}
+              onExternalSearchQueryChange={activeRole === Role.FINANCE ? setSearchQuery : undefined}
             />
           </Suspense>
         ) : (
@@ -6038,67 +6071,69 @@ export default function App() {
                 </div>
 
                 {/* Core Stats Section */}
-                <DashboardStats
-                  role={activeRole}
-                  email={userProfile?.email || ''}
-                  requests={requests}
-                  usageItems={usageItems}
-                  sites={sites}
-                  activeFilter={statusFilter}
-                  onSelectFilter={setStatusFilter}
-                  onManageUsers={() => setActiveView('setup-profile')}
-                  onOpenUserDashboardPreview={() => setIsUserDashboardPreviewModalOpen(true)}
-                  onOpenPushTest={() => setActiveView('push-test')}
-                  onOpenSharedReceipt={handleOpenSharedReceiptForm}
-                  onOpenAdjustment={() => setActiveView('adjustment')}
-                  onOpenTransferList={() => setActiveView('transfer-list')}
-                  onOpenResponseTimeTable={() => setActiveView('response-time')}
-                  onOpenReportsModal={() => setIsFinancialReportsModalOpen(true)}
-                  onOpenUserUidMonitoring={() => setActiveView('user-uid-monitoring')}
-                  profiles={profiles}
-                  activities={activities}
-                  onOpenActivities={() => setActiveView('activities')}
-                  userProfile={userProfile}
-                  onOpenBbmModal={() => setIsBbmModalOpen(true)}
-                  onOpenBbmListModal={() => setIsBbmListModalOpen(true)}
-                  onOpenVehicleFuelAnalysis={
-                    activeRole === Role.ADMINISTRATOR ||
-                    activeRole === Role.DIREKTUR ||
-                    activeRole === Role.FINANCE ||
-                    activeRole === Role.MANAGER
-                      ? () => setIsVehicleFuelAnalysisModalOpen(true)
-                      : undefined
-                  }
-                  onOpenBackupVerification={
-                    activeRole === Role.ADMINISTRATOR
-                      ? (initialTab?: 'BBM' | 'BACKUP') => {
-                          setBackupVerificationInitialTab(initialTab || 'BBM');
-                          setIsBackupVerificationModalOpen(true);
-                        }
-                      : undefined
-                  }
-                  onOpenNonBbmVerification={
-                    activeRole === Role.ADMINISTRATOR
-                      ? () => setIsNonBbmVerificationModalOpen(true)
-                      : undefined
-                  }
-                  histories={itemReviewHistories}
-                  activeTab={dashboardTab}
-                  onSelectTab={handleSelectDashboardTab}
-                  onPurgeOrphanHistories={handlePurgeOrphanHistories}
-                  onReopenRequest={handleReopenRequest}
-                  onSaveManualActivity={handleSaveManualActivity}
-                  token={token}
-                  spreadsheetId={spreadsheetId}
-                  driveFolderId={driveFolderId}
-                  onConfigUpdated={(newSheetId, newFolderId) => {
-                    setSpreadsheetId(newSheetId);
-                    setDriveFolderId(newFolderId);
-                    if (token) {
-                      handleManualRefresh().catch(() => {});
+                <Suspense fallback={DashboardStatsSuspenseFallback}>
+                  <DashboardStats
+                    role={activeRole}
+                    email={userProfile?.email || ''}
+                    requests={requests}
+                    usageItems={usageItems}
+                    sites={sites}
+                    activeFilter={statusFilter}
+                    onSelectFilter={setStatusFilter}
+                    onManageUsers={() => setActiveView('setup-profile')}
+                    onOpenUserDashboardPreview={() => setIsUserDashboardPreviewModalOpen(true)}
+                    onOpenPushTest={() => setActiveView('push-test')}
+                    onOpenSharedReceipt={handleOpenSharedReceiptForm}
+                    onOpenAdjustment={() => setActiveView('adjustment')}
+                    onOpenTransferList={() => setActiveView('transfer-list')}
+                    onOpenResponseTimeTable={() => setActiveView('response-time')}
+                    onOpenReportsModal={() => setIsFinancialReportsModalOpen(true)}
+                    onOpenUserUidMonitoring={() => setActiveView('user-uid-monitoring')}
+                    profiles={profiles}
+                    activities={activities}
+                    onOpenActivities={() => setActiveView('activities')}
+                    userProfile={userProfile}
+                    onOpenBbmModal={() => setIsBbmModalOpen(true)}
+                    onOpenBbmListModal={() => setIsBbmListModalOpen(true)}
+                    onOpenVehicleFuelAnalysis={
+                      activeRole === Role.ADMINISTRATOR ||
+                      activeRole === Role.DIREKTUR ||
+                      activeRole === Role.FINANCE ||
+                      activeRole === Role.MANAGER
+                        ? () => setIsVehicleFuelAnalysisModalOpen(true)
+                        : undefined
                     }
-                  }}
-                />
+                    onOpenBackupVerification={
+                      activeRole === Role.ADMINISTRATOR
+                        ? (initialTab?: 'BBM' | 'BACKUP') => {
+                            setBackupVerificationInitialTab(initialTab || 'BBM');
+                            setIsBackupVerificationModalOpen(true);
+                          }
+                        : undefined
+                    }
+                    onOpenNonBbmVerification={
+                      activeRole === Role.ADMINISTRATOR
+                        ? () => setIsNonBbmVerificationModalOpen(true)
+                        : undefined
+                    }
+                    histories={itemReviewHistories}
+                    activeTab={dashboardTab}
+                    onSelectTab={handleSelectDashboardTab}
+                    onPurgeOrphanHistories={handlePurgeOrphanHistories}
+                    onReopenRequest={handleReopenRequest}
+                    onSaveManualActivity={handleSaveManualActivity}
+                    token={token}
+                    spreadsheetId={spreadsheetId}
+                    driveFolderId={driveFolderId}
+                    onConfigUpdated={(newSheetId, newFolderId) => {
+                      setSpreadsheetId(newSheetId);
+                      setDriveFolderId(newFolderId);
+                      if (token) {
+                        handleManualRefresh().catch(() => {});
+                      }
+                    }}
+                  />
+                </Suspense>
               </>
             ) : (
               <>
@@ -6598,14 +6633,22 @@ export default function App() {
                                 </button>
 
                                 {expandedTimelineReqIds[req.id] && (
-                                  <OP_TimeLine
-                                    request={req}
-                                    histories={itemReviewHistories}
-                                    usageItems={usageItems}
-                                    profiles={profiles}
-                                    theme="light"
-                                    className="animate-fade-in my-1.5"
-                                  />
+                                  <Suspense
+                                    fallback={
+                                      <div className="my-1.5 p-3 rounded-xl bg-slate-50 border border-slate-200 text-[10px] text-slate-400 text-center animate-pulse">
+                                        Memuat timeline...
+                                      </div>
+                                    }
+                                  >
+                                    <OP_TimeLine
+                                      request={req}
+                                      histories={itemReviewHistories}
+                                      usageItems={usageItems}
+                                      profiles={profiles}
+                                      theme="light"
+                                      className="animate-fade-in my-1.5"
+                                    />
+                                  </Suspense>
                                 )}
                               </div>
 
@@ -7326,6 +7369,34 @@ export default function App() {
                           );
                         })}
 
+                        {/* Progressive Load More Bar for non-CLOSED lists */}
+                        {!isClosedListPaginated && remainingActiveRequestsCount > 0 && (
+                          <div className="flex flex-wrap items-center justify-between gap-2 bg-slate-50 border border-slate-200 rounded-xl px-3 py-2.5 text-[11px] text-slate-600 mt-3">
+                            <span>
+                              Menampilkan <strong className="text-slate-800">{displayedRequests.length}</strong> dari{' '}
+                              <strong className="text-indigo-700">{sortedRequests.length.toLocaleString('id-ID')}</strong> UID
+                            </span>
+                            <div className="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => setActiveListLimit(prev => prev + 25)}
+                                className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-[10px] transition-colors cursor-pointer shadow-xs"
+                              >
+                                Tampilkan {Math.min(25, remainingActiveRequestsCount)} Lainnya (sisa {remainingActiveRequestsCount})
+                              </button>
+                              {remainingActiveRequestsCount > 25 && (
+                                <button
+                                  type="button"
+                                  onClick={() => setActiveListLimit(sortedRequests.length)}
+                                  className="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-slate-700 font-bold text-[10px] transition-colors cursor-pointer"
+                                >
+                                  Semua
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        )}
+
                         {/* Bottom Pagination Bar for UID CLOSED */}
                         {isClosedListPaginated && totalClosedPages > 1 && (
                           <div className="flex flex-wrap items-center justify-between gap-2 bg-slate-50 border border-slate-200 rounded-xl px-3 py-2.5 text-[11px] text-slate-600 mt-3">
@@ -7392,29 +7463,37 @@ export default function App() {
 
             {/* Document/Image display area */}
             <div className="flex-1 bg-slate-50 rounded-2xl border border-slate-200 overflow-hidden flex flex-col items-center justify-center min-h-[350px] relative p-1.5">
-              {previewDocument.fileId ? (
-                <ZoomableImage
-                  src={`https://drive.google.com/thumbnail?sz=w1000&id=${previewDocument.fileId}`}
-                  alt="Pratinjau Dokumen"
-                  maxHeightClass="max-h-[50vh]"
-                  onError={(e) => {
-                    e.currentTarget.style.display = 'none';
-                    const fallback = document.getElementById('app-preview-fallback');
-                    if (fallback) fallback.classList.remove('hidden');
-                  }}
-                />
-              ) : previewDocument.url ? (
-                <ZoomableImage
-                  src={previewDocument.url}
-                  alt="Pratinjau Dokumen"
-                  maxHeightClass="max-h-[50vh]"
-                  onError={(e) => {
-                    e.currentTarget.style.display = 'none';
-                    const fallback = document.getElementById('app-preview-fallback');
-                    if (fallback) fallback.classList.remove('hidden');
-                  }}
-                />
-              ) : null}
+              <Suspense
+                fallback={
+                  <div className="p-8 text-xs text-slate-400 animate-pulse">
+                    Memuat pratinjau gambar...
+                  </div>
+                }
+              >
+                {previewDocument.fileId ? (
+                  <ZoomableImage
+                    src={`https://drive.google.com/thumbnail?sz=w1000&id=${previewDocument.fileId}`}
+                    alt="Pratinjau Dokumen"
+                    maxHeightClass="max-h-[50vh]"
+                    onError={(e) => {
+                      e.currentTarget.style.display = 'none';
+                      const fallback = document.getElementById('app-preview-fallback');
+                      if (fallback) fallback.classList.remove('hidden');
+                    }}
+                  />
+                ) : previewDocument.url ? (
+                  <ZoomableImage
+                    src={previewDocument.url}
+                    alt="Pratinjau Dokumen"
+                    maxHeightClass="max-h-[50vh]"
+                    onError={(e) => {
+                      e.currentTarget.style.display = 'none';
+                      const fallback = document.getElementById('app-preview-fallback');
+                      if (fallback) fallback.classList.remove('hidden');
+                    }}
+                  />
+                ) : null}
+              </Suspense>
 
               {/* Fallback block */}
               <div

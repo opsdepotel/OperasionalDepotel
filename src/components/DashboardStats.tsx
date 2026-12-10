@@ -9,10 +9,8 @@ import { getTransferBertahap, getFinanceApprovedAmount, isPendingTransferRequest
 import { parseNumericValue, formatDivisiSubDivisi } from '../lib/googleApi';
 import { detectFakeGps } from '../lib/fakeGpsDetector';
 import { useBackHandler } from '../hooks/useBackHandler';
-import { OP_TimeLine } from './OP_TimeLine';
 import type { ManualActivitySubmitData } from './AdminManualActivityModal';
 import { getUnreportedTransferredRequests, isBbmRequest as isBbmRequestUtil } from '../lib/uidMonitoringUtils';
-import { classifyNonBbmVerifiedStatus } from '../lib/nonBbmReceiptVerificationLogic';
 import { Clock, CheckCircle2, AlertCircle, Coins, CreditCard, ClipboardCheck, ArrowRightLeft, ShieldCheck, CalendarCheck, Fuel, AlertTriangle, FileText, XCircle, Eye, X, Search, FileSpreadsheet, Download, MapPin, Navigation, RefreshCw, Copy, Check, ExternalLink, ShieldAlert, Loader2, ArrowLeft, Pause, Play, Radio, Plus, Share2, FolderOpen, ChevronDown, ChevronUp, Trash2, RotateCcw, BellRing, Smartphone, TrendingUp, Car, Receipt } from 'lucide-react';
 
 const UserOperationalBalanceReportModal = lazy(() =>
@@ -20,12 +18,6 @@ const UserOperationalBalanceReportModal = lazy(() =>
 );
 const ReopenUidModal = lazy(() =>
   import('./ReopenUidModal').then(m => ({ default: m.ReopenUidModal }))
-);
-const AdminDatabaseToolsCard = lazy(() =>
-  import('./AdminDatabaseToolsCard').then(m => ({ default: m.AdminDatabaseToolsCard }))
-);
-const AdminPhotoMigrationCard = lazy(() =>
-  import('./AdminPhotoMigrationCard').then(m => ({ default: m.AdminPhotoMigrationCard }))
 );
 const AdminManualActivityModal = lazy(() =>
   import('./AdminManualActivityModal').then(m => ({ default: m.AdminManualActivityModal }))
@@ -35,6 +27,28 @@ const AdminResponseTimeModal = lazy(() =>
 );
 const UserUidMonitoringModal = lazy(() =>
   import('./UserUidMonitoringModal').then(m => ({ default: m.UserUidMonitoringModal }))
+);
+const ManagerActiveUidModal = lazy(() =>
+  import('./dashboard/ManagerActiveUidModal').then(m => ({ default: m.ManagerActiveUidModal }))
+);
+const FinanceDashboardView = lazy(() =>
+  import('./dashboard/FinanceDashboardView').then(m => ({ default: m.FinanceDashboardView }))
+);
+const AdminDashboardCards = lazy(() =>
+  import('./dashboard/AdminDashboardCards').then(m => ({ default: m.AdminDashboardCards }))
+);
+const DirekturDashboardView = lazy(() =>
+  import('./dashboard/DirekturDashboardView').then(m => ({ default: m.DirekturDashboardView }))
+);
+
+const RoleViewFallback = (
+  <div className="space-y-4 animate-pulse">
+    <div className="h-14 bg-slate-100 rounded-2xl border border-slate-200" />
+    <div className="grid grid-cols-2 gap-4">
+      <div className="h-28 bg-white rounded-2xl border border-slate-200" />
+      <div className="h-28 bg-white rounded-2xl border border-slate-200" />
+    </div>
+  </div>
 );
 
 const isBbmUsageItemCommon = (item: UsageReportItem) =>
@@ -227,8 +241,6 @@ export const DashboardStats: React.FC<DashboardStatsProps> = ({
 
   // Manager Active UID Modal States
   const [isManagerActiveUidModalOpen, setIsManagerActiveUidModalOpen] = useState(false);
-  const [searchManagerUidText, setSearchManagerUidText] = useState('');
-  const [expandedManagerTimelines, setExpandedManagerTimelines] = useState<Record<string, boolean>>({});
 
   useBackHandler(isManagerActiveUidModalOpen, () => setIsManagerActiveUidModalOpen(false), 'dashboardStats_managerActiveUidModal');
 
@@ -1590,212 +1602,23 @@ export const DashboardStats: React.FC<DashboardStatsProps> = ({
     );
   };
 
-  // Modal UID Aktif Tim Bawahan (VIEW ONLY - MANAGER)
+  // Modal UID Aktif Tim Bawahan (VIEW ONLY - MANAGER, lazy-loaded role chunk)
   const renderManagerActiveUidModal = () => {
     if (!isManagerActiveUidModalOpen || role !== Role.MANAGER) return null;
-
-    const subProfiles = profiles.filter(p => p.managerEmail.toLowerCase() === email.toLowerCase());
-    const subEmails = new Set(subProfiles.map(p => p.email.toLowerCase()));
-
-    const subActiveRequests = requests.filter(r => {
-      const isSubordinate = (r.managerEmail && r.managerEmail.toLowerCase() === email.toLowerCase()) || subEmails.has(r.userEmail.toLowerCase());
-      const isNotSelf = r.userEmail.toLowerCase() !== email.toLowerCase();
-      const isActive = r.status !== RequestStatus.CLOSED && r.status !== RequestStatus.CANCELLED && r.status !== RequestStatus.REJECTED;
-      return isSubordinate && isNotSelf && isActive;
-    });
-
-    const searchLower = searchManagerUidText.trim().toLowerCase();
-    const subActiveRequestsFiltered = subActiveRequests.filter(r => {
-      if (!searchLower) return true;
-      const reqProfile = profiles.find(p => p.email.toLowerCase() === r.userEmail.toLowerCase());
-      const reqName = (reqProfile?.nama || (reqProfile as any)?.name || r.userEmail).toLowerCase();
-      const siteInfo = (r.siteName || r.siteId || '').toLowerCase();
-      const ket = (r.keterangan || '').toLowerCase();
-      const uid = r.id.toLowerCase();
-      const statusLbl = getStatusLabel(r.status, r.userEmail).toLowerCase();
-
-      return uid.includes(searchLower) ||
-        reqName.includes(searchLower) ||
-        r.userEmail.toLowerCase().includes(searchLower) ||
-        siteInfo.includes(searchLower) ||
-        ket.includes(searchLower) ||
-        statusLbl.includes(searchLower);
-    });
-
     return (
-      <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4 animate-fade-in overflow-y-auto">
-        <div className="bg-white w-full max-w-3xl rounded-2xl sm:rounded-3xl shadow-2xl border border-slate-200 flex flex-col max-h-[90vh] overflow-hidden my-auto animate-scale-up">
-          {/* Header */}
-          <div className="p-4 sm:p-5 bg-gradient-to-r from-slate-900 to-indigo-950 text-white flex items-center justify-between shrink-0">
-            <div className="flex items-center gap-3">
-              <div className="w-10 h-10 rounded-xl bg-white/10 backdrop-blur-xs flex items-center justify-center text-indigo-300">
-                <FolderOpen className="w-5 h-5" />
-              </div>
-              <div>
-                <h3 className="font-display font-bold text-base text-white">Daftar UID Aktif (Tim Bawahan)</h3>
-                <p className="text-xs text-slate-300 mt-0.5">
-                  Menampilkan {subActiveRequestsFiltered.length} UID milik tim bawahan yang sedang berjalan
-                </p>
-              </div>
-            </div>
-            <button
-              type="button"
-              onClick={() => setIsManagerActiveUidModalOpen(false)}
-              className="w-8 h-8 rounded-full bg-white/10 hover:bg-white/20 text-slate-300 hover:text-white flex items-center justify-center transition-colors cursor-pointer"
-            >
-              <X className="w-4 h-4" />
-            </button>
-          </div>
-
-          {/* Search Input */}
-          <div className="p-4 bg-slate-50 border-b border-slate-200 shrink-0 flex flex-col sm:flex-row gap-3">
-            <div className="relative flex-1">
-              <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
-              <input
-                type="text"
-                value={searchManagerUidText}
-                onChange={(e) => setSearchManagerUidText(e.target.value)}
-                placeholder="Cari berdasarkan UID, nama pemohon, lokasi, keterangan..."
-                className="w-full pl-9 pr-3 py-2 rounded-xl bg-white border border-slate-200 text-xs text-slate-800 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-500/30 focus:border-indigo-500"
-              />
-            </div>
-          </div>
-
-          {/* List Content */}
-          <div className="p-4 sm:p-5 overflow-y-auto space-y-3 flex-1 bg-slate-50/50">
-            {subActiveRequestsFiltered.length === 0 ? (
-              <div className="text-center py-12 bg-white rounded-2xl border border-slate-200 p-6">
-                <FolderOpen className="w-10 h-10 text-slate-300 mx-auto mb-3" />
-                <p className="text-sm font-bold text-slate-700">Tidak ada UID aktif milik tim bawahan</p>
-                <p className="text-xs text-slate-400 mt-1">
-                  {searchManagerUidText ? 'Tidak ada data yang cocok dengan pencarian Anda.' : 'Seluruh pengajuan UID bawahan telah selesai (closed) atau belum ada pengajuan baru.'}
-                </p>
-              </div>
-            ) : (
-              subActiveRequestsFiltered.map((req) => {
-                const reqProfile = profiles.find(p => p.email.toLowerCase() === req.userEmail.toLowerCase());
-                const reqName = reqProfile?.nama || (reqProfile as any)?.name || req.userEmail.split('@')[0];
-                const divisiText = formatDivisiSubDivisi(reqProfile?.divisi || req.divisi, reqProfile?.subDivisi || req.subDivisi);
-                const isTalangan = req.id.startsWith('OPT-') || req.id.startsWith('BBMDS') || req.id.startsWith('BBM_DurenSawit') || req.tipePengajuan === 'DANA_TALANGAN';
-                const nominal = req.managerActionAmount || req.jumlahPengajuan || req.nominalTotal || 0;
-
-                return (
-                  <div
-                    key={req.id}
-                    className="bg-white rounded-2xl border border-slate-200/80 p-4 shadow-xs hover:border-slate-300 transition-all flex flex-col gap-2.5"
-                  >
-                    {/* Top Row */}
-                    <div className="flex items-center justify-between gap-2 flex-wrap">
-                      <div className="flex items-center gap-2">
-                        <span className="font-mono font-bold text-xs text-slate-900 bg-slate-100 px-2.5 py-1 rounded-lg border border-slate-200">
-                          {req.id}
-                        </span>
-                        {isTalangan && (
-                          <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-pink-50 text-pink-700 border border-pink-200">
-                            Dana Talangan
-                          </span>
-                        )}
-                        <span className="text-[11px] text-slate-400 font-medium">
-                          {req.tanggalPengajuan || req.tanggal || '-'}
-                        </span>
-                      </div>
-                      <div>{renderStatusBadge(req.status, req.userEmail)}</div>
-                    </div>
-
-                    {/* Subordinate info & Site */}
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs pt-1 border-t border-slate-100">
-                      <div>
-                        <span className="text-[10px] font-semibold text-slate-400 block uppercase">Pemohon:</span>
-                        <span className="font-bold text-slate-800">{reqName}</span>
-                        <span className="text-slate-500 text-[11px] block">{req.userEmail}</span>
-                        {divisiText && (
-                          <span className="text-[10px] text-slate-400 font-medium block">{divisiText}</span>
-                        )}
-                      </div>
-                      <div>
-                        <span className="text-[10px] font-semibold text-slate-400 block uppercase">Lokasi / Site:</span>
-                        <span className="font-semibold text-slate-700">{req.siteName || req.siteId || '-'}</span>
-                        {req.siteId && req.siteName && req.siteId !== req.siteName && (
-                          <span className="text-[10px] text-slate-400 block">({req.siteId})</span>
-                        )}
-                      </div>
-                    </div>
-
-                    {/* Keterangan & Nominal */}
-                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 bg-slate-50/80 p-2.5 rounded-xl border border-slate-100 mt-1">
-                      <div className="flex-1">
-                        <span className="text-[10px] font-semibold text-slate-400 block uppercase">Keterangan:</span>
-                        <p className="text-xs text-slate-700 font-medium line-clamp-2">
-                          {req.keterangan || '-'}
-                        </p>
-                      </div>
-                      <div className="text-left sm:text-right shrink-0">
-                        <span className="text-[10px] font-semibold text-slate-400 block uppercase">Estimasi / Nominal:</span>
-                        <span className="text-sm font-display font-bold text-indigo-600">
-                          {formatIDR(nominal)}
-                        </span>
-                      </div>
-                    </div>
-
-                    {/* Collapsible Timeline Toggle & Component */}
-                    {(() => {
-                      const isExpanded = !!expandedManagerTimelines[req.id]; // Default minimized (false)
-                      return (
-                        <div className="pt-1">
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              setExpandedManagerTimelines(prev => ({
-                                ...prev,
-                                [req.id]: !isExpanded
-                              }));
-                            }}
-                            className="w-full flex items-center justify-between px-3 py-1.5 bg-slate-100/80 hover:bg-indigo-50/80 border border-slate-200/80 rounded-xl text-xs font-bold text-slate-700 hover:text-indigo-700 transition-all cursor-pointer group shadow-2xs"
-                          >
-                            <span className="flex items-center gap-1.5 text-[11px] font-bold tracking-wide text-slate-700 group-hover:text-indigo-700">
-                              <Clock className="w-3.5 h-3.5 text-indigo-600" />
-                              <span>Timeline Proses Pengajuan</span>
-                            </span>
-                            <span className="flex items-center text-indigo-600">
-                              {isExpanded ? (
-                                <ChevronUp className="w-4 h-4 text-indigo-600" />
-                              ) : (
-                                <ChevronDown className="w-4 h-4 text-indigo-600" />
-                              )}
-                            </span>
-                          </button>
-                          {isExpanded && (
-                            <OP_TimeLine
-                              request={req}
-                              histories={histories}
-                              usageItems={usageItems}
-                              profiles={profiles}
-                              theme="light"
-                              className="mt-1 animate-fade-in"
-                            />
-                          )}
-                        </div>
-                      );
-                    })()}
-                  </div>
-                );
-              })
-            )}
-          </div>
-
-          {/* Footer */}
-          <div className="p-4 bg-slate-50 border-t border-slate-200 flex items-center justify-end shrink-0">
-            <button
-              type="button"
-              onClick={() => setIsManagerActiveUidModalOpen(false)}
-              className="px-5 py-2 rounded-xl bg-slate-200 hover:bg-slate-300 text-slate-700 font-bold text-xs transition-all cursor-pointer"
-            >
-              Tutup
-            </button>
-          </div>
-        </div>
-      </div>
+      <Suspense fallback={null}>
+        <ManagerActiveUidModal
+          email={email}
+          requests={requests}
+          profiles={profiles}
+          usageItems={usageItems}
+          histories={histories}
+          onClose={() => setIsManagerActiveUidModalOpen(false)}
+          getStatusLabel={getStatusLabel}
+          renderStatusBadge={renderStatusBadge}
+          formatIDR={formatIDR}
+        />
+      </Suspense>
     );
   };
 
@@ -2488,462 +2311,39 @@ export const DashboardStats: React.FC<DashboardStatsProps> = ({
     );
   }
 
-  // Finance stats
+  // Finance stats (lazy-loaded role chunk)
   if (role === Role.FINANCE) {
-    const {
-      pendingFinanceBudgetReview,
-      pendingFinanceBudgetReviewAmount,
-      pendingTransfer,
-      pendingTransferAmount,
-      pendingAdminReportReview,
-      totalApprovalTasks,
-      totalTasks,
-      totalUserTasks,
-      closedCount,
-      financeRejectedCount,
-      totalTransferred,
-      totalClosed,
-      unbalancedUsersCount,
-      totalAdjustmentNominalNeeded,
-      todayTransferredCount,
-      todayTransferredTotal,
-      todayBbmCount,
-      todayBbmTotal,
-      todayAllActivitiesCount
-    } = financeDashboardStats!;
-
-    const renderAdminBbmCard = () => {
-      return (
-        <div
-          onClick={onOpenBbmListModal || onOpenBbmModal}
-          className="p-5 rounded-2xl border border-amber-200/90 bg-gradient-to-br from-amber-50/80 via-white to-orange-50/40 shadow-sm transition-all cursor-pointer hover:border-amber-400 hover:shadow-md active:scale-[0.99] group flex flex-col justify-between"
-          id="admin-bbm-card"
-        >
-          <div className="flex items-center justify-between">
-            <p className="text-[10px] font-bold text-amber-800 uppercase tracking-widest flex items-center gap-1">
-              <Fuel className="w-3.5 h-3.5 text-amber-600 shrink-0" />
-              <span>BBM DUREN SAWIT</span>
-            </p>
-            <span className="text-[9px] font-bold text-amber-700 bg-amber-100 px-2 py-0.5 rounded-md uppercase tracking-wider">
-              Hari Ini
-            </span>
-          </div>
-
-          <div className="flex items-end justify-between mt-2">
-            <div>
-              <span className="text-3xl font-display font-bold text-slate-900">{todayBbmCount} <span className="text-xs text-slate-400 font-normal">Isi</span></span>
-              <p className="text-[10px] font-bold text-amber-700 mt-0.5">{formatIDR(todayBbmTotal)}</p>
-            </div>
-          </div>
-        </div>
-      );
-    };
+    const financeOpBiasaCount = requests.reduce(
+      (acc, r) => (r.id && r.id.startsWith('OP-') && !r.id.startsWith('OPT-') ? acc + 1 : acc),
+      0
+    );
 
     return (
       <div className="space-y-4">
-        {/* Dual Tab Switcher for FINANCE */}
-        <div className="bg-slate-100/90 p-1.5 rounded-2xl border border-slate-200/80 flex items-center gap-1.5 shadow-xs">
-          <button
-            type="button"
-            onClick={() => handleTabChange('APPROVAL')}
-            className={`flex-1 py-2.5 px-3 rounded-xl font-bold text-xs flex items-center justify-center gap-2 transition-all cursor-pointer ${
-              currentTab === 'APPROVAL'
-                ? 'bg-white text-indigo-700 shadow-sm border border-slate-200/60'
-                : 'text-slate-600 hover:text-slate-900 hover:bg-white/60'
-            }`}
-          >
-            <ShieldCheck className={`w-4 h-4 ${currentTab === 'APPROVAL' ? 'text-indigo-600' : 'text-slate-400'}`} />
-            <span>APPROVAL</span>
-            {totalApprovalTasks > 0 && (
-              <span className={`px-2 py-0.5 rounded-full text-[10px] font-extrabold ${
-                currentTab === 'APPROVAL'
-                  ? 'bg-indigo-100 text-indigo-700'
-                  : 'bg-rose-100 text-rose-700'
-              }`}>
-                {totalApprovalTasks}
-              </span>
-            )}
-          </button>
-
-          <button
-            type="button"
-            onClick={() => handleTabChange('SUBMISSION')}
-            className={`flex-1 py-2.5 px-3 rounded-xl font-bold text-xs flex items-center justify-center gap-2 transition-all cursor-pointer ${
-              currentTab === 'SUBMISSION'
-                ? 'bg-white text-indigo-700 shadow-sm border border-slate-200/60'
-                : 'text-slate-600 hover:text-slate-900 hover:bg-white/60'
-            }`}
-          >
-            <FileText className={`w-4 h-4 ${currentTab === 'SUBMISSION' ? 'text-indigo-600' : 'text-slate-400'}`} />
-            <span>PENGAJUAN</span>
-            {totalUserTasks > 0 && (
-              <span className={`px-2 py-0.5 rounded-full text-[10px] font-extrabold ${
-                currentTab === 'SUBMISSION'
-                  ? 'bg-indigo-100 text-indigo-700'
-                  : 'bg-amber-100 text-amber-700'
-              }`}>
-                {totalUserTasks}
-              </span>
-            )}
-          </button>
-        </div>
-
-        {currentTab === 'APPROVAL' ? (
-          <div className="space-y-4">
-            {/* Urgent Task Card */}
-        {totalTasks > 0 ? (
-          <div className="bg-red-50 border border-red-100 rounded-2xl p-4 flex items-start gap-3.5 shadow-sm">
-            <div className="w-10 h-10 rounded-xl bg-red-100 flex items-center justify-center text-red-700 shrink-0">
-              <ArrowRightLeft className="w-5.5 h-5.5" />
-            </div>
-            <div>
-              <h3 className="font-display font-bold text-red-900 text-xs tracking-wide uppercase">TUGAS FINANCE ({totalTasks})</h3>
-              <p className="text-xs text-red-700 font-medium mt-0.5">
-                Ada {pendingFinanceBudgetReview} pengajuan anggaran menunggu Tinjauan Finance, {pendingTransfer} pengajuan menunggu Transfer Dana, dan {pendingAdminReportReview} laporan operasional menunggu Tinjauan Finansial Anda.
-              </p>
-            </div>
-          </div>
-        ) : (
-          <div className="bg-emerald-50 border border-emerald-100 rounded-2xl p-4 flex items-start gap-3.5 shadow-sm">
-            <div className="w-10 h-10 rounded-xl bg-emerald-100 flex items-center justify-center text-emerald-700 shrink-0">
-              <CheckCircle2 className="w-5.5 h-5.5" />
-            </div>
-            <div>
-              <h3 className="font-display font-bold text-emerald-900 text-xs tracking-wide uppercase">OPERASIONAL LANCAR</h3>
-              <p className="text-xs text-emerald-700 font-medium mt-0.5">
-                Semua dana terproses dan review selesai. Finansial perusahaan dalam keadaan rapi.
-              </p>
-            </div>
-          </div>
-        )}
-
-        {/* Stats Cards Grid for Finance */}
-        <div className="grid grid-cols-2 gap-4">
-          <div 
-            onClick={() => handleCardClick('PENDING')}
-            className={`p-5 rounded-2xl border shadow-sm transition-all cursor-pointer hover:border-indigo-300 hover:shadow-md ${
-              activeFilter === 'PENDING' ? 'border-indigo-500 bg-indigo-50/20 ring-2 ring-indigo-500/20' : 'bg-white border-slate-200'
-            }`}
-          >
-            <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">REVIEW PENGAJUAN</p>
-            <div className="mt-2">
-              <span className="text-3xl font-display font-bold text-slate-900">{pendingFinanceBudgetReview} <span className="text-xs text-slate-400 font-normal">UID</span></span>
-              <p className="text-xs font-bold text-indigo-700 mt-1">{formatIDR(pendingFinanceBudgetReviewAmount)}</p>
-            </div>
-            <p className="text-[9px] text-slate-400 mt-2 font-medium">Pengajuan Anggaran yang perlu persetujuan</p>
-          </div>
-
-          <div 
-            onClick={() => handleCardClick('APPROVED')}
-            className={`p-5 rounded-2xl border shadow-sm transition-all cursor-pointer hover:border-indigo-300 hover:shadow-md ${
-              activeFilter === 'APPROVED' ? 'border-indigo-500 bg-indigo-50/20 ring-2 ring-indigo-500/20' : 'bg-white border-slate-200'
-            }`}
-          >
-            <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">BELUM DITRANSFER</p>
-            <div className="mt-2">
-              <span className="text-3xl font-display font-bold text-slate-900">{pendingTransfer} <span className="text-xs text-slate-400 font-normal">UID</span></span>
-              <p className="text-xs font-bold text-amber-700 mt-1">{formatIDR(pendingTransferAmount)}</p>
-            </div>
-            <p className="text-[9px] text-slate-400 mt-2 font-medium">Pengajuan siap diproses transfer dana</p>
-          </div>
-
-          <div 
-            onClick={() => handleCardClick('REPORTING')}
-            className={`p-5 rounded-2xl border shadow-sm transition-all cursor-pointer hover:border-indigo-300 hover:shadow-md ${
-              activeFilter === 'REPORTING' ? 'border-indigo-500 bg-indigo-50/20 ring-2 ring-indigo-500/20' : 'bg-white border-slate-200'
-            }`}
-          >
-            <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">REVIEW FINANSIAL</p>
-            <div className="flex items-end justify-between mt-2">
-              <span className="text-3xl font-display font-bold text-slate-900">{pendingAdminReportReview} <span className="text-xs text-slate-400 font-normal">UID</span></span>
-              <span className="text-[9px] font-bold text-indigo-600 bg-indigo-50 px-2 py-0.5 rounded-md uppercase tracking-wider">Review</span>
-            </div>
-          </div>
-
-          <div 
-            onClick={() => handleCardClick('CLOSED')}
-            className={`p-5 rounded-2xl border shadow-sm transition-all cursor-pointer hover:border-indigo-300 hover:shadow-md ${
-              activeFilter === 'CLOSED' ? 'border-indigo-500 bg-indigo-50/20 ring-2 ring-indigo-500/20' : 'bg-white border-slate-200'
-            }`}
-          >
-            <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">UID CLOSED</p>
-            <div className="flex items-end justify-between mt-2">
-              <span className="text-3xl font-display font-bold text-slate-900">{closedCount} <span className="text-xs text-slate-400 font-normal">UID</span></span>
-              <span className="text-[9px] font-bold text-emerald-600 bg-emerald-50 px-2 py-0.5 rounded-md uppercase tracking-wider">Arsip / Selesai</span>
-            </div>
-          </div>
-
-          <div 
-            onClick={() => handleCardClick('REJECTED')}
-            className={`p-5 rounded-2xl border shadow-sm transition-all cursor-pointer hover:border-rose-300 hover:shadow-md ${
-              activeFilter === 'REJECTED' ? 'border-rose-500 bg-rose-50/20 ring-2 ring-rose-500/20' : 'bg-white border-slate-200'
-            }`}
-            id="finance-rejected-card"
-          >
-            <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">PENGAJUAN REJECTED</p>
-            <div className="flex items-end justify-between mt-2">
-              <span className="text-3xl font-display font-bold text-rose-600">{financeRejectedCount} <span className="text-xs text-slate-400 font-normal">UID</span></span>
-              <span className="text-[9px] font-bold text-rose-600 bg-rose-50 px-2 py-0.5 rounded-md uppercase tracking-wider">Revisi Finance</span>
-            </div>
-            <p className="text-[9px] text-slate-400 mt-2 font-medium">Berisi UID yang pengajuannya di-reject oleh Finance</p>
-          </div>
-
-          {renderAdminBbmCard()}
-
-          {onOpenActivities && (
-            <div 
-              onClick={onOpenActivities}
-              id="finance-activity-card"
-              className="p-5 rounded-2xl border border-indigo-200/90 bg-gradient-to-br from-indigo-50/70 via-white to-sky-50/40 shadow-sm transition-all cursor-pointer hover:border-indigo-400 hover:shadow-md active:scale-[0.99] group flex flex-col justify-between"
-            >
-              <div className="flex items-center justify-between">
-                <p className="text-[10px] font-bold text-indigo-800 uppercase tracking-widest flex items-center gap-1">
-                  <CalendarCheck className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
-                  <span>LOG KEGIATAN OPERASIONAL</span>
-                </p>
-                <span className="text-[9px] font-bold text-indigo-700 bg-indigo-100 px-2 py-0.5 rounded-md uppercase tracking-wider">
-                  Hari Ini
-                </span>
-              </div>
-
-              <div className="flex items-end justify-between mt-2">
-                <div>
-                  <span className="text-3xl font-display font-bold text-slate-900">{todayAllActivitiesCount} <span className="text-xs text-slate-400 font-normal">Log</span></span>
-                  <p className="text-[10px] font-bold text-indigo-600 mt-0.5">Lihat Aktivitas &amp; Foto Lapangan &rarr;</p>
-                </div>
-              </div>
-            </div>
-          )}
-
-          {onOpenReportsModal && (
-            <div 
-              onClick={onOpenReportsModal}
-              id="finance-reports-card"
-              className="p-5 rounded-2xl border border-indigo-200/90 bg-gradient-to-br from-indigo-50/70 via-white to-purple-50/40 shadow-sm transition-all cursor-pointer hover:border-indigo-400 hover:shadow-md col-span-2 group flex items-center justify-between"
-            >
-              <div>
-                <div className="flex items-center gap-1.5">
-                  <p className="text-[10px] font-bold text-indigo-700 uppercase tracking-widest">REKAP &amp; DAFTAR LAPORAN</p>
-                  <span className="text-[9px] font-bold text-indigo-700 bg-indigo-100 px-2 py-0.5 rounded-md uppercase tracking-wider">
-                    Cetak PDF
-                  </span>
-                </div>
-                <h4 className="font-display font-black text-slate-800 text-sm mt-1 group-hover:text-indigo-600 transition-colors">
-                  LAPORAN
-                </h4>
-              </div>
-              <div className="w-11 h-11 rounded-2xl bg-indigo-600 text-white flex items-center justify-center shrink-0 shadow-sm group-hover:scale-105 transition-transform">
-                <FileText className="w-5.5 h-5.5" />
-              </div>
-            </div>
-          )}
-
-          {onOpenAdjustment && (
-            <div 
-              onClick={onOpenAdjustment}
-              className={`p-5 rounded-2xl border shadow-sm transition-all cursor-pointer hover:border-indigo-400 hover:shadow-md col-span-2 group ${
-                activeFilter === 'ADJUSTMENT' ? 'border-indigo-500 bg-indigo-50/20 ring-2 ring-indigo-500/20' : 'bg-white border-slate-200'
-              }`}
-            >
-              <div className="flex items-start justify-between">
-                <div>
-                  <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">PROSES PENYESUAIAN</p>
-                  <h4 className="font-display font-black text-slate-800 text-xs mt-1 group-hover:text-indigo-600 transition-colors">Adjustment Saldo User</h4>
-                </div>
-                <span className="text-[9px] font-bold text-indigo-600 bg-indigo-50 px-2 py-0.5 rounded-md uppercase tracking-wider">
-                  Finance Direct
-                </span>
-              </div>
-              <div className="flex items-end justify-between mt-3">
-                <div>
-                  <span className="text-3xl font-display font-bold text-slate-900">
-                    {unbalancedUsersCount} <span className="text-xs text-slate-400 font-normal">User</span>
-                  </span>
-                  <div className="text-[11px] font-bold text-indigo-600 font-mono mt-1">
-                    Total Nominal Adjustment: {formatIDR(totalAdjustmentNominalNeeded)}
-                  </div>
-                </div>
-                {unbalancedUsersCount > 0 ? (
-                  <span className="text-[9px] font-bold text-rose-600 bg-rose-50 px-2 py-0.5 rounded-md uppercase tracking-wider">
-                    Perlu Balance
-                  </span>
-                ) : (
-                  <span className="text-[9px] font-bold text-emerald-600 bg-emerald-50 px-2 py-0.5 rounded-md uppercase tracking-wider">
-                    All Balanced
-                  </span>
-                )}
-              </div>
-              <p className="text-[10px] text-slate-400 mt-2 font-medium">
-                Sesuaikan sisa saldo operasional (lebih/kurang) masing-masing user menjadi Rp 0 secara instan dengan bukti potongan/transfer.
-              </p>
-            </div>
-          )}
-
-          {onOpenTransferList && (
-            <div 
-              onClick={onOpenTransferList}
-              id="finance-transfer-list-card"
-              className={`p-5 rounded-2xl border shadow-sm transition-all cursor-pointer hover:border-indigo-400 hover:shadow-md col-span-2 group ${
-                activeFilter === 'TRANSFER_LIST' ? 'border-indigo-500 bg-indigo-50/20 ring-2 ring-indigo-500/20' : 'bg-white border-slate-200'
-              }`}
-            >
-              <div className="flex items-start justify-between">
-                <div>
-                  <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">DAFTAR TRANSFER</p>
-                  <h4 className="font-display font-black text-slate-800 text-xs mt-1 group-hover:text-indigo-600 transition-colors">List Transfer UID</h4>
-                </div>
-                <span className="text-[9px] font-bold text-indigo-600 bg-indigo-50 px-2 py-0.5 rounded-md uppercase tracking-wider">
-                  Finance Direct
-                </span>
-              </div>
-
-              <div className="flex items-end justify-between mt-3">
-                <div>
-                  <span className="text-3xl font-display font-bold text-slate-900 block">
-                    {todayTransferredCount} <span className="text-xs text-slate-400 font-normal">UID Hari Ini</span>
-                  </span>
-                  <p className="text-[11px] font-bold text-indigo-600 mt-0.5">
-                    Total: {formatIDR(todayTransferredTotal)}
-                  </p>
-                </div>
-              </div>
-
-              <p className="text-[10px] text-slate-400 mt-2.5 font-medium border-t border-slate-100 pt-2">
-                Lihat daftar pengajuan UID yang telah ditransfer dana oleh Finance beserta rincian bukti transfer.
-              </p>
-            </div>
-          )}
-
-          {/* Kartu Monitoring UID User Murni - FINANCE */}
-          <div 
-            onClick={onOpenUserUidMonitoring || (() => setIsUserUidMonitoringModalOpen(true))}
-            id="finance-user-uid-monitoring-card"
-            className="p-5 rounded-2xl border border-slate-200 bg-white shadow-sm transition-all cursor-pointer hover:border-indigo-400 hover:shadow-md col-span-2 group"
-          >
-            <div className="flex items-start justify-between">
-              <div>
-                <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">KONTROL &amp; PENGAWASAN</p>
-                <h4 className="font-display font-black text-slate-800 text-xs mt-1 group-hover:text-indigo-600 transition-colors">
-                  Monitoring UID User Murni
-                </h4>
-              </div>
-              <span className={`text-[9px] font-bold px-2 py-0.5 rounded-md uppercase tracking-wider ${
-                userMurniMonitoringStats.blockedCount > 0
-                  ? 'bg-rose-50 text-rose-700 border border-rose-200'
-                  : 'bg-emerald-50 text-emerald-700 border border-emerald-200'
-              }`}>
-                {userMurniMonitoringStats.blockedCount > 0 ? `${userMurniMonitoringStats.blockedCount} User Dibatasi` : 'All Clear'}
-              </span>
-            </div>
-
-            <div className="flex items-end justify-between mt-3">
-              <div>
-                <span className="text-3xl font-display font-bold text-slate-900 block">
-                  {userMurniMonitoringStats.totalUnreportedCount} <span className="text-xs text-slate-400 font-normal">UID Belum Lapor</span>
-                </span>
-                <p className="text-[11px] font-bold text-rose-600 mt-0.5">
-                  {userMurniMonitoringStats.blockedCount} User Murni memiliki &gt; 1 UID belum dilaporkan
-                </p>
-              </div>
-              <div className="w-11 h-11 rounded-2xl bg-indigo-50 text-indigo-600 flex items-center justify-center shrink-0 shadow-sm group-hover:scale-105 transition-transform">
-                <ShieldAlert className="w-5.5 h-5.5" />
-              </div>
-            </div>
-
-            <p className="text-[10px] text-slate-400 mt-2.5 font-medium border-t border-slate-100 pt-2">
-              Klik untuk membuka form Daftar User Murni, status UID yang sudah ditransfer dan pembatasan pengajuan baru.
-            </p>
-          </div>
-
-          {renderVehicleFuelAnalysisCard('finance-vehicle-fuel-analysis-card', 'col-span-2')}
-
-          {/* Kartu Pintasan: Tabel Response Waktu Pengajuan & Transfer - FINANCE */}
-          {(() => {
-            const financeOpBiasaCount = requests.reduce(
-              (acc, r) => (r.id && r.id.startsWith('OP-') && !r.id.startsWith('OPT-') ? acc + 1 : acc),
-              0
-            );
-            return (
-              <div
-                id="finance-response-time-shortcut-card"
-                onClick={() => {
-                  if (onOpenResponseTimeTable) {
-                    onOpenResponseTimeTable();
-                  } else {
-                    setIsResponseTimeModalOpen(true);
-                  }
-                }}
-                className="p-5 rounded-2xl border border-teal-200 bg-gradient-to-br from-teal-50/90 via-white to-emerald-50/60 shadow-md hover:shadow-lg hover:border-teal-400 transition-all cursor-pointer group flex items-center justify-between gap-4 select-none col-span-2"
-                role="button"
-                tabIndex={0}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' || e.key === ' ') {
-                    e.preventDefault();
-                    if (onOpenResponseTimeTable) {
-                      onOpenResponseTimeTable();
-                    } else {
-                      setIsResponseTimeModalOpen(true);
-                    }
-                  }
-                }}
-                title="Klik untuk membuka Tabel Response Waktu Pengajuan & Transfer (SLA)"
-              >
-                <div className="flex items-center gap-3.5">
-                  <div className="w-12 h-12 rounded-2xl bg-gradient-to-br from-teal-600 to-emerald-700 text-white flex items-center justify-center shrink-0 shadow-md shadow-teal-200 group-hover:scale-105 transition-transform">
-                    <Clock className="w-6 h-6 text-white" />
-                  </div>
-                  <div>
-                    <div className="flex items-center gap-2 flex-wrap">
-                      <h3 className="font-display font-bold text-slate-900 text-sm group-hover:text-teal-600 transition-colors">
-                        Tabel Response Waktu Pengajuan &amp; Transfer
-                      </h3>
-                      <span className="text-[9px] font-bold bg-teal-100 text-teal-800 px-2 py-0.5 rounded-full border border-teal-200 flex items-center gap-1">
-                        <TrendingUp className="w-3 h-3 text-teal-600" />
-                        SLA Timeline
-                      </span>
-                      <span className="text-[9px] font-medium bg-slate-100 text-slate-600 px-2 py-0.5 rounded-full border border-slate-200">
-                        {financeOpBiasaCount} UID (OP-)
-                      </span>
-                    </div>
-                  </div>
-                </div>
-
-                <div className="flex items-center gap-2 shrink-0">
-                  <span className="hidden sm:inline-block text-xs font-semibold text-teal-700 group-hover:text-teal-900 transition-colors">
-                    Buka Tabel
-                  </span>
-                  <div className="w-8 h-8 rounded-xl bg-teal-50 text-teal-600 flex items-center justify-center shrink-0 group-hover:translate-x-0.5 transition-transform font-bold text-xs">
-                    &rarr;
-                  </div>
-                </div>
-              </div>
-            );
-          })()}
-
-          <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm col-span-2">
-            <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-3">TOTAL REKONSILIASI KEUANGAN</p>
-            <div className="grid grid-cols-2 gap-4 pt-3 border-t border-slate-100">
-              <div>
-                <span className="text-[10px] text-slate-400 block font-semibold uppercase tracking-wider">Total Dana Ditransfer</span>
-                <span className="text-sm font-bold font-display text-slate-850">{formatIDR(totalTransferred)}</span>
-              </div>
-              <div>
-                <span className="text-[10px] text-slate-400 block font-semibold uppercase tracking-wider">Total Closing Terverifikasi</span>
-                <span className="text-sm font-bold font-display text-emerald-600">{formatIDR(totalClosed)}</span>
-              </div>
-              <div className="col-span-2 pt-3 border-t border-slate-100 mt-1">
-                <span className="text-[9px] text-slate-400 block font-bold uppercase tracking-wider">Selisih Operasional Belum Dilaporkan / Di Tangan Karyawan</span>
-                <span className="text-base font-extrabold font-display text-amber-600 block mt-0.5">
-                  {formatIDR(totalTransferred - totalClosed)}
-                </span>
-              </div>
-            </div>
-          </div>
-        </div>
-      </div>
-    ) : (
-      renderUserDashboardView()
-    )}
+        <Suspense fallback={RoleViewFallback}>
+          <FinanceDashboardView
+            stats={financeDashboardStats!}
+            userMurniMonitoringStats={userMurniMonitoringStats}
+            opBiasaCount={financeOpBiasaCount}
+            currentTab={currentTab}
+            handleTabChange={handleTabChange}
+            activeFilter={activeFilter}
+            handleCardClick={handleCardClick}
+            onOpenBbmListModal={onOpenBbmListModal}
+            onOpenBbmModal={onOpenBbmModal}
+            onOpenActivities={onOpenActivities}
+            onOpenReportsModal={onOpenReportsModal}
+            onOpenAdjustment={onOpenAdjustment}
+            onOpenTransferList={onOpenTransferList}
+            onOpenUserUidMonitoring={onOpenUserUidMonitoring}
+            onOpenResponseTimeTable={onOpenResponseTimeTable}
+            onOpenUserUidMonitoringModal={() => setIsUserUidMonitoringModalOpen(true)}
+            onOpenResponseTimeModal={() => setIsResponseTimeModalOpen(true)}
+            formatIDR={formatIDR}
+            renderVehicleFuelAnalysisCard={renderVehicleFuelAnalysisCard}
+            renderUserDashboardView={renderUserDashboardView}
+          />
+        </Suspense>
 
     {/* Modal Monitoring UID User Murni */}
     {isUserUidMonitoringModalOpen && (
@@ -2977,730 +2377,49 @@ export const DashboardStats: React.FC<DashboardStatsProps> = ({
 );
 }
 
-  // Compute stats for ADMINISTRATOR role
+  // Compute stats for ADMINISTRATOR role (cards lazy-loaded; GPS diagnostic modal preserved verbatim below)
   if (role === Role.ADMINISTRATOR) {
-    const {
-      totalUsers,
-      staffCount,
-      managerCount,
-      financeCount,
-      direkturCount,
-      adminCount,
-      mobileBindingCount,
-      activeSubsUsersCount,
-      todayBbmCount,
-      todayBbmTotal,
-      opBiasaCount,
-      todayStr
-    } = adminDashboardStats!;
-
     return (
       <div className="space-y-4">
-        {/* Banner Administrator */}
-        <div className="bg-gradient-to-r from-blue-900 via-indigo-900 to-slate-900 text-white p-5 rounded-2xl shadow-lg border border-blue-800/50">
-          <div className="flex items-center justify-between">
-            <div>
-              <span className="text-[10px] font-bold tracking-widest text-blue-300 uppercase bg-blue-950/80 px-2.5 py-1 rounded-lg border border-blue-700/50">
-                System Administrator
-              </span>
-              <h2 className="text-base font-display font-bold mt-2 text-white">Manajemen Pengguna &amp; Perangkat</h2>
-              <p className="text-[11px] text-blue-200 mt-0.5">
-                Kelola akun pengguna, reset Device ID mobile, atur role (Staff, Manager, Finance, Direktur, Admin) &amp; divisi.
-              </p>
-            </div>
-            <div className="hidden sm:flex w-11 h-11 rounded-2xl bg-blue-500/20 border border-blue-400/30 items-center justify-center shrink-0">
-              <ShieldCheck className="w-6 h-6 text-blue-300" />
-            </div>
-          </div>
-        </div>
-
-        {/* Primary Action Card: Kelola User */}
-        {onManageUsers && (
-          <div
-            onClick={onManageUsers}
-            className="p-5 rounded-2xl border border-indigo-200 bg-gradient-to-br from-indigo-50/80 via-white to-blue-50/50 shadow-md hover:shadow-lg hover:border-indigo-400 transition-all cursor-pointer group flex items-center justify-between gap-4"
-            id="admin-manage-users-card"
-          >
-            <div className="flex items-center gap-3.5">
-              <div className="w-12 h-12 rounded-2xl bg-indigo-600 text-white flex items-center justify-center shrink-0 shadow-md shadow-indigo-200 group-hover:scale-105 transition-transform">
-                <ShieldCheck className="w-6 h-6" />
-              </div>
-              <div>
-                <h3 className="font-display font-bold text-slate-900 text-sm group-hover:text-indigo-600 transition-colors flex items-center gap-2">
-                  Kelola User / Pengguna System
-                </h3>
-                <p className="text-[11px] text-slate-500 font-medium mt-0.5">
-                  Tambah user baru, edit akun, atasi reset Device ID, ubah role &amp; relasi manager.
-                </p>
-              </div>
-            </div>
-            <div className="w-8 h-8 rounded-xl bg-indigo-50 text-indigo-600 flex items-center justify-center shrink-0 group-hover:translate-x-0.5 transition-transform font-bold text-xs">
-              &rarr;
-            </div>
-          </div>
-        )}
-
-        {/* Shortcut Card: Intip Dashboard & Status UID User */}
-        {onOpenUserDashboardPreview && (
-          <div
-            onClick={onOpenUserDashboardPreview}
-            className="p-5 rounded-2xl border border-purple-200 bg-gradient-to-br from-purple-50/90 via-white to-indigo-50/60 shadow-md hover:shadow-lg hover:border-purple-400 transition-all cursor-pointer group flex items-center justify-between gap-4"
-            id="admin-preview-user-dashboard-card"
-          >
-            <div className="flex items-center gap-3.5">
-              <div className="w-12 h-12 rounded-2xl bg-purple-600 text-white flex items-center justify-center shrink-0 shadow-md shadow-purple-200 group-hover:scale-105 transition-transform">
-                <Eye className="w-6 h-6" />
-              </div>
-              <div>
-                <h3 className="font-display font-bold text-slate-900 text-sm group-hover:text-purple-600 transition-colors flex items-center gap-2">
-                  Pintasan Dashboard &amp; Status UID User
-                </h3>
-                <p className="text-[11px] text-slate-500 font-medium mt-0.5">
-                  Pilih akun pengguna untuk melihat statistik, saldo operasional, task &amp; status UID sama seperti user terpilih.
-                </p>
-              </div>
-            </div>
-            <div className="w-8 h-8 rounded-xl bg-purple-50 text-purple-600 flex items-center justify-center shrink-0 group-hover:translate-x-0.5 transition-transform font-bold text-xs">
-              &rarr;
-            </div>
-          </div>
-        )}
-
-        {/* Administrator Kartu Pintasan: Tabel Response Waktu Pengajuan & Transfer */}
-        <div
-          id="admin-response-time-shortcut-card"
-          onClick={() => {
-            if (onOpenResponseTimeTable) {
-              onOpenResponseTimeTable();
-            } else {
-              setIsResponseTimeModalOpen(true);
-            }
-          }}
-          className="p-5 rounded-2xl border border-teal-200 bg-gradient-to-br from-teal-50/90 via-white to-emerald-50/60 shadow-md hover:shadow-lg hover:border-teal-400 transition-all cursor-pointer group flex items-center justify-between gap-4 select-none"
-          role="button"
-          tabIndex={0}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter' || e.key === ' ') {
-              e.preventDefault();
-              if (onOpenResponseTimeTable) {
-                onOpenResponseTimeTable();
-              } else {
-                setIsResponseTimeModalOpen(true);
-              }
-            }
-          }}
-          title="Klik untuk membuka Tabel Response Waktu Pengajuan & Persetujuan (SLA)"
-        >
-          <div className="flex items-center gap-3.5">
-            <div className="w-12 h-12 rounded-2xl bg-gradient-to-br from-teal-600 to-emerald-700 text-white flex items-center justify-center shrink-0 shadow-md shadow-teal-200 group-hover:scale-105 transition-transform">
-              <Clock className="w-6 h-6 text-white" />
-            </div>
-            <div>
-              <div className="flex items-center gap-2 flex-wrap">
-                <h3 className="font-display font-bold text-slate-900 text-sm group-hover:text-teal-600 transition-colors">
-                  Tabel Response Waktu Pengajuan &amp; Transfer
-                </h3>
-                <span className="text-[9px] font-bold bg-teal-100 text-teal-800 px-2 py-0.5 rounded-full border border-teal-200 flex items-center gap-1">
-                  <TrendingUp className="w-3 h-3 text-teal-600" />
-                  SLA Timeline
-                </span>
-                <span className="text-[9px] font-medium bg-slate-100 text-slate-600 px-2 py-0.5 rounded-full border border-slate-200">
-                  {opBiasaCount} UID (OP-)
-                </span>
-              </div>
-            </div>
-          </div>
-
-          <div className="flex items-center gap-2 shrink-0">
-            <span className="hidden sm:inline-block text-xs font-semibold text-teal-700 group-hover:text-teal-900 transition-colors">
-              Buka Tabel
-            </span>
-            <div className="w-8 h-8 rounded-xl bg-teal-50 text-teal-600 flex items-center justify-center shrink-0 group-hover:translate-x-0.5 transition-transform font-bold text-xs">
-              &rarr;
-            </div>
-          </div>
-        </div>
-
-        {/* Administrator Kartu Pintasan: Penerima Sharing Nota BRImo */}
-        {onOpenSharedReceipt && (
-          <div
-            id="admin-brimo-shared-receipt-card"
-            onClick={onOpenSharedReceipt}
-            className="p-5 rounded-2xl border border-blue-200 bg-gradient-to-br from-blue-50/90 via-white to-indigo-50/60 shadow-md hover:shadow-lg hover:border-blue-400 transition-all cursor-pointer group flex items-center justify-between gap-4 select-none"
-            role="button"
-            tabIndex={0}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' || e.key === ' ') {
-                e.preventDefault();
-                onOpenSharedReceipt();
-              }
-            }}
-            title="Klik untuk membuka Form Penerima Sharing Nota BRImo"
-          >
-            <div className="flex items-center gap-3.5">
-              <div className="w-12 h-12 rounded-2xl bg-gradient-to-br from-blue-600 to-indigo-700 text-white flex items-center justify-center shrink-0 shadow-md shadow-blue-200 group-hover:scale-105 transition-transform">
-                <Share2 className="w-6 h-6 text-white" />
-              </div>
-              <div>
-                <div className="flex items-center gap-2 flex-wrap">
-                  <h3 className="font-display font-bold text-slate-900 text-sm group-hover:text-blue-600 transition-colors">
-                    Penerima Sharing Nota BRImo
-                  </h3>
-                  <span className="text-[9px] font-bold bg-blue-100 text-blue-800 px-2 py-0.5 rounded-full border border-blue-200">
-                    BRImo Share Target
-                  </span>
-                </div>
-                <p className="text-[11px] text-slate-500 font-medium mt-1">
-                  Buka form penerima dan pencocokan bukti transfer / resi yang dibagikan dari aplikasi BRImo ke pengajuan atau adjustment.
-                </p>
-              </div>
-            </div>
-
-            <div className="flex items-center gap-2 shrink-0">
-              <span className="hidden sm:inline-block text-xs font-semibold text-blue-700 group-hover:text-blue-900 transition-colors">
-                Buka Form
-              </span>
-              <div className="w-8 h-8 rounded-xl bg-blue-50 text-blue-600 flex items-center justify-center shrink-0 group-hover:translate-x-0.5 transition-transform font-bold text-xs">
-                &rarr;
-              </div>
-            </div>
-          </div>
-        )}
-
-        {/* Administrator Kartu Monitoring UID User Murni */}
-        <div 
-          id="admin-user-uid-monitoring-card"
-          className="p-4 sm:p-5 rounded-2xl border border-slate-200 bg-white shadow-sm flex flex-col justify-between"
-        >
-          <div className="flex items-center gap-3.5">
-            <div className="w-12 h-12 rounded-2xl bg-indigo-50 text-indigo-600 flex items-center justify-center shrink-0 shadow-sm">
-              <ShieldAlert className="w-6 h-6 text-indigo-600" />
-            </div>
-            <div>
-              <div className="flex items-center gap-2">
-                <h3 className="font-display font-bold text-slate-900 text-sm">
-                  Monitoring UID User Murni
-                </h3>
-                <span className={`text-[9px] font-bold px-2 py-0.5 rounded-full ${
-                  userMurniMonitoringStats.blockedCount > 0 ? 'bg-rose-100 text-rose-800' : 'bg-emerald-100 text-emerald-800'
-                }`}>
-                  {userMurniMonitoringStats.blockedCount} Dibatasi
-                </span>
-              </div>
-              <p className="text-[11px] text-slate-500 font-medium mt-1">
-                Daftar status UID yang sudah ditransfer dan belum dilaporkan sama sekali (&gt; 1 UID diblokir).
-              </p>
-            </div>
-          </div>
-
-          <div className="mt-3.5 pt-3 border-t border-slate-100 flex items-center justify-end">
-            <button
-              type="button"
-              onClick={onOpenUserUidMonitoring || (() => setIsUserUidMonitoringModalOpen(true))}
-              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-indigo-50 hover:bg-indigo-100 active:scale-95 text-indigo-700 text-xs font-bold transition-all cursor-pointer border border-indigo-200/80 shadow-2xs"
-            >
-              <span>Buka Form</span>
-              <span className="font-bold text-xs">&rarr;</span>
-            </button>
-          </div>
-        </div>
-
-        {/* Administrator Kartu Blast Notifikasi */}
-        {onOpenPushTest && (
-          <div
-            id="admin-blast-notification-card"
-            onClick={onOpenPushTest}
-            className="p-5 rounded-2xl border border-sky-200 bg-gradient-to-br from-sky-50/90 via-white to-indigo-50/50 shadow-md hover:shadow-lg hover:border-sky-400 transition-all cursor-pointer group flex items-center justify-between gap-4 select-none"
-            role="button"
-            tabIndex={0}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' || e.key === ' ') {
-                e.preventDefault();
-                onOpenPushTest();
-              }
-            }}
-            title="Klik untuk membuka Form Blast Notifikasi Pengguna"
-          >
-            <div className="flex items-center gap-3.5">
-              <div className="w-12 h-12 rounded-2xl bg-sky-600 text-white flex items-center justify-center shrink-0 shadow-md shadow-sky-200 group-hover:scale-105 transition-transform">
-                <BellRing className="w-6 h-6 animate-pulse" />
-              </div>
-              <div>
-                <div className="flex items-center gap-2 flex-wrap">
-                  <h3 className="font-display font-bold text-slate-900 text-sm group-hover:text-sky-600 transition-colors">
-                    Kartu Blast Notifikasi
-                  </h3>
-                  <span className="text-[9px] font-medium bg-emerald-50 text-emerald-700 px-2 py-0.5 rounded-full border border-emerald-200 flex items-center gap-1">
-                    <Smartphone className="w-3 h-3 text-emerald-600" />
-                    {activeSubsUsersCount} Akun Terhubung
-                  </span>
-                </div>
-                <p className="text-[11px] text-slate-500 font-medium mt-1">
-                  Kirimkan pesan blast push notifikasi ke satu, beberapa, atau seluruh user pilihan dalam sistem.
-                </p>
-              </div>
-            </div>
-
-            <div className="flex items-center gap-2 shrink-0">
-              <span className="hidden sm:inline-block text-xs font-semibold text-sky-700 group-hover:text-sky-900 transition-colors">
-                Buka Form Blast
-              </span>
-              <div className="w-8 h-8 rounded-xl bg-sky-50 text-sky-600 flex items-center justify-center shrink-0 group-hover:translate-x-0.5 transition-transform font-bold text-xs">
-                &rarr;
-              </div>
-            </div>
-          </div>
-        )}
-
-        {/* Administrator Kartu Tools Database (Backup & Switch Database) */}
-        <Suspense fallback={null}>
-          <AdminDatabaseToolsCard
+        <Suspense fallback={RoleViewFallback}>
+          <AdminDashboardCards
+            stats={adminDashboardStats!}
+            userMurniMonitoringStats={userMurniMonitoringStats}
+            requests={requests}
+            usageItems={usageItems}
+            activities={activities}
+            email={email}
             token={token}
             spreadsheetId={spreadsheetId}
             driveFolderId={driveFolderId}
-            adminEmail={email}
             onConfigUpdated={onConfigUpdated}
+            onManageUsers={onManageUsers}
+            onOpenUserDashboardPreview={onOpenUserDashboardPreview}
+            onOpenResponseTimeTable={onOpenResponseTimeTable}
+            onOpenSharedReceipt={onOpenSharedReceipt}
+            onOpenUserUidMonitoring={onOpenUserUidMonitoring}
+            onOpenPushTest={onOpenPushTest}
+            hasManualActivityHandler={Boolean(onSaveManualActivity)}
+            hasPurgeOrphanHandler={Boolean(onPurgeOrphanHistories)}
+            onOpenBbmListModal={onOpenBbmListModal}
+            onOpenBbmModal={onOpenBbmModal}
+            onOpenBackupVerification={onOpenBackupVerification}
+            onOpenNonBbmVerification={onOpenNonBbmVerification}
+            onOpenActivities={onOpenActivities}
+            onOpenResponseTimeModal={() => setIsResponseTimeModalOpen(true)}
+            onOpenUserUidMonitoringModal={() => setIsUserUidMonitoringModalOpen(true)}
+            onOpenManualActivityModal={() => setIsManualActivityModalOpen(true)}
+            onOpenReopenUidModal={() => setIsReopenUidModalOpen(true)}
+            isPurging={isPurging}
+            showPurgeConfirm={showPurgeConfirm}
+            purgeMsg={purgeMsg}
+            onSetShowPurgeConfirm={setShowPurgeConfirm}
+            onSetPurgeMsg={setPurgeMsg}
+            onHandlePurgeOrphan={handlePurgeOrphan}
+            formatIDR={formatIDR}
+            renderVehicleFuelAnalysisCard={renderVehicleFuelAnalysisCard}
           />
         </Suspense>
-
-        {/* Administrator Kartu Migrasi Kepemilikan Foto Google Drive */}
-        <Suspense fallback={null}>
-          <AdminPhotoMigrationCard
-            token={token}
-            adminEmail={email}
-          />
-        </Suspense>
-
-        {/* Administrator Kartu Manual Activity Report (Input Kegiatan Susulan) */}
-        {onSaveManualActivity && (
-          <div
-            onClick={() => setIsManualActivityModalOpen(true)}
-            className="p-5 rounded-2xl border border-indigo-200 bg-gradient-to-br from-indigo-50/90 via-white to-blue-50/60 shadow-md hover:shadow-lg hover:border-indigo-400 transition-all cursor-pointer group flex items-center justify-between gap-4"
-            id="admin-manual-activity-report-card"
-          >
-            <div className="flex items-center gap-3.5">
-              <div className="w-12 h-12 rounded-2xl bg-indigo-600 text-white flex items-center justify-center shrink-0 shadow-md shadow-indigo-200 group-hover:scale-105 transition-transform">
-                <CalendarCheck className="w-6 h-6" />
-              </div>
-              <div>
-                <div className="flex items-center gap-2 flex-wrap">
-                  <h3 className="font-display font-bold text-slate-900 text-sm group-hover:text-indigo-600 transition-colors">
-                    Manual Activity Report
-                  </h3>
-                </div>
-                <p className="text-[11px] text-slate-500 font-medium mt-0.5">
-                  Input susulan foto & log kegiatan harian untuk staf/pengguna yang berhalangan atau lupa mengambil data di lapangan.
-                </p>
-              </div>
-            </div>
-            <div className="flex items-center gap-2 shrink-0">
-              <span className="hidden sm:inline-block text-xs font-semibold text-indigo-700 group-hover:text-indigo-900 transition-colors">
-                Buka Form
-              </span>
-              <div className="w-8 h-8 rounded-xl bg-indigo-50 text-indigo-600 flex items-center justify-center shrink-0 group-hover:translate-x-0.5 transition-transform font-bold text-xs">
-                &rarr;
-              </div>
-            </div>
-          </div>
-        )}
-
-        {/* Card: Reopen UID (Mengubah status CLOSED menjadi REPORTING) */}
-        <div
-          onClick={() => setIsReopenUidModalOpen(true)}
-          className="p-5 rounded-2xl border border-amber-200 bg-gradient-to-br from-amber-50/90 via-white to-orange-50/50 shadow-md hover:shadow-lg hover:border-amber-400 transition-all cursor-pointer group flex items-center justify-between gap-4"
-          id="admin-reopen-uid-card"
-        >
-          <div className="flex items-center gap-3.5">
-            <div className="w-12 h-12 rounded-2xl bg-amber-600 text-white flex items-center justify-center shrink-0 shadow-md shadow-amber-200 group-hover:scale-105 transition-transform">
-              <RotateCcw className="w-6 h-6" />
-            </div>
-            <div>
-              <h3 className="font-display font-bold text-slate-900 text-sm group-hover:text-amber-600 transition-colors">
-                Reopen UID
-              </h3>
-              <p className="text-[11px] text-slate-500 font-medium mt-0.5">
-                Buka kembali status UID CLOSED menjadi REPORTING khusus UID Pengajuan (prefix OP-).
-              </p>
-            </div>
-          </div>
-          <div className="w-8 h-8 rounded-xl bg-amber-50 text-amber-600 flex items-center justify-center shrink-0 group-hover:translate-x-0.5 transition-transform font-bold text-xs">
-            &rarr;
-          </div>
-        </div>
-
-        {/* Card: Pembersihan Orphan Data (ItemReviewHistory) */}
-        {onPurgeOrphanHistories && (
-          <div
-            className="p-4 sm:p-5 rounded-2xl border border-rose-100 bg-white shadow-sm flex flex-col gap-3 transition-all"
-            id="admin-orphan-cleanup-card"
-          >
-            <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
-              <div>
-                <h3 className="font-display font-bold text-slate-800 text-sm flex items-center gap-2">
-                  <Trash2 className="w-4 h-4 text-rose-500 shrink-0" />
-                  <span>Pembersihan Orphan Data (ItemReviewHistory)</span>
-                </h3>
-                <p className="text-[11px] text-slate-500 font-medium mt-0.5">
-                  Hapus baris riwayat review yang tidak memiliki referensi Pengajuan/Laporan valid.
-                </p>
-              </div>
-
-              {!showPurgeConfirm && (
-                <button
-                  type="button"
-                  onClick={() => { setPurgeMsg(null); setShowPurgeConfirm(true); }}
-                  disabled={isPurging}
-                  className="py-2 px-3.5 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200/80 rounded-xl font-bold text-xs flex items-center gap-1.5 transition-all cursor-pointer disabled:opacity-50 shrink-0 shadow-sm"
-                  id="btn-admin-bersihkan-orphan-data"
-                >
-                  <Trash2 className="w-4 h-4 text-rose-600" />
-                  <span>Bersihkan Orphan Data</span>
-                </button>
-              )}
-            </div>
-
-            {/* Confirmation prompt */}
-            {showPurgeConfirm && (
-              <div className="p-3 bg-rose-50/90 border border-rose-200 rounded-xl flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2.5 animate-fade-in">
-                <div className="flex items-start gap-2">
-                  <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
-                  <span className="text-slate-700 font-medium text-xs">
-                    Konfirmasi: Yakin ingin membersihkan data <code className="font-mono text-rose-700 font-bold">ItemReviewHistory</code> orphan?
-                  </span>
-                </div>
-                <div className="flex items-center gap-2 shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => setShowPurgeConfirm(false)}
-                    disabled={isPurging}
-                    className="px-3 py-1.5 bg-white hover:bg-slate-100 border border-slate-300 text-slate-700 rounded-lg text-xs font-semibold cursor-pointer"
-                  >
-                    Batal
-                  </button>
-                  <button
-                    type="button"
-                    onClick={handlePurgeOrphan}
-                    disabled={isPurging}
-                    className="px-3 py-1.5 bg-rose-600 hover:bg-rose-700 text-white rounded-lg text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50 shadow-sm"
-                  >
-                    {isPurging ? (
-                      <>
-                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                        <span>Membersihkan...</span>
-                      </>
-                    ) : (
-                      <span>Lanjutkan</span>
-                    )}
-                  </button>
-                </div>
-              </div>
-            )}
-
-            {/* Result / notification message */}
-            {purgeMsg && (
-              <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-xl text-emerald-800 text-xs flex items-center justify-between gap-2 animate-fade-in">
-                <div className="flex items-center gap-2">
-                  <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
-                  <span className="font-medium">{purgeMsg}</span>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setPurgeMsg(null)}
-                  className="text-emerald-600 hover:text-emerald-800 text-xs font-bold px-1.5 py-0.5 rounded cursor-pointer"
-                >
-                  &times;
-                </button>
-              </div>
-            )}
-          </div>
-        )}
-
-        {/* Stats Grid */}
-        <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
-          <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm">
-            <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">TOTAL PENGGUNA</p>
-            <p className="text-2xl font-display font-bold text-slate-900 mt-1">{totalUsers} <span className="text-xs text-slate-400 font-normal">Akun</span></p>
-            <p className="text-[10px] text-slate-400 mt-1">Terdaftar dalam database</p>
-          </div>
-
-          <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm">
-            <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">STAFF &amp; MANAGER</p>
-            <div className="flex items-baseline gap-2 mt-1">
-              <span className="text-xl font-display font-bold text-indigo-600">{staffCount} <span className="text-[10px] text-slate-400">Staff</span></span>
-              <span className="text-xl font-display font-bold text-emerald-600">{managerCount} <span className="text-[10px] text-slate-400">Manager</span></span>
-            </div>
-            <p className="text-[10px] text-slate-400 mt-1">Struktur operasional</p>
-          </div>
-
-          <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm col-span-2 sm:col-span-1">
-            <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">PERANGKAT MOBILE</p>
-            <p className="text-2xl font-display font-bold text-purple-600 mt-1">{mobileBindingCount} <span className="text-xs text-slate-400 font-normal">Perangkat</span></p>
-            <p className="text-[10px] text-slate-400 mt-1">Wajib HP / Device ID terikat</p>
-          </div>
-        </div>
-
-        {/* Role Distribution Summary */}
-        <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm space-y-2.5">
-          <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">SEBARAN ROLE SISTEM</p>
-          <div className="grid grid-cols-5 gap-2 pt-2 border-t border-slate-100 text-center">
-            <div className="p-2 bg-slate-50 rounded-xl">
-              <span className="text-[9px] text-slate-400 font-bold block">STAFF</span>
-              <span className="text-sm font-bold text-indigo-600">{staffCount}</span>
-            </div>
-            <div className="p-2 bg-slate-50 rounded-xl">
-              <span className="text-[9px] text-slate-400 font-bold block">MANAGER</span>
-              <span className="text-sm font-bold text-emerald-600">{managerCount}</span>
-            </div>
-            <div className="p-2 bg-slate-50 rounded-xl">
-              <span className="text-[9px] text-slate-400 font-bold block">FINANCE</span>
-              <span className="text-sm font-bold text-red-600">{financeCount}</span>
-            </div>
-            <div className="p-2 bg-slate-50 rounded-xl">
-              <span className="text-[9px] text-slate-400 font-bold block">DIREKTUR</span>
-              <span className="text-sm font-bold text-purple-600">{direkturCount}</span>
-            </div>
-            <div className="p-2 bg-slate-50 rounded-xl">
-              <span className="text-[9px] text-slate-400 font-bold block">ADMIN</span>
-              <span className="text-sm font-bold text-blue-600">{adminCount}</span>
-            </div>
-          </div>
-        </div>
-
-        {/* Kartu BBM Duren Sawit (Administrator) */}
-        <div 
-          onClick={onOpenBbmListModal || onOpenBbmModal}
-          className="bg-gradient-to-r from-amber-500/10 via-amber-50/80 to-orange-50/80 border border-amber-200/90 rounded-2xl p-4 shadow-sm hover:border-amber-400 hover:shadow-md transition-all cursor-pointer flex items-center justify-between gap-3 group"
-          id="administrator-bbm-card"
-        >
-          <div className="flex items-center gap-3.5">
-            <div className="w-10 h-10 rounded-xl bg-amber-500 text-white flex items-center justify-center shrink-0 shadow-md shadow-amber-200/60 group-hover:scale-105 transition-transform">
-              <Fuel className="w-5 h-5" />
-            </div>
-            <div>
-              <div className="flex items-center gap-2">
-                <h4 className="font-display font-bold text-xs text-slate-800 group-hover:text-amber-900 transition-colors">
-                  Pengisian BBM Duren Sawit
-                </h4>
-                <span className="text-[9px] font-bold text-amber-800 bg-amber-100 px-2 py-0.5 rounded-md uppercase tracking-wider">
-                  Seluruh UID
-                </span>
-              </div>
-              <p className="text-[10px] text-slate-500 font-medium mt-0.5">
-                Pengisian hari ini ({todayStr}): <span className="font-bold text-slate-800">{todayBbmCount} transaksi ({formatIDR(todayBbmTotal)})</span>. Klik untuk lihat daftar &amp; filter tanggal.
-              </p>
-            </div>
-          </div>
-          <div className="w-8 h-8 rounded-xl bg-amber-100/80 text-amber-800 flex items-center justify-center shrink-0 group-hover:translate-x-0.5 transition-transform font-bold text-xs">
-            &rarr;
-          </div>
-        </div>
-
-        {/* Kartu Analisis Pemakaian BBM Kendaraan & Backup Genset (Administrator) */}
-        {renderVehicleFuelAnalysisCard('administrator-vehicle-fuel-analysis-card')}
-
-        {/* Kartu Verifikasi Pengisian BBM & Backup Genset (Khusus Administrator) */}
-        {onOpenBackupVerification && (() => {
-          const activeNonClosedReqIds = new Set(
-            requests
-              .filter(
-                r =>
-                  r.status !== RequestStatus.CLOSED &&
-                  r.status !== RequestStatus.CANCELLED
-              )
-              .map(r => r.id.trim().toUpperCase())
-          );
-          const pendingBbmCount = usageItems.filter(
-            item =>
-              item.isBBM === true &&
-              activeNonClosedReqIds.has((item.requestId || '').trim().toUpperCase()) &&
-              (String(item.bbmVerified || '').trim().toLowerCase() !== 'verified' ||
-                !String(item.noTransaksiBBM || '').trim())
-          ).length;
-          const pendingBackupCount = activities.filter(
-            act => act.isBackup === true && act.backupVerified !== true
-          ).length;
-          const totalPending = pendingBbmCount + pendingBackupCount;
-
-          return (
-            <div
-              className="bg-white border border-slate-200 rounded-2xl p-4 shadow-sm space-y-3"
-              id="administrator-backup-verification-card"
-            >
-              <div className="flex items-center gap-3.5 min-w-0">
-                <div className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 shadow-sm ${
-                  totalPending > 0
-                    ? 'bg-emerald-600 text-white'
-                    : 'bg-emerald-50 text-emerald-700 border border-emerald-200'
-                }`}>
-                  <ShieldCheck className="w-5 h-5" />
-                </div>
-                <div className="min-w-0">
-                  <h4 className="font-display font-bold text-xs text-slate-900">
-                    Verifikasi Pengisian BBM &amp; Backup Genset
-                  </h4>
-                  <p className="text-[11px] text-slate-500 mt-0.5">
-                    Tinjau dan verifikasi laporan pengisian BBM yang belum Verified serta aktivitas Backup Genset.
-                  </p>
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
-                {/* Menu 1: Verifikasi Pengisian BBM */}
-                <button
-                  type="button"
-                  onClick={() => onOpenBackupVerification('BBM')}
-                  className="w-full text-left bg-amber-50/50 hover:bg-amber-50 border border-amber-200/80 hover:border-amber-400 rounded-xl px-3.5 py-2.5 transition-all cursor-pointer flex items-center justify-between gap-2.5 group"
-                  id="administrator-bbm-verification-menu-btn"
-                >
-                  <div className="flex items-center gap-2.5 min-w-0">
-                    <div className="w-8 h-8 rounded-lg bg-amber-100 text-amber-700 flex items-center justify-center shrink-0">
-                      <Fuel className="w-4 h-4" />
-                    </div>
-                    <div className="min-w-0">
-                      <div className="font-display font-bold text-xs text-slate-900 group-hover:text-amber-900 truncate">
-                        Verifikasi Pengisian BBM
-                      </div>
-                      <span className={`inline-block mt-0.5 text-[10px] font-bold px-1.5 py-0.5 rounded tabular-nums ${
-                        pendingBbmCount > 0
-                          ? 'bg-amber-100 text-amber-800'
-                          : 'bg-emerald-100 text-emerald-800'
-                      }`}>
-                        {pendingBbmCount > 0
-                          ? `${pendingBbmCount} Belum Verified`
-                          : 'Cek Laporan BBM'}
-                      </span>
-                    </div>
-                  </div>
-                  <span className="text-amber-700 font-bold text-xs shrink-0 group-hover:translate-x-0.5 transition-transform">
-                    &rarr;
-                  </span>
-                </button>
-
-                {/* Menu 2: Verifikasi Backup Genset */}
-                <button
-                  type="button"
-                  onClick={() => onOpenBackupVerification('BACKUP')}
-                  className="w-full text-left bg-emerald-50/40 hover:bg-emerald-50 border border-emerald-200/80 hover:border-emerald-400 rounded-xl px-3.5 py-2.5 transition-all cursor-pointer flex items-center justify-between gap-2.5 group"
-                  id="administrator-backup-verification-menu-btn"
-                >
-                  <div className="flex items-center gap-2.5 min-w-0">
-                    <div className="w-8 h-8 rounded-lg bg-emerald-100 text-emerald-700 flex items-center justify-center shrink-0">
-                      <ShieldCheck className="w-4 h-4" />
-                    </div>
-                    <div className="min-w-0">
-                      <div className="font-display font-bold text-xs text-slate-900 group-hover:text-emerald-900 truncate">
-                        Verifikasi Backup Genset
-                      </div>
-                      <span className={`inline-block mt-0.5 text-[10px] font-bold px-1.5 py-0.5 rounded tabular-nums ${
-                        pendingBackupCount > 0
-                          ? 'bg-amber-100 text-amber-800'
-                          : 'bg-emerald-100 text-emerald-800'
-                      }`}>
-                        {pendingBackupCount > 0
-                          ? `${pendingBackupCount} Belum Diverifikasi`
-                          : 'Semua Terverifikasi'}
-                      </span>
-                    </div>
-                  </div>
-                  <span className="text-emerald-700 font-bold text-xs shrink-0 group-hover:translate-x-0.5 transition-transform">
-                    &rarr;
-                  </span>
-                </button>
-              </div>
-            </div>
-          );
-        })()}
-
-        {/* Kartu Percobaan Cek Nota Non-BBM AI (Eksklusif Role Administrator) */}
-        {onOpenNonBbmVerification && (() => {
-          const activeNonClosedReqIds = new Set(
-            requests
-              .filter(
-                r =>
-                  r.status !== RequestStatus.CLOSED &&
-                  r.status !== RequestStatus.CANCELLED &&
-                  r.siteId !== 'ADJUSTMENT' &&
-                  !isBbmRequestUtil(r)
-              )
-              .map(r => r.id.trim().toUpperCase())
-          );
-          const activeNonBbmItems = usageItems.filter(
-            item =>
-              !item.isBBM &&
-              !isBbmUsageItemCommon(item) &&
-              (item.buktiUrl || item.buktiFileId) &&
-              activeNonClosedReqIds.has((item.requestId || '').trim().toUpperCase())
-          );
-          let mismatchCount = 0;
-          let matchedCount = 0;
-          let uncheckedCount = 0;
-          for (const item of activeNonBbmItems) {
-            const cat = classifyNonBbmVerifiedStatus(item.bbmVerified || item.nonBbmVerified);
-            if (cat === 'UNCHECKED') uncheckedCount++;
-            else if (cat === 'MATCHED') matchedCount++;
-            else mismatchCount++;
-          }
-
-          return (
-            <div
-              onClick={onOpenNonBbmVerification}
-              className="bg-gradient-to-r from-indigo-50/90 via-white to-slate-50 border border-indigo-200/90 hover:border-indigo-400 rounded-2xl p-4 shadow-sm hover:shadow-md transition-all cursor-pointer flex items-center justify-between gap-3 group"
-              id="administrator-non-bbm-verification-card"
-            >
-              <div className="flex items-center gap-3.5 min-w-0">
-                <div className="w-10 h-10 rounded-xl bg-indigo-600 text-white flex items-center justify-center shrink-0 shadow-md shadow-indigo-200/60 group-hover:scale-105 transition-transform">
-                  <Receipt className="w-5 h-5" />
-                </div>
-                <div className="min-w-0">
-                  <div className="flex items-center gap-2 flex-wrap">
-                    <h4 className="font-display font-bold text-xs text-slate-900 group-hover:text-indigo-900 transition-colors">
-                      Verifikasi Nota Non-BBM (AI)
-                    </h4>
-                    <span className="text-[9px] font-bold text-indigo-800 bg-indigo-100 px-2 py-0.5 rounded-md uppercase tracking-wider">
-                      Khusus Administrator
-                    </span>
-                  </div>
-                  <p className="text-[10px] text-slate-500 mt-0.5">
-                    Pengecekan nominal nota tunggal &amp; campuran (cetak &amp; tulis tangan), tersimpan di kolom BBMVerified.
-                  </p>
-                  <div className="flex items-center gap-1.5 flex-wrap mt-1.5">
-                    <span className={`text-[10px] font-bold px-2 py-0.5 rounded-md tabular-nums ${
-                      mismatchCount > 0 ? 'bg-rose-100 text-rose-800' : 'bg-slate-100 text-slate-600'
-                    }`}>
-                      {mismatchCount} Selisih / Gagal
-                    </span>
-                    <span className="text-[10px] font-bold px-2 py-0.5 rounded-md bg-emerald-100 text-emerald-800 tabular-nums">
-                      {matchedCount} Sesuai
-                    </span>
-                    <span className="text-[10px] font-bold px-2 py-0.5 rounded-md bg-amber-100 text-amber-800 tabular-nums">
-                      {uncheckedCount} Belum Dicek
-                    </span>
-                  </div>
-                </div>
-              </div>
-              <div className="w-8 h-8 rounded-xl bg-indigo-100/80 text-indigo-800 flex items-center justify-center shrink-0 group-hover:translate-x-0.5 transition-transform font-bold text-xs">
-                &rarr;
-              </div>
-            </div>
-          );
-        })()}
-
-        {/* Kartu Activity User (Log Kegiatan) */}
-        {onOpenActivities && (
-          <div 
-            onClick={onOpenActivities}
-            className="bg-white border border-slate-200 rounded-2xl p-4 shadow-sm hover:border-indigo-300 transition-all cursor-pointer flex items-center justify-between"
-          >
-            <div>
-              <p className="text-[10px] font-bold text-slate-400 tracking-widest uppercase">LOG KEGIATAN OPERASIONAL</p>
-              <h4 className="font-display font-bold text-xs text-slate-800 mt-1">Lihat Activity Log Seluruh User</h4>
-              <p className="text-[10px] text-slate-400 mt-0.5">Monitoring lokasi GPS &amp; abnormal check-in kegiatan lapangan</p>
-            </div>
-            <div className="w-10 h-10 rounded-xl bg-indigo-50 text-indigo-600 flex items-center justify-center shrink-0">
-              <CalendarCheck className="w-5 h-5" />
-            </div>
-          </div>
-        )}
 
         {/* Modal Cek GPS Perangkat */}
         {isGpsModalOpen && (
@@ -4311,422 +3030,35 @@ User Agent: ${navigator.userAgent}`;
     );
   }
 
-  // Compute stats for DIREKTUR role
+  // Compute stats for DIREKTUR role (lazy-loaded role chunk)
   if (role === Role.DIREKTUR) {
-    const {
-      pendingBudgetReview,
-      pendingReportReview,
-      totalApprovalTasks,
-      pengajuanCount,
-      menungguTransferCount,
-      menungguTransferNominal,
-      prosesLaporanCount,
-      closedCount,
-      totalPengajuan,
-      totalTransferred,
-      totalClosed,
-      todayTransferredCount,
-      todayTransferredTotal,
-      todayAllActivitiesCount
-    } = direkturDashboardStats!;
+    const direkturOpBiasaCount = requests.reduce(
+      (acc, r) => (r.id && r.id.startsWith('OP-') && !r.id.startsWith('OPT-') ? acc + 1 : acc),
+      0
+    );
 
     return (
       <div className="space-y-4">
-        {/* DIREKTUR TAB SWITCHER */}
-        <div className="bg-slate-100 p-1.5 rounded-2xl flex items-center gap-1.5 border border-slate-200/80 shadow-xs">
-          <button
-            type="button"
-            onClick={() => {
-              updateDirekturTab('APPROVAL');
-              if (onSelectFilter && (activeFilter === 'DIREKTUR_APPROVAL' || activeFilter === 'DIREKTUR_RECONCILIATION')) {
-                onSelectFilter('ALL');
-              }
-            }}
-            className={`flex-1 py-2.5 px-3 rounded-xl font-display font-black text-xs transition-all cursor-pointer flex items-center justify-center gap-2 ${
-              direkturGroupTab === 'APPROVAL'
-                ? 'bg-purple-600 text-white shadow-md'
-                : 'text-slate-600 hover:text-slate-900 hover:bg-slate-200/60'
-            }`}
-          >
-            <ClipboardCheck className="w-4 h-4" />
-            <span>APPROVAL</span>
-            {totalApprovalTasks > 0 && (
-              <span className={`px-2 py-0.5 text-[10px] rounded-full font-bold ${
-                direkturGroupTab === 'APPROVAL' ? 'bg-purple-800 text-purple-100' : 'bg-purple-600 text-white'
-              }`}>
-                {totalApprovalTasks}
-              </span>
-            )}
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              updateDirekturTab('MONITORING');
-              if (onSelectFilter && (activeFilter === 'DIREKTUR_APPROVAL' || activeFilter === 'DIREKTUR_RECONCILIATION')) {
-                onSelectFilter('ALL');
-              }
-            }}
-            className={`flex-1 py-2.5 px-3 rounded-xl font-display font-black text-xs transition-all cursor-pointer flex items-center justify-center gap-2 ${
-              direkturGroupTab === 'MONITORING'
-                ? 'bg-indigo-600 text-white shadow-md'
-                : 'text-slate-600 hover:text-slate-900 hover:bg-slate-200/60'
-            }`}
-          >
-            <ShieldCheck className="w-4 h-4" />
-            <span>MONITORING</span>
-          </button>
-        </div>
-
-        {/* KELOMPOK APPROVAL TAB CONTENT */}
-        {direkturGroupTab === 'APPROVAL' && (
-          <div className="space-y-4">
-            {/* Urgent Task Card untuk Direktur */}
-            {totalApprovalTasks > 0 ? (
-              <div className="bg-purple-50 border border-purple-200 rounded-2xl p-4 flex items-start gap-3.5 shadow-sm">
-                <div className="w-10 h-10 rounded-xl bg-purple-100 flex items-center justify-center text-purple-700 shrink-0">
-                  <ClipboardCheck className="w-5.5 h-5.5" />
-                </div>
-                <div>
-                  <h3 className="font-display font-bold text-purple-900 text-xs tracking-wide uppercase">TUGAS PERSETUJUAN DIREKTUR ({totalApprovalTasks})</h3>
-                  <p className="text-xs text-purple-700 font-medium mt-0.5">
-                    Ada {pendingBudgetReview} pengajuan anggaran baru dan {pendingReportReview} laporan operasional yang membutuhkan tinjauan Anda.
-                  </p>
-                </div>
-              </div>
-            ) : (
-              <div className="bg-emerald-50 border border-emerald-100 rounded-2xl p-4 flex items-start gap-3.5 shadow-sm">
-                <div className="w-10 h-10 rounded-xl bg-emerald-100 flex items-center justify-center text-emerald-700 shrink-0">
-                  <CheckCircle2 className="w-5.5 h-5.5" />
-                </div>
-                <div>
-                  <h3 className="font-display font-bold text-emerald-900 text-xs tracking-wide uppercase">SEMUA TINJAUAN DIREKTUR BERES</h3>
-                  <p className="text-xs text-emerald-700 font-medium mt-0.5">
-                    Tidak ada tugas persetujuan anggaran atau review laporan bawahan langsung yang tertunda.
-                  </p>
-                </div>
-              </div>
-            )}
-
-            {/* 2 Kartu Akses Approval & Review Direktur */}
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-              <div 
-                onClick={() => handleCardClick('DIREKTUR_APPROVAL')}
-                className={`p-4.5 rounded-2xl border shadow-sm transition-all cursor-pointer hover:border-purple-300 hover:shadow-md flex flex-col justify-between min-h-[130px] ${
-                  activeFilter === 'DIREKTUR_APPROVAL' ? 'border-purple-500 bg-purple-50/30 ring-2 ring-purple-500/20' : 'bg-white border-slate-200'
-                }`}
-              >
-                <div>
-                  <p className="text-[10px] font-bold text-purple-600 uppercase tracking-widest flex items-center gap-1">
-                    <span>ALUR PERSETUJUAN DIREKTUR</span>
-                  </p>
-                  <h4 className="font-display font-black text-slate-800 text-xs mt-1">Approval Pengajuan Anggaran</h4>
-                </div>
-                <div>
-                  <div className="flex items-end justify-between mt-2">
-                    <span className="text-2xl font-display font-bold text-slate-900">{pendingBudgetReview} <span className="text-xs text-slate-400 font-normal">UID</span></span>
-                    <span className="text-[9px] font-bold text-amber-700 bg-amber-50 px-2 py-0.5 rounded-md uppercase tracking-wider border border-amber-200/60">Persetujuan (Aksi)</span>
-                  </div>
-                  <p className="text-[9px] text-slate-400 mt-1 font-medium">Pengajuan anggaran dari bawahan hirarki Direktur</p>
-                </div>
-              </div>
-
-              <div 
-                onClick={() => handleCardClick('DIREKTUR_RECONCILIATION')}
-                className={`p-4.5 rounded-2xl border shadow-sm transition-all cursor-pointer hover:border-purple-300 hover:shadow-md flex flex-col justify-between min-h-[130px] ${
-                  activeFilter === 'DIREKTUR_RECONCILIATION' ? 'border-purple-500 bg-purple-50/30 ring-2 ring-purple-500/20' : 'bg-white border-slate-200'
-                }`}
-              >
-                <div>
-                  <p className="text-[10px] font-bold text-purple-600 uppercase tracking-widest flex items-center gap-1">
-                    <span>ALUR REKONSILIASI DIREKTUR</span>
-                  </p>
-                  <h4 className="font-display font-black text-slate-800 text-xs mt-1">Review Penggunaan Anggaran</h4>
-                </div>
-                <div>
-                  <div className="flex items-end justify-between mt-2">
-                    <span className="text-2xl font-display font-bold text-slate-900">{pendingReportReview} <span className="text-xs text-slate-400 font-normal">UID</span></span>
-                    <span className="text-[9px] font-bold text-purple-700 bg-purple-50 px-2 py-0.5 rounded-md uppercase tracking-wider border border-purple-200/60">Review Laporan (Aksi)</span>
-                  </div>
-                  <p className="text-[9px] text-slate-400 mt-1 font-medium">Laporan nota & dana talangan dari bawahan hirarki Direktur</p>
-                </div>
-              </div>
-            </div>
-          </div>
-        )}
-
-        {/* KELOMPOK MONITORING TAB CONTENT */}
-        {direkturGroupTab === 'MONITORING' && (
-          <div className="space-y-4">
-            {/* Banner Direktur */}
-            <div className="bg-gradient-to-r from-purple-900 via-indigo-900 to-slate-900 text-white p-5 rounded-2xl shadow-lg border border-purple-800/50">
-              <div className="flex items-center justify-between">
-                <div>
-                  <span className="text-[10px] font-bold tracking-widest text-purple-300 uppercase bg-purple-950/80 px-2.5 py-1 rounded-lg border border-purple-700/50">
-                    Ringkasan Eksekutif Direktur
-                  </span>
-                  <h2 className="text-base font-display font-bold mt-2 text-white">Monitoring Operasional Anggaran</h2>
-                  <p className="text-[11px] text-purple-200 mt-0.5">
-                    Tinjauan & review status UID pengajuan anggaran seluruh operasional perusahaan.
-                  </p>
-                </div>
-                <div className="hidden sm:flex w-11 h-11 rounded-2xl bg-purple-500/20 border border-purple-400/30 items-center justify-center shrink-0">
-                  <ShieldCheck className="w-6 h-6 text-purple-300" />
-                </div>
-              </div>
-            </div>
-
-            {/* 4 Core Cards Grid */}
-            <div className="grid grid-cols-2 gap-3.5">
-              {/* Card 1: PENGAJUAN */}
-              <div
-                onClick={() => handleCardClick('PENDING')}
-                className={`p-4 rounded-2xl border shadow-sm transition-all cursor-pointer hover:border-purple-300 hover:shadow-md ${
-                  activeFilter === 'PENDING' ? 'border-purple-500 bg-purple-50/30 ring-2 ring-purple-500/20' : 'bg-white border-slate-200'
-                }`}
-              >
-                <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">PENGAJUAN</p>
-                <div className="flex items-end justify-between mt-2">
-                  <span className="text-2xl sm:text-3xl font-display font-bold text-slate-900">{pengajuanCount} <span className="text-xs text-slate-400 font-normal">UID</span></span>
-                  <span className="text-[9px] font-bold text-amber-700 bg-amber-50 px-2 py-0.5 rounded-md uppercase tracking-wider border border-amber-200/60">Tinjauan</span>
-                </div>
-                <p className="text-[10px] text-slate-400 mt-2 font-medium">Menunggu persetujuan Manager</p>
-              </div>
-
-              {/* Card 2: MENUNGGU TRANSFER */}
-              <div
-                onClick={() => handleCardClick('APPROVED')}
-                className={`p-4 rounded-2xl border shadow-sm transition-all cursor-pointer hover:border-purple-300 hover:shadow-md ${
-                  activeFilter === 'APPROVED' ? 'border-purple-500 bg-purple-50/30 ring-2 ring-purple-500/20' : 'bg-white border-slate-200'
-                }`}
-              >
-                <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">MENUNGGU TRANSFER</p>
-                <div className="flex items-end justify-between mt-2">
-                  <span className="text-2xl sm:text-3xl font-display font-bold text-slate-900">{menungguTransferCount} <span className="text-xs text-slate-400 font-normal">UID</span></span>
-                  <span className="text-[9px] font-bold text-blue-700 bg-blue-50 px-2 py-0.5 rounded-md uppercase tracking-wider border border-blue-200/60">Transfer</span>
-                </div>
-                <div className="mt-2 pt-2 border-t border-slate-100/80 flex items-center justify-between">
-                  <span className="text-[10px] text-slate-400 font-medium">Total Nominal:</span>
-                  <span className="text-xs font-bold text-slate-800 font-mono">
-                    Rp {menungguTransferNominal.toLocaleString('id-ID')}
-                  </span>
-                </div>
-                <p className="text-[10px] text-slate-400 mt-1 font-medium">Disetujui, antrean pencairan Finance</p>
-              </div>
-
-              {/* Card 3: PROSES LAPORAN */}
-              <div
-                onClick={() => handleCardClick('REPORTING')}
-                className={`p-4 rounded-2xl border shadow-sm transition-all cursor-pointer hover:border-purple-300 hover:shadow-md ${
-                  activeFilter === 'REPORTING' ? 'border-purple-500 bg-purple-50/30 ring-2 ring-purple-500/20' : 'bg-white border-slate-200'
-                }`}
-              >
-                <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">PROSES LAPORAN</p>
-                <div className="flex items-end justify-between mt-2">
-                  <span className="text-2xl sm:text-3xl font-display font-bold text-slate-900">{prosesLaporanCount} <span className="text-xs text-slate-400 font-normal">UID</span></span>
-                  <span className="text-[9px] font-bold text-purple-700 bg-purple-50 px-2 py-0.5 rounded-md uppercase tracking-wider border border-purple-200/60">Penggunaan</span>
-                </div>
-                <p className="text-[10px] text-slate-400 mt-2 font-medium">Pengisian & verifikasi laporan</p>
-              </div>
-
-              {/* Card 4: CLOSED */}
-              <div
-                onClick={() => handleCardClick('CLOSED')}
-                className={`p-4 rounded-2xl border shadow-sm transition-all cursor-pointer hover:border-purple-300 hover:shadow-md ${
-                  activeFilter === 'CLOSED' ? 'border-purple-500 bg-purple-50/30 ring-2 ring-purple-500/20' : 'bg-white border-slate-200'
-                }`}
-              >
-                <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">CLOSED</p>
-                <div className="flex items-end justify-between mt-2">
-                  <span className="text-2xl sm:text-3xl font-display font-bold text-slate-900">{closedCount} <span className="text-xs text-slate-400 font-normal">UID</span></span>
-                  <span className="text-[9px] font-bold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded-md uppercase tracking-wider border border-emerald-200/60">Selesai</span>
-                </div>
-                <p className="text-[10px] text-slate-400 mt-2 font-medium">Laporan lengkap & ter-closing</p>
-              </div>
-            </div>
-
-            {/* Kartu DAFTAR TRANSFER - DIREKTUR MONITORING */}
-            {onOpenTransferList && (
-              <div 
-                onClick={onOpenTransferList}
-                id="direktur-transfer-list-card"
-                className={`p-5 rounded-2xl border shadow-sm transition-all cursor-pointer hover:border-purple-300 hover:shadow-md group ${
-                  activeFilter === 'TRANSFER_LIST' ? 'border-purple-500 bg-purple-50/30 ring-2 ring-purple-500/20' : 'bg-white border-slate-200'
-                }`}
-              >
-                <div className="flex items-start justify-between">
-                  <div>
-                    <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">DAFTAR TRANSFER</p>
-                    <h4 className="font-display font-black text-slate-800 text-xs mt-1 group-hover:text-purple-700 transition-colors">List Transfer UID</h4>
-                  </div>
-                  <span className="text-[9px] font-bold text-purple-700 bg-purple-100 px-2 py-0.5 rounded-md uppercase tracking-wider">
-                    Eksekutif
-                  </span>
-                </div>
-
-                <div className="flex items-end justify-between mt-3">
-                  <div>
-                    <span className="text-3xl font-display font-bold text-slate-900 block">
-                      {todayTransferredCount} <span className="text-xs text-slate-400 font-normal">UID Hari Ini</span>
-                    </span>
-                    <p className="text-[11px] font-bold text-purple-700 mt-0.5">
-                      Total: {formatIDR(todayTransferredTotal)}
-                    </p>
-                  </div>
-                </div>
-
-                <p className="text-[10px] text-slate-400 mt-2.5 font-medium border-t border-slate-100 pt-2">
-                  Lihat daftar pengajuan UID yang telah ditransfer dana oleh Finance beserta rincian bukti transfer.
-                </p>
-              </div>
-            )}
-
-            {/* Kartu Activity User - DIREKTUR */}
-            <div 
-              onClick={onOpenActivities}
-              className="bg-white border border-purple-200/80 rounded-2xl p-5 shadow-sm hover:border-purple-400 hover:shadow-md transition-all cursor-pointer flex items-center justify-between bg-gradient-to-r from-purple-50/40 via-white to-indigo-50/30"
-              id="direktur-activity-card"
-            >
-              <div>
-                <div className="flex items-center gap-1.5">
-                  <p className="text-[10px] font-bold text-purple-700 tracking-widest uppercase">ACTIVITY USER (SEMUA USER)</p>
-                  <span className="text-[9px] font-bold text-purple-700 bg-purple-100 px-2 py-0.5 rounded-md uppercase tracking-wider">
-                    Eksekutif
-                  </span>
-                </div>
-                <div className="flex items-baseline gap-1 mt-2">
-                  <span className="text-3xl font-display font-bold text-slate-900">{todayAllActivitiesCount}</span>
-                  <span className="text-xs text-slate-500 font-medium">Log Kegiatan Hari Ini</span>
-                </div>
-                <p className="text-[9px] text-slate-400 mt-1 font-medium">Klik untuk melihat log kegiatan seluruh user (Filter Divisi, User &amp; Tanggal)</p>
-              </div>
-              <div className="w-12 h-12 rounded-xl bg-purple-100 text-purple-700 flex items-center justify-center shrink-0 shadow-sm">
-                <CalendarCheck className="w-6 h-6" />
-              </div>
-            </div>
-
-            {/* Card: Monitoring UID User Murni - DIREKTUR */}
-            <div 
-              onClick={onOpenUserUidMonitoring || (() => setIsUserUidMonitoringModalOpen(true))}
-              id="direktur-user-uid-monitoring-card"
-              className="bg-white border border-purple-200/80 rounded-2xl p-5 shadow-sm hover:border-purple-400 hover:shadow-md transition-all cursor-pointer flex items-center justify-between bg-gradient-to-r from-purple-50/40 via-white to-indigo-50/30"
-            >
-              <div>
-                <div className="flex items-center gap-1.5">
-                  <p className="text-[10px] font-bold text-purple-700 tracking-widest uppercase">MONITORING OPERASIONAL USER</p>
-                  <span className={`text-[9px] font-bold px-2 py-0.5 rounded-md uppercase tracking-wider ${
-                    userMurniMonitoringStats.blockedCount > 0
-                      ? 'bg-rose-50 text-rose-700 border border-rose-200'
-                      : 'bg-emerald-50 text-emerald-700 border border-emerald-200'
-                  }`}>
-                    {userMurniMonitoringStats.blockedCount > 0 ? `${userMurniMonitoringStats.blockedCount} Dibatasi` : 'Normal'}
-                  </span>
-                </div>
-                <div className="flex items-baseline gap-1 mt-1">
-                  <span className="text-2xl font-display font-bold text-slate-900">{userMurniMonitoringStats.totalUnreportedCount}</span>
-                  <span className="text-xs text-slate-500 font-medium">UID Belum Dilaporkan</span>
-                </div>
-                <p className="text-[10px] text-rose-600 font-medium mt-0.5">
-                  {userMurniMonitoringStats.blockedCount} User Murni memiliki &gt; 1 UID belum dilaporkan (pengajuan diblokir)
-                </p>
-              </div>
-              <div className="w-12 h-12 rounded-xl bg-purple-100 text-purple-700 flex items-center justify-center shrink-0 shadow-sm">
-                <ShieldAlert className="w-6 h-6" />
-              </div>
-            </div>
-
-            {/* Kartu Pintasan: Tabel Response Waktu Pengajuan & Transfer - DIREKTUR MONITORING */}
-            {(() => {
-              const direkturOpBiasaCount = requests.reduce(
-                (acc, r) => (r.id && r.id.startsWith('OP-') && !r.id.startsWith('OPT-') ? acc + 1 : acc),
-                0
-              );
-              return (
-                <div
-                  id="direktur-response-time-shortcut-card"
-                  onClick={() => {
-                    if (onOpenResponseTimeTable) {
-                      onOpenResponseTimeTable();
-                    } else {
-                      setIsResponseTimeModalOpen(true);
-                    }
-                  }}
-                  className="p-5 rounded-2xl border border-teal-200 bg-gradient-to-br from-teal-50/90 via-white to-emerald-50/60 shadow-md hover:shadow-lg hover:border-teal-400 transition-all cursor-pointer group flex items-center justify-between gap-4 select-none"
-                  role="button"
-                  tabIndex={0}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' || e.key === ' ') {
-                      e.preventDefault();
-                      if (onOpenResponseTimeTable) {
-                        onOpenResponseTimeTable();
-                      } else {
-                        setIsResponseTimeModalOpen(true);
-                      }
-                    }
-                  }}
-                  title="Klik untuk membuka Tabel Response Waktu Pengajuan & Transfer (SLA)"
-                >
-                  <div className="flex items-center gap-3.5">
-                    <div className="w-12 h-12 rounded-2xl bg-gradient-to-br from-teal-600 to-emerald-700 text-white flex items-center justify-center shrink-0 shadow-md shadow-teal-200 group-hover:scale-105 transition-transform">
-                      <Clock className="w-6 h-6 text-white" />
-                    </div>
-                    <div>
-                      <div className="flex items-center gap-2 flex-wrap">
-                        <h3 className="font-display font-bold text-slate-900 text-sm group-hover:text-teal-600 transition-colors">
-                          Tabel Response Waktu Pengajuan &amp; Transfer
-                        </h3>
-                        <span className="text-[9px] font-bold bg-teal-100 text-teal-800 px-2 py-0.5 rounded-full border border-teal-200 flex items-center gap-1">
-                          <TrendingUp className="w-3 h-3 text-teal-600" />
-                          SLA Timeline
-                        </span>
-                        <span className="text-[9px] font-medium bg-slate-100 text-slate-600 px-2 py-0.5 rounded-full border border-slate-200">
-                          {direkturOpBiasaCount} UID (OP-)
-                        </span>
-                      </div>
-                    </div>
-                  </div>
-
-                  <div className="flex items-center gap-2 shrink-0">
-                    <span className="hidden sm:inline-block text-xs font-semibold text-teal-700 group-hover:text-teal-900 transition-colors">
-                      Buka Tabel
-                    </span>
-                    <div className="w-8 h-8 rounded-xl bg-teal-50 text-teal-600 flex items-center justify-center shrink-0 group-hover:translate-x-0.5 transition-transform font-bold text-xs">
-                      &rarr;
-                    </div>
-                  </div>
-                </div>
-              );
-            })()}
-
-            {/* Kartu Analisis Pemakaian BBM Kendaraan & Backup Genset - DIREKTUR MONITORING */}
-            {renderVehicleFuelAnalysisCard('direktur-vehicle-fuel-analysis-card')}
-
-            {/* Total Financial Summary Card */}
-            <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm space-y-3">
-              <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">IKHTISAR REKONSILIASI KEUANGAN</p>
-              <div className="grid grid-cols-2 gap-4 pt-2 border-t border-slate-100">
-                <div>
-                  <span className="text-[9px] text-slate-400 block font-semibold uppercase tracking-wider">Total Pengajuan</span>
-                  <span className="text-base font-extrabold font-display text-slate-800 mt-0.5 block">{formatIDR(totalPengajuan)}</span>
-                </div>
-                <div>
-                  <span className="text-[9px] text-slate-400 block font-semibold uppercase tracking-wider">Total Dana Ditransfer</span>
-                  <span className="text-base font-extrabold font-display text-indigo-600 mt-0.5 block">{formatIDR(totalTransferred)}</span>
-                </div>
-                <div className="col-span-2 grid grid-cols-2 gap-4 pt-3 border-t border-slate-100">
-                  <div>
-                    <span className="text-[9px] text-slate-400 block font-semibold uppercase tracking-wider">Total Closing Terverifikasi</span>
-                    <span className="text-base font-extrabold font-display text-emerald-600 mt-0.5 block">{formatIDR(totalClosed)}</span>
-                  </div>
-                  <div>
-                    <span className="text-[9px] text-slate-400 block font-semibold uppercase tracking-wider">Selisih Belum Closing</span>
-                    <span className="text-base font-extrabold font-display text-amber-600 mt-0.5 block">{formatIDR(totalTransferred - totalClosed)}</span>
-                  </div>
-                </div>
-              </div>
-            </div>
-          </div>
-        )}
+        <Suspense fallback={RoleViewFallback}>
+          <DirekturDashboardView
+            stats={direkturDashboardStats!}
+            userMurniMonitoringStats={userMurniMonitoringStats}
+            opBiasaCount={direkturOpBiasaCount}
+            direkturGroupTab={direkturGroupTab}
+            updateDirekturTab={updateDirekturTab}
+            activeFilter={activeFilter}
+            handleCardClick={handleCardClick}
+            onSelectFilter={onSelectFilter}
+            onOpenTransferList={onOpenTransferList}
+            onOpenActivities={onOpenActivities}
+            onOpenUserUidMonitoring={onOpenUserUidMonitoring}
+            onOpenResponseTimeTable={onOpenResponseTimeTable}
+            onOpenUserUidMonitoringModal={() => setIsUserUidMonitoringModalOpen(true)}
+            onOpenResponseTimeModal={() => setIsResponseTimeModalOpen(true)}
+            formatIDR={formatIDR}
+            renderVehicleFuelAnalysisCard={renderVehicleFuelAnalysisCard}
+          />
+        </Suspense>
 
         {/* Modal Monitoring UID User Murni (Direktur) */}
         {isUserUidMonitoringModalOpen && (
