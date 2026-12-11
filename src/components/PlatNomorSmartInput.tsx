@@ -9,7 +9,9 @@ import { UserActivity } from '../types';
 import {
   buildKnownPlatIndex,
   evaluatePlatNomorInput,
+  getRecommendedHistoryPlats,
   isStandardPlatNomor,
+  isValidIndonesianPlatNomor,
   KnownPlatRecord,
   NormalizedVehicleType,
   normalizeVehicleType,
@@ -37,6 +39,10 @@ export interface PlatNomorSmartInputProps {
   placeholder?: string;
   showFormatHint?: boolean;
   shortFormatWarning?: boolean;
+  /** Mode validasi: 'standard' (default untuk form lama) atau 'indonesian-flexible' (1-2 huruf + 1-4 angka + 1-3 huruf) */
+  validationMode?: 'standard' | 'indonesian-flexible';
+  /** Menampilkan pilihan plat nomor dari riwayat Activity (termasuk saat kosong atau baru 1-3 karakter) */
+  showHistoryPicker?: boolean;
   onClearParentError?: () => void;
 }
 
@@ -82,6 +88,8 @@ export const PlatNomorSmartInput: React.FC<PlatNomorSmartInputProps> = ({
   placeholder,
   showFormatHint = true,
   shortFormatWarning = false,
+  validationMode = 'standard',
+  showHistoryPicker = false,
   onClearParentError
 }) => {
   const inputRef = useRef<HTMLInputElement | null>(null);
@@ -90,6 +98,7 @@ export const PlatNomorSmartInput: React.FC<PlatNomorSmartInputProps> = ({
 
   const [autoFillNotice, setAutoFillNotice] = useState<AutoFillNoticeState | null>(null);
 
+  const isFlexibleMode = validationMode === 'indonesian-flexible';
   const normalizedSelectedVehicle = normalizeVehicleType(selectedVehicleType);
   const displayExpectedVehicle = expectedVehicleLabel || normalizedSelectedVehicle;
   const safeValue = typeof value === 'string' ? value : String(value ?? '');
@@ -97,12 +106,12 @@ export const PlatNomorSmartInput: React.FC<PlatNomorSmartInputProps> = ({
   const knownPlats = useMemo(() => {
     try {
       const safeActivities = Array.isArray(activities) ? activities : [];
-      return buildKnownPlatIndex(safeActivities, currentUserEmail);
+      return buildKnownPlatIndex(safeActivities, currentUserEmail, isFlexibleMode);
     } catch (err) {
       console.warn('[PlatNomorSmartInput] Failed to build known plat index:', err);
       return [] as KnownPlatRecord[];
     }
-  }, [activities, currentUserEmail]);
+  }, [activities, currentUserEmail, isFlexibleMode]);
 
   const cleanedValue = sanitizePlatNomor(safeValue);
 
@@ -139,9 +148,22 @@ export const PlatNomorSmartInput: React.FC<PlatNomorSmartInputProps> = ({
     }
   }, [cleanedValue, knownPlats, selectedVehicleType]);
 
-  const isFormatInvalid = cleanedValue.length > 0 && !isStandardPlatNomor(cleanedValue);
-  const isFormatValid = cleanedValue.length > 0 && isStandardPlatNomor(cleanedValue);
+  const isCurrentFormatValid = isFlexibleMode
+    ? isValidIndonesianPlatNomor(cleanedValue)
+    : isStandardPlatNomor(cleanedValue);
+  const isFormatInvalid = cleanedValue.length > 0 && !isCurrentFormatValid;
+  const isFormatValid = cleanedValue.length > 0 && isCurrentFormatValid;
+  const isDigitsOnlyValue = cleanedValue.length > 0 && /^\d+$/.test(cleanedValue);
   const hasVehicleMismatch = Boolean(matchResult.vehicleMismatchRecord);
+
+  const quickHistoryPlats = useMemo(() => {
+    if (!showHistoryPicker || knownPlats.length === 0) return [] as KnownPlatRecord[];
+    try {
+      return getRecommendedHistoryPlats(knownPlats, selectedVehicleType, cleanedValue, 6);
+    } catch {
+      return [] as KnownPlatRecord[];
+    }
+  }, [showHistoryPicker, knownPlats, selectedVehicleType, cleanedValue]);
 
   const handleInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const rawVal = e?.target?.value ?? '';
@@ -247,8 +269,20 @@ export const PlatNomorSmartInput: React.FC<PlatNomorSmartInputProps> = ({
         }}
         disabled={disabled}
         required={required}
-        pattern={required ? '[A-Z0-9]+' : '[A-Z0-9]*'}
-        title="Format baku: ANNNNAA atau ANNNNAAA (A = huruf, N = angka) tanpa spasi atau simbol"
+        pattern={
+          isFlexibleMode
+            ? required
+              ? '[A-Z]{1,2}[0-9]{1,4}[A-Z]{1,3}'
+              : '([A-Z]{1,2}[0-9]{1,4}[A-Z]{1,3})?'
+            : required
+              ? '[A-Z0-9]+'
+              : '[A-Z0-9]*'
+        }
+        title={
+          isFlexibleMode
+            ? 'Format plat Indonesia: 1-2 huruf depan + 1-4 angka + 1-3 huruf belakang tanpa spasi (contoh: B1234XYZ, B123XY, AB1234CD)'
+            : 'Format baku: ANNNNAA atau ANNNNAAA (A = huruf, N = angka) tanpa spasi atau simbol'
+        }
         autoCapitalize="characters"
         autoCorrect="off"
         spellCheck={false}
@@ -451,11 +485,69 @@ export const PlatNomorSmartInput: React.FC<PlatNomorSmartInputProps> = ({
         </div>
       )}
 
-      {/* 6. Peringatan / Konfirmasi Format Baku (Advisory Only — Tidak Pernah Mengunci Input) */}
+      {/* 5b. Pilihan Cepat dari Daftar Riwayat Activity (khusus mode showHistoryPicker) */}
+      {!disabled &&
+        showHistoryPicker &&
+        !autoFillNotice &&
+        !matchResult.exactMatchedRecord &&
+        matchResult.exactMatches.length === 0 &&
+        matchResult.nearMatches.length === 0 &&
+        matchResult.crossVehicleDigitMatches.length === 0 &&
+        quickHistoryPlats.length > 0 && (
+          <div className="mt-1.5 text-[10px] bg-slate-50 border border-slate-200 text-slate-700 rounded-lg px-2.5 py-2 space-y-1.5">
+            <div className="flex items-start gap-1.5 font-semibold text-slate-600">
+              <Sparkles className="w-3.5 h-3.5 text-indigo-500 shrink-0 mt-0.5" />
+              <span>
+                {cleanedValue
+                  ? `Pilihan dari riwayat Activity yang cocok dengan "${cleanedValue}" (klik untuk mengisi):`
+                  : 'Pilihan plat nomor dari riwayat Activity (klik untuk mengisi):'}
+              </span>
+            </div>
+            <div className="flex flex-wrap gap-1.5 pl-5">
+              {quickHistoryPlats.map((rec) => (
+                <button
+                  key={rec.plat}
+                  type="button"
+                  onClick={() => handleApplySuggestion(rec, false)}
+                  className="inline-flex items-center gap-1.5 px-2 py-1 rounded-md bg-white border border-slate-200 hover:border-indigo-400 hover:bg-indigo-50/70 text-slate-800 text-[10px] font-bold transition-colors cursor-pointer"
+                >
+                  <span className="font-mono">{rec.plat}</span>
+                  <VehicleBadge vehicleType={rec.vehicleType} />
+                  {rec.userCount > 0 && (
+                    <span className="text-[9px] font-semibold text-emerald-700">Riwayat Anda</span>
+                  )}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+
+      {/* 6. Peringatan / Konfirmasi Format Plat Nomor */}
       {isFormatInvalid && (
-        <div className="mt-1.5 text-[10px] font-semibold text-amber-800 bg-amber-50/90 border border-amber-300 rounded-lg px-2.5 py-1.5 flex items-start gap-1.5">
-          <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0 mt-0.5" />
-          {shortFormatWarning ? (
+        <div
+          className={`mt-1.5 text-[10px] font-semibold rounded-lg px-2.5 py-1.5 flex items-start gap-1.5 border ${
+            isFlexibleMode
+              ? 'text-rose-800 bg-rose-50/90 border-rose-300'
+              : 'text-amber-800 bg-amber-50/90 border-amber-300'
+          }`}
+        >
+          <AlertTriangle
+            className={`w-3.5 h-3.5 shrink-0 mt-0.5 ${isFlexibleMode ? 'text-rose-600' : 'text-amber-600'}`}
+          />
+          {isFlexibleMode ? (
+            isDigitsOnlyValue ? (
+              <span>
+                <strong>Tidak boleh hanya angka:</strong> Lengkapi plat nomor sesuai format plat Indonesia (1–2 huruf depan + 1–4 angka + 1–3 huruf belakang, contoh:{' '}
+                <span className="font-mono font-bold">B1234XYZ</span> / <span className="font-mono font-bold">AB123CD</span>) atau pilih dari daftar riwayat.
+              </span>
+            ) : (
+              <span>
+                <strong>Format plat nomor belum valid:</strong> Wajib menggunakan format plat Indonesia (1–2 huruf depan + 1–4 angka + 1–3 huruf belakang tanpa spasi, contoh:{' '}
+                <span className="font-mono font-bold">B1234XYZ</span>, <span className="font-mono font-bold">B123XY</span>, atau{' '}
+                <span className="font-mono font-bold">AB1234CD</span>).
+              </span>
+            )
+          ) : shortFormatWarning ? (
             <span>
               <strong>Peringatan:</strong> Format plat nomor belum sesuai format baku. Mohon sesuaikan dengan format baku.
             </span>
@@ -473,7 +565,11 @@ export const PlatNomorSmartInput: React.FC<PlatNomorSmartInputProps> = ({
       {isFormatValid && !hasVehicleMismatch && (
         <div className="mt-1 text-[10px] font-semibold text-emerald-700 bg-emerald-50/80 border border-emerald-200/70 rounded-lg px-2.5 py-1 flex items-center flex-wrap gap-1.5">
           <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
-          <span>Format plat nomor sudah sesuai format baku.</span>
+          <span>
+            {isFlexibleMode
+              ? 'Format plat nomor Indonesia sudah sesuai.'
+              : 'Format plat nomor sudah sesuai format baku.'}
+          </span>
           {matchResult.exactMatchedRecord?.vehicleType && (
             <span className="inline-flex items-center gap-1 text-slate-600 font-medium">
               <span>• Tercatat:</span>

@@ -21,7 +21,7 @@ import { detectFakeGps, recordGpsFixSample, PreviousActivityReference } from '..
 import { isMobileDevice } from '../lib/deviceUtils';
 import { validateCapturedActivityPhoto, ActivityPhotoCaptureSource } from '../lib/activityPhotoValidator';
 import { formatDivisiSubDivisi } from '../lib/googleApi';
-import { sanitizePlatNomor } from '../lib/platNomorUtils';
+import { isValidIndonesianPlatNomor, sanitizePlatNomor } from '../lib/platNomorUtils';
 import { PlatNomorSmartInput } from './PlatNomorSmartInput';
 import { AiScreenRecaptureModal, AiRecaptureResult } from './AiScreenRecaptureModal';
 import { requestAiScreenRecapture, isTransientFailedAiResult } from '../lib/aiRecapture';
@@ -563,7 +563,12 @@ export const ActivityLogView: React.FC<ActivityLogViewProps> = ({
   const [jenisKegiatanMbp, setJenisKegiatanMbp] = useState<'' | 'Backup Power' | 'Non Backup Power'>('');
   const isPlatNomorRequired = jenisKendaraan === 'Mobil' || jenisKendaraan === 'Sepeda Motor';
   const cleanedPlatNomor = sanitizePlatNomor(platNomor);
-  const isVehicleValid = Boolean(jenisKendaraan) && (!isPlatNomorRequired || cleanedPlatNomor.length > 0);
+  const isPlatNomorFormatEnforced = isUserRole && (isPlatNomorRequired || cleanedPlatNomor.length > 0);
+  const isPlatNomorFormatValid = !isPlatNomorFormatEnforced || isValidIndonesianPlatNomor(cleanedPlatNomor);
+  const isVehicleValid =
+    Boolean(jenisKendaraan) &&
+    (!isPlatNomorRequired || cleanedPlatNomor.length > 0) &&
+    isPlatNomorFormatValid;
   const showJenisKegiatanMbp = isMbpUser && jenisKendaraan === 'Mobil';
   const isJenisKegiatanMbpValid = !showJenisKegiatanMbp || jenisKegiatanMbp === 'Backup Power' || jenisKegiatanMbp === 'Non Backup Power';
   const [originalPhotoFile, setOriginalPhotoFile] = useState<File | null>(null);
@@ -864,8 +869,15 @@ export const ActivityLogView: React.FC<ActivityLogViewProps> = ({
       setErrorMsg('Wajib memilih Jenis Kendaraan Operasional terlebih dahulu.');
       return;
     }
-    if (isPlatNomorRequired && !sanitizePlatNomor(platNomor)) {
+    const cleanPlatForCamera = sanitizePlatNomor(platNomor);
+    if (isPlatNomorRequired && !cleanPlatForCamera) {
       setErrorMsg('Wajib mengisi Plat Nomor Kendaraan untuk jenis kendaraan Mobil atau Sepeda Motor.');
+      return;
+    }
+    if (isUserRole && (isPlatNomorRequired || cleanPlatForCamera.length > 0) && !isValidIndonesianPlatNomor(cleanPlatForCamera)) {
+      setErrorMsg(
+        'Plat Nomor Kendaraan tidak boleh hanya angka. Wajib sesuai format plat Indonesia (1–2 huruf depan + 1–4 angka + 1–3 huruf belakang, contoh: B1234XYZ atau AB123CD) atau pilih dari daftar riwayat.'
+      );
       return;
     }
     if (showJenisKegiatanMbp && !jenisKegiatanMbp) {
@@ -1450,8 +1462,16 @@ export const ActivityLogView: React.FC<ActivityLogViewProps> = ({
       inputEl.value = '';
       return;
     }
-    if (isPlatNomorRequired && !sanitizePlatNomor(platNomor)) {
+    const cleanPlatForPhoto = sanitizePlatNomor(platNomor);
+    if (isPlatNomorRequired && !cleanPlatForPhoto) {
       setErrorMsg('Wajib mengisi Plat Nomor Kendaraan untuk jenis kendaraan Mobil atau Sepeda Motor.');
+      inputEl.value = '';
+      return;
+    }
+    if (isUserRole && (isPlatNomorRequired || cleanPlatForPhoto.length > 0) && !isValidIndonesianPlatNomor(cleanPlatForPhoto)) {
+      setErrorMsg(
+        'Plat Nomor Kendaraan tidak boleh hanya angka. Wajib sesuai format plat Indonesia (1–2 huruf depan + 1–4 angka + 1–3 huruf belakang, contoh: B1234XYZ atau AB123CD) atau pilih dari daftar riwayat.'
+      );
       inputEl.value = '';
       return;
     }
@@ -1576,6 +1596,12 @@ export const ActivityLogView: React.FC<ActivityLogViewProps> = ({
     const cleanPlatNomor = sanitizePlatNomor(platNomor);
     if (isPlatNomorRequired && !cleanPlatNomor) {
       setErrorMsg('Plat Nomor Kendaraan wajib diisi untuk jenis kendaraan Mobil atau Sepeda Motor.');
+      return;
+    }
+    if (isUserRole && (isPlatNomorRequired || cleanPlatNomor.length > 0) && !isValidIndonesianPlatNomor(cleanPlatNomor)) {
+      setErrorMsg(
+        'Plat Nomor Kendaraan tidak boleh hanya angka. Wajib sesuai format plat Indonesia (1–2 huruf depan + 1–4 angka + 1–3 huruf belakang, contoh: B1234XYZ atau AB123CD) atau pilih dari daftar riwayat.'
+      );
       return;
     }
     if (showJenisKegiatanMbp && !jenisKegiatanMbp) {
@@ -2228,7 +2254,7 @@ export const ActivityLogView: React.FC<ActivityLogViewProps> = ({
                   label="PLAT NOMOR KENDARAAN"
                   value={platNomor}
                   onChange={(nextVal) => setPlatNomor(nextVal)}
-                  activities={activities}
+                  activities={isUserRole ? allCombinedActivities : activities}
                   currentUserEmail={userEmail}
                   selectedVehicleType={jenisKendaraan}
                   onSelectVehicleType={(nextVehicle) => {
@@ -2247,10 +2273,14 @@ export const ActivityLogView: React.FC<ActivityLogViewProps> = ({
                       ? 'Form terkunci: Tunggu GPS aktif...'
                       : !isPlatNomorRequired && jenisKendaraan
                         ? 'Opsional (boleh dikosongkan)'
-                        : 'Contoh: B1234XYZ atau ketik 4 angka'
+                        : isUserRole
+                          ? 'Contoh: B1234XYZ / AB123CD atau ketik angka dari riwayat'
+                          : 'Contoh: B1234XYZ atau ketik 4 angka'
                   }
                   showFormatHint={false}
                   shortFormatWarning={true}
+                  validationMode={isUserRole ? 'indonesian-flexible' : 'standard'}
+                  showHistoryPicker={isUserRole && jenisKendaraan !== 'Kegiatan Non Kendaraan'}
                   onClearParentError={() => {
                     if (errorMsg) setErrorMsg(null);
                   }}
@@ -2327,6 +2357,10 @@ export const ActivityLogView: React.FC<ActivityLogViewProps> = ({
                         {!isGpsReady ? (
                           <span className="text-red-600 font-bold block">
                             Data lokasi GPS belum tersedia. Klik "Coba Ambil Ulang GPS" atau aktifkan izin lokasi di browser Anda.
+                          </span>
+                        ) : isUserRole && Boolean(jenisKendaraan) && !isPlatNomorFormatValid ? (
+                          <span className="text-rose-600 font-bold block">
+                            Plat Nomor belum sesuai format plat Indonesia (tidak boleh hanya angka). Lengkapi plat nomor atau pilih dari daftar riwayat untuk mengaktifkan kamera.
                           </span>
                         ) : (
                           <span>

@@ -13,6 +13,14 @@ import { UserActivity } from '../types';
  */
 export const PLAT_NOMOR_STANDARD_REGEX = /^[A-Z]\d{4}[A-Z]{2,3}$/;
 
+/**
+ * Format plat nomor Indonesia fleksibel:
+ * 1-2 huruf kode wilayah + 1-4 angka + 1-3 huruf seri belakang, tanpa spasi/simbol.
+ * Contoh valid: B1234XYZ, B123XY, AB1234CD, DK9038AB, B12AB.
+ * Menolak input angka saja (mis. 9038) atau format yang belum lengkap.
+ */
+export const PLAT_NOMOR_INDONESIAN_FLEXIBLE_REGEX = /^[A-Z]{1,2}\d{1,4}[A-Z]{1,3}$/;
+
 export type NormalizedVehicleType = 'Mobil' | 'Sepeda Motor' | '';
 
 export interface KnownPlatRecord {
@@ -43,6 +51,12 @@ export function isStandardPlatNomor(val: string): boolean {
   const cleaned = sanitizePlatNomor(val);
   if (!cleaned) return false;
   return PLAT_NOMOR_STANDARD_REGEX.test(cleaned);
+}
+
+export function isValidIndonesianPlatNomor(val: string): boolean {
+  const cleaned = sanitizePlatNomor(val);
+  if (!cleaned) return false;
+  return PLAT_NOMOR_INDONESIAN_FLEXIBLE_REGEX.test(cleaned);
 }
 
 export function normalizeVehicleType(raw?: string): NormalizedVehicleType {
@@ -119,7 +133,8 @@ function compareKnownPlats(a: KnownPlatRecord, b: KnownPlatRecord, targetVehicle
  */
 export function buildKnownPlatIndex(
   activities: UserActivity[] = [],
-  currentUserEmail?: string
+  currentUserEmail?: string,
+  strictIndonesianFormat = false
 ): KnownPlatRecord[] {
   if (!Array.isArray(activities) || activities.length === 0) return [];
 
@@ -143,13 +158,19 @@ export function buildKnownPlatIndex(
   for (const act of activities) {
     if (!act) continue;
     const plat = sanitizePlatNomor(act.platNomor || '');
-    // Wajib memiliki huruf dan minimal 3 angka agar data tidak valid/angka saja tidak mengotori indeks
-    if (!plat || plat.length < 5 || !/[A-Z]/.test(plat) || !/\d{3,}/.test(plat)) {
-      continue;
+    if (strictIndonesianFormat) {
+      if (!isValidIndonesianPlatNomor(plat)) {
+        continue;
+      }
+    } else {
+      // Wajib memiliki huruf dan minimal 3 angka agar data tidak valid/angka saja tidak mengotori indeks
+      if (!plat || plat.length < 5 || !/[A-Z]/.test(plat) || !/\d{3,}/.test(plat)) {
+        continue;
+      }
     }
 
     const digits = extractPlatDigits(plat);
-    if (!digits || digits.length < 3) continue;
+    if (!digits || (!strictIndonesianFormat && digits.length < 3)) continue;
 
     const actVehicle = normalizeVehicleType(act.jenisKendaraan);
     const actTime = parseTimestampSafe(act.tanggal);
@@ -420,4 +441,49 @@ export function evaluatePlatNomorInput(
     exactMatchedRecord: null,
     isDigitsOnlyInput: false
   };
+}
+
+/**
+ * Mengambil daftar pilihan plat nomor dari riwayat Activity yang relevan dengan jenis kendaraan
+ * dan teks yang sedang diketik (termasuk saat kolom masih kosong atau baru 1-3 karakter).
+ */
+export function getRecommendedHistoryPlats(
+  knownPlats: KnownPlatRecord[],
+  selectedVehicleType?: string,
+  rawQuery?: string,
+  limit = 6
+): KnownPlatRecord[] {
+  if (!Array.isArray(knownPlats) || knownPlats.length === 0) return [];
+
+  const targetVehicle = normalizeVehicleType(selectedVehicleType);
+  const cleanedQuery = sanitizePlatNomor(rawQuery || '');
+
+  const vehiclePool = targetVehicle
+    ? knownPlats.filter((r) => !r.vehicleType || r.vehicleType === targetVehicle)
+    : knownPlats;
+
+  if (vehiclePool.length === 0) return [];
+
+  const filtered = cleanedQuery
+    ? vehiclePool.filter(
+        (r) => r.plat.includes(cleanedQuery) || r.digits.includes(cleanedQuery)
+      )
+    : vehiclePool;
+
+  const sorted = [...filtered].sort((a, b) => {
+    if (cleanedQuery) {
+      const aStarts = a.plat.startsWith(cleanedQuery) || a.digits.startsWith(cleanedQuery) ? 1 : 0;
+      const bStarts = b.plat.startsWith(cleanedQuery) || b.digits.startsWith(cleanedQuery) ? 1 : 0;
+      if (aStarts !== bStarts) return bStarts - aStarts;
+    }
+    const aMine = a.userCount > 0 ? 1 : 0;
+    const bMine = b.userCount > 0 ? 1 : 0;
+    if (aMine !== bMine) return bMine - aMine;
+    if (a.userCount !== b.userCount) return b.userCount - a.userCount;
+    if (a.lastUsedAt !== b.lastUsedAt) return b.lastUsedAt - a.lastUsedAt;
+    if (a.totalCount !== b.totalCount) return b.totalCount - a.totalCount;
+    return a.plat.localeCompare(b.plat);
+  });
+
+  return sorted.slice(0, limit);
 }

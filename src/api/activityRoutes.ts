@@ -8,13 +8,14 @@ import {
 } from '../lib/googleRestClient.js';
 import { getServerGoogleAuth, getServiceAccountAuth } from '../lib/serverGoogleAuth.js';
 import { readServerConfig } from './expressApp.js';
-import { requireFirebaseAuth } from './authMiddleware.js';
-import { UserActivity } from '../types.js';
+import { requireFirebaseAuth, resolveUserRole } from './authMiddleware.js';
+import { Role, UserActivity } from '../types.js';
 
 export const activityRouter = express.Router();
 
 const SAFE_GOOGLE_ID_RE = /^[a-zA-Z0-9_-]{10,120}$/;
 const YMD_RE = /^\d{4}-\d{2}-\d{2}$/;
+const INDONESIAN_PLAT_FLEXIBLE_RE = /^[A-Z]{1,2}\d{1,4}[A-Z]{1,3}$/;
 const MAX_PHOTO_BYTES = 12 * 1024 * 1024; // 12 MB decoded limit
 const ALLOWED_IMAGE_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp']);
 
@@ -351,6 +352,26 @@ activityRouter.post('/', requireFirebaseAuth, async (req, res) => {
       .toUpperCase()
       .replace(/[^A-Z0-9]/g, '')
       .slice(0, 20);
+
+    // Enforce flexible Indonesian license plate format strictly for ROLE USER
+    const effectiveRole = req.user?.role || (await resolveUserRole(authenticatedEmail));
+    if (effectiveRole === Role.USER) {
+      const vehicleLower = jenisKendaraan.toLowerCase();
+      const isPlatRequiredForVehicle = vehicleLower === 'mobil' || vehicleLower === 'sepeda motor';
+      if (isPlatRequiredForVehicle && !platNomor) {
+        return res.status(400).json({
+          success: false,
+          error: 'Plat Nomor Kendaraan wajib diisi untuk jenis kendaraan Mobil atau Sepeda Motor.'
+        });
+      }
+      if ((isPlatRequiredForVehicle || platNomor.length > 0) && !INDONESIAN_PLAT_FLEXIBLE_RE.test(platNomor)) {
+        return res.status(400).json({
+          success: false,
+          error:
+            'Plat Nomor Kendaraan tidak boleh hanya angka. Wajib sesuai format plat Indonesia (1–2 huruf depan + 1–4 angka + 1–3 huruf belakang, contoh: B1234XYZ atau AB123CD).'
+        });
+      }
+    }
     const isBackup: boolean | undefined =
       typeof body.isBackup === 'boolean' ? body.isBackup : undefined;
     const clientIndikasiFake = Boolean(body.indikasiFake);
