@@ -17,6 +17,10 @@ import { PlatNomorSmartInput } from './PlatNomorSmartInput';
 import { BbmVehicleType } from '../lib/bbmReceiptVerificationLogic';
 import { triggerPostSaveBbmVerification } from '../lib/bbmReceiptVerifier';
 import { triggerPostSaveNonBbmVerification } from '../lib/nonBbmReceiptVerifier';
+import {
+  classifyNonBbmVerifiedStatus,
+  isNonBbmTollDuplicateStatus,
+} from '../lib/nonBbmReceiptVerificationLogic';
 import { OfflineUsageItem } from '../lib/offlineReportStorage';
 import {
   Plus, Calendar, Coins, FileText, UploadCloud, AlertCircle, CheckCircle2,
@@ -1113,8 +1117,8 @@ export const UsageReportForm: React.FC<UsageReportFormProps> = ({
 
               return (
                 <div key={item.id} className="bg-white border border-slate-100 rounded-2xl p-3.5 shadow-sm space-y-2">
-                  <div className="flex items-start justify-between">
-                    <div>
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0 flex-1">
                       <span className="text-[9px] font-mono text-slate-400 block">{item.id}</span>
                       <h4 className="text-xs font-bold text-slate-800 mt-0.5 whitespace-pre-wrap">{item.keterangan}</h4>
                       <p className="text-[10px] text-slate-500 font-medium flex items-center gap-1 mt-0.5">
@@ -1122,39 +1126,107 @@ export const UsageReportForm: React.FC<UsageReportFormProps> = ({
                         {item.tanggalPenggunaan}
                       </p>
                       {item.isBBM && (
-                        <div className="inline-flex items-center flex-wrap gap-1.5 mt-1 px-2 py-0.5 rounded-lg bg-amber-50 border border-amber-200/80 text-[10px] font-bold text-amber-800">
-                          <Fuel className="w-3 h-3 text-amber-600 shrink-0" />
-                          <span>Pengisian BBM</span>
-                          {(role === Role.USER || role === Role.MANAGER || role === Role.FINANCE) && typeof item.isGenset === 'boolean' && (
-                            <span className="bg-amber-100/80 text-amber-900 px-1.5 py-0.2 rounded border border-amber-200">
-                              {item.isGenset ? 'BBM Genset' : (isUserRole ? 'BBM Kendaraan' : 'BBM Pickup')}
-                            </span>
-                          )}
-                          {item.platNomorKendaraan && (
-                            <span className="font-mono bg-white px-1.5 py-0.2 rounded border border-amber-200 text-slate-800">
-                              {item.platNomorKendaraan}
-                            </span>
-                          )}
-                          {item.bbmVerified && (
-                            <span
-                              className={`inline-flex items-center gap-1 px-1.5 py-0.2 rounded border text-[9px] font-bold ${
-                                item.bbmVerified === 'Verified'
-                                  ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                                  : 'bg-rose-50 text-rose-700 border-rose-200'
-                              }`}
-                            >
-                              {item.bbmVerified === 'Verified' ? (
-                                <ShieldCheck className="w-2.5 h-2.5 text-emerald-600 shrink-0" />
-                              ) : (
-                                <AlertTriangle className="w-2.5 h-2.5 text-rose-600 shrink-0" />
-                              )}
-                              <span>{item.bbmVerified}</span>
-                            </span>
-                          )}
+                        <div className="flex flex-col items-start gap-1.5 mt-1">
+                          <div className="inline-flex items-center flex-wrap gap-1.5 px-2 py-0.5 rounded-lg bg-amber-50 border border-amber-200/80 text-[10px] font-bold text-amber-800">
+                            <Fuel className="w-3 h-3 text-amber-600 shrink-0" />
+                            <span>Pengisian BBM</span>
+                            {(role === Role.USER || role === Role.MANAGER || role === Role.FINANCE) && typeof item.isGenset === 'boolean' && (
+                              <span className="bg-amber-100/80 text-amber-900 px-1.5 py-0.2 rounded border border-amber-200">
+                                {item.isGenset ? 'BBM Genset' : (isUserRole ? 'BBM Kendaraan' : 'BBM Pickup')}
+                              </span>
+                            )}
+                            {item.platNomorKendaraan && (
+                              <span className="font-mono bg-white px-1.5 py-0.2 rounded border border-amber-200 text-slate-800">
+                                {item.platNomorKendaraan}
+                              </span>
+                            )}
+                            {role !== Role.MANAGER && item.bbmVerified && (
+                              <span
+                                className={`inline-flex items-center gap-1 px-1.5 py-0.2 rounded border text-[9px] font-bold ${
+                                  item.bbmVerified === 'Verified'
+                                    ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                    : 'bg-rose-50 text-rose-700 border-rose-200'
+                                }`}
+                              >
+                                {item.bbmVerified === 'Verified' ? (
+                                  <ShieldCheck className="w-2.5 h-2.5 text-emerald-600 shrink-0" />
+                                ) : (
+                                  <AlertTriangle className="w-2.5 h-2.5 text-rose-600 shrink-0" />
+                                )}
+                                <span>{item.bbmVerified}</span>
+                              </span>
+                            )}
+                          </div>
+
+                          {role === Role.MANAGER && (() => {
+                            const rawBbmVerified = String(item.bbmVerified || '').trim();
+                            const displayBbmVerified = rawBbmVerified || 'Unverified';
+                            const isVerified = rawBbmVerified.toLowerCase() === 'verified';
+
+                            return (
+                              <div
+                                className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-lg border text-[10px] font-bold max-w-full ${
+                                  isVerified
+                                    ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                                    : 'bg-rose-50 border-rose-200 text-rose-700'
+                                }`}
+                                title={`Hasil Pemeriksaan AI Nota BBM: ${displayBbmVerified}`}
+                              >
+                                {isVerified ? (
+                                  <CheckCircle2 className="w-3 h-3 text-emerald-600 shrink-0" />
+                                ) : (
+                                  <AlertTriangle className="w-3 h-3 text-rose-600 shrink-0" />
+                                )}
+                                <span className="font-semibold opacity-75 shrink-0">AI Verification:</span>
+                                <span className="break-words">{displayBbmVerified}</span>
+                              </div>
+                            );
+                          })()}
                         </div>
                       )}
+
+                      {!item.isBBM && role === Role.MANAGER && (() => {
+                        const rawNonBbmVerified = String(item.bbmVerified || item.nonBbmVerified || '').trim();
+                        const statusCategory = classifyNonBbmVerifiedStatus(rawNonBbmVerified);
+                        const isTollDuplicate = isNonBbmTollDuplicateStatus(rawNonBbmVerified);
+                        const displayNonBbmVerified = rawNonBbmVerified || 'Belum Dicek';
+
+                        return (
+                          <div className="flex flex-col items-start gap-1 mt-1">
+                            <div
+                              className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-lg border text-[10px] font-bold max-w-full ${
+                                isTollDuplicate
+                                  ? 'bg-rose-100 border-rose-300 text-rose-900 shadow-xs'
+                                  : statusCategory === 'MATCHED'
+                                    ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                                    : statusCategory === 'MISMATCH'
+                                      ? 'bg-rose-50 border-rose-200 text-rose-700'
+                                      : 'bg-slate-50 border-slate-200 text-slate-600'
+                              }`}
+                              title={`Hasil Pemeriksaan AI Nota Non-BBM: ${displayNonBbmVerified}`}
+                            >
+                              {statusCategory === 'MATCHED' ? (
+                                <CheckCircle2 className="w-3 h-3 text-emerald-600 shrink-0" />
+                              ) : statusCategory === 'MISMATCH' ? (
+                                <AlertTriangle className="w-3 h-3 text-rose-600 shrink-0" />
+                              ) : (
+                                <Clock className="w-3 h-3 text-slate-400 shrink-0" />
+                              )}
+                              <span className="font-semibold opacity-75 shrink-0">
+                                {isTollDuplicate ? 'Peringatan AI:' : 'AI Verification:'}
+                              </span>
+                              <span className="break-words">{displayNonBbmVerified}</span>
+                            </div>
+                            {isTollDuplicate && (
+                              <p className="text-[10px] font-semibold text-rose-700 bg-rose-50/90 border border-rose-200/80 rounded-md px-2 py-0.5 leading-snug">
+                                Terindikasi nota tol ganda — harap periksa foto bukti sebelum Approved atau Reject.
+                              </p>
+                            )}
+                          </div>
+                        );
+                      })()}
                     </div>
-                    <div className="text-right">
+                    <div className="text-right shrink-0">
                       <span className="text-xs font-bold text-slate-700 block">{formatIDR(item.nominal)}</span>
                       {/* Status indicator badge */}
                       <div className="flex flex-col items-end gap-1 mt-1">
