@@ -6,9 +6,10 @@
 import React, { useState, useRef, useEffect, useMemo } from 'react';
 import { UserProfile, Role, BudgetRequest, UsageReportItem, ItemReviewHistory, SiteInfo, RequestStatus, ItemStatus } from '../types';
 import { ArrowLeft, User, Search, CreditCard, Camera, Upload, CheckCircle2, AlertCircle, Loader2, Paperclip, ShieldCheck, Eye, Calendar, Clock, History, ChevronDown, ChevronUp, X } from 'lucide-react';
-import { parseNumericValue, formatDivisiSubDivisi } from '../lib/googleApi';
+import { parseNumericValue, formatDivisiSubDivisi, SPREADSHEET_ID } from '../lib/googleApi';
 import { getFinanceApprovedAmount, getTransferBertahap } from '../App';
 import { OP_TimeLine } from './OP_TimeLine';
+import { ItemHistoryModal } from './ItemHistoryModal';
 
 interface TransferListPanelProps {
   profiles: UserProfile[];
@@ -66,6 +67,7 @@ export const TransferListPanel: React.FC<TransferListPanelProps> = ({
   const [error, setError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [expandedTimelines, setExpandedTimelines] = useState<Record<string, boolean>>({});
+  const [historyModalRequest, setHistoryModalRequest] = useState<BudgetRequest | null>(null);
 
   const parseDateToYYYYMMDD = (dateInput: string | Date | undefined): string => {
     if (!dateInput) return '';
@@ -989,67 +991,82 @@ export const TransferListPanel: React.FC<TransferListPanelProps> = ({
                     )}
                   </div>
 
-                  <div className="flex items-center justify-start pt-0.5">
-                    {req.buktiTransferUrl ? (() => {
-                      const urls = req.buktiTransferUrl.split('||').map(u => u.trim()).filter(Boolean);
-                      const fileIds = (req.buktiTransferFileId || '').split('||').map(f => f.trim()).filter(Boolean);
-                      if (urls.length === 0) return null;
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {req.buktiTransferUrl ? (() => {
+                        const urls = req.buktiTransferUrl.split('||').map(u => u.trim()).filter(Boolean);
+                        const fileIds = (req.buktiTransferFileId || '').split('||').map(f => f.trim()).filter(Boolean);
+                        if (urls.length === 0) return null;
 
-                      if (urls.length === 1) {
-                        return (
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              if (onPreviewDocument) {
-                                onPreviewDocument({
-                                  url: urls[0],
-                                  fileId: fileIds[0] || undefined,
-                                  title: `Bukti Transfer UID ${req.id}`
-                                });
-                              } else {
-                                window.open(urls[0], '_blank');
-                              }
-                            }}
-                            className="px-3.5 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white shadow-sm rounded-xl text-[10px] font-bold flex items-center gap-1.5 transition-all cursor-pointer"
-                          >
-                            <Eye className="w-3.5 h-3.5" />
-                            <span>Lihat Bukti Transfer</span>
-                          </button>
-                        );
-                      }
-
-                      return (
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          {urls.map((url, idx) => (
+                        if (urls.length === 1) {
+                          return (
                             <button
-                              key={idx}
                               type="button"
                               onClick={(e) => {
                                 e.stopPropagation();
                                 if (onPreviewDocument) {
                                   onPreviewDocument({
-                                    url: url,
-                                    fileId: fileIds[idx] || undefined,
-                                    title: `Bukti Transfer #${idx + 1} UID ${req.id}`
+                                    url: urls[0],
+                                    fileId: fileIds[0] || undefined,
+                                    title: `Bukti Transfer UID ${req.id}`
                                   });
                                 } else {
-                                  window.open(url, '_blank');
+                                  window.open(urls[0], '_blank');
                                 }
                               }}
-                              className="px-2.5 py-1 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200/80 rounded-lg text-[10px] font-bold flex items-center gap-1 transition-all cursor-pointer"
+                              className="px-3.5 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white shadow-sm rounded-xl text-[10px] font-bold flex items-center gap-1.5 transition-all cursor-pointer"
                             >
-                              <Eye className="w-3 h-3 text-indigo-600" />
-                              <span>Resi #{idx + 1}</span>
+                              <Eye className="w-3.5 h-3.5" />
+                              <span>Lihat Bukti Transfer</span>
                             </button>
-                          ))}
-                        </div>
-                      );
-                    })() : (
-                      <span className="text-[10px] text-slate-400 font-medium italic bg-slate-50 border border-slate-200 px-2.5 py-1 rounded-xl">
-                        Belum ada bukti transfer
-                      </span>
-                    )}
+                          );
+                        }
+
+                        return (
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {urls.map((url, idx) => (
+                              <button
+                                key={idx}
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  if (onPreviewDocument) {
+                                    onPreviewDocument({
+                                      url: url,
+                                      fileId: fileIds[idx] || undefined,
+                                      title: `Bukti Transfer #${idx + 1} UID ${req.id}`
+                                    });
+                                  } else {
+                                    window.open(url, '_blank');
+                                  }
+                                }}
+                                className="px-2.5 py-1 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200/80 rounded-lg text-[10px] font-bold flex items-center gap-1 transition-all cursor-pointer"
+                              >
+                                <Eye className="w-3 h-3 text-indigo-600" />
+                                <span>Resi #{idx + 1}</span>
+                              </button>
+                            ))}
+                          </div>
+                        );
+                      })() : (
+                        <span className="text-[10px] text-slate-400 font-medium italic bg-slate-50 border border-slate-200 px-2.5 py-1 rounded-xl">
+                          Belum ada bukti transfer
+                        </span>
+                      )}
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setHistoryModalRequest(req);
+                      }}
+                      className="px-3 py-1.5 bg-slate-100 hover:bg-indigo-50 text-slate-700 hover:text-indigo-700 border border-slate-200/90 hover:border-indigo-200 rounded-xl text-[10px] font-bold flex items-center gap-1.5 transition-all cursor-pointer shadow-2xs shrink-0"
+                      title="Lihat History Transaksi UID ini"
+                    >
+                      <History className="w-3.5 h-3.5 text-indigo-600" />
+                      <span>History Transaksi</span>
+                    </button>
                   </div>
                 </div>
               </div>
@@ -1064,6 +1081,36 @@ export const TransferListPanel: React.FC<TransferListPanelProps> = ({
             {searchQuery ? 'Tidak ditemukan pengajuan transfer yang sesuai dengan kata kunci pencarian.' : 'Belum ada pengajuan UID yang ditransfer oleh Finance.'}
           </p>
         </div>
+      )}
+
+      {/* History Transaksi Modal per UID */}
+      {historyModalRequest && (
+        <ItemHistoryModal
+          item={{
+            id: historyModalRequest.id,
+            requestId: historyModalRequest.id,
+            tanggalPenggunaan: historyModalRequest.tanggalPemakaian,
+            nominal: historyModalRequest.adminActionAmount || historyModalRequest.jumlahPengajuan,
+            keterangan: historyModalRequest.keterangan,
+            buktiUrl: (historyModalRequest.buktiTransferUrl || '').split('||')[0]?.trim() || '',
+            buktiFileId: (historyModalRequest.buktiTransferFileId || '').split('||')[0]?.trim() || '',
+            statusManager:
+              historyModalRequest.status === RequestStatus.REJECTED
+                ? ItemStatus.REJECTED
+                : historyModalRequest.managerActionAmount > 0 || historyModalRequest.adminActionAmount > 0
+                  ? ItemStatus.APPROVED
+                  : ItemStatus.PENDING,
+            managerComment: historyModalRequest.managerComment || '',
+            statusAdmin: historyModalRequest.adminActionAmount > 0 ? ItemStatus.APPROVED : ItemStatus.PENDING,
+            adminComment: historyModalRequest.adminComment || '',
+            updatedAt: historyModalRequest.adminActionTime || historyModalRequest.createdAt
+          }}
+          histories={histories}
+          googleToken={googleToken}
+          spreadsheetId={SPREADSHEET_ID}
+          onClose={() => setHistoryModalRequest(null)}
+          onPreviewDocument={onPreviewDocument}
+        />
       )}
     </div>
   );
