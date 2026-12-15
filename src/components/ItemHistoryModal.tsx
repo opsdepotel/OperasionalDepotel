@@ -10,7 +10,7 @@ import { UsageReportItem, ItemReviewHistory, Role, ItemStatus, formatTimestamp }
 import { ZoomableImage } from './ZoomableImage';
 import { fetchHistoryForUid, SPREADSHEET_ID } from '../lib/googleApi';
 import {
-  X, History, CheckCircle2, AlertTriangle, Edit3, PlusCircle,
+  X, History, CheckCircle2, AlertTriangle, Edit3, PlusCircle, Trash2,
   FileText, Calendar, Coins, User, ArrowLeft, ExternalLink, Clock, MessageSquare, ShieldCheck, Loader2
 } from 'lucide-react';
 
@@ -282,6 +282,13 @@ export const ItemHistoryModal: React.FC<ItemHistoryModalProps> = ({
             <span>Revisi Pengajuan Dikirim</span>
           </span>
         );
+      case 'ITEM_DELETED':
+        return (
+          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-100 text-rose-800 border border-rose-200">
+            <Trash2 className="w-3 h-3 text-rose-600" />
+            <span>Item Laporan Dihapus User</span>
+          </span>
+        );
       case 'ITEM_CREATED':
       default:
         return (
@@ -377,6 +384,8 @@ export const ItemHistoryModal: React.FC<ItemHistoryModalProps> = ({
                   <div className={`absolute -left-6 top-1 w-3.5 h-3.5 rounded-full border-2 bg-white ${
                     log.actionType.includes('APPROVAL')
                       ? 'border-emerald-500 bg-emerald-500'
+                      : log.actionType === 'ITEM_DELETED'
+                      ? 'border-rose-500 bg-rose-500'
                       : log.actionType.includes('REVISI')
                       ? 'border-amber-500 bg-amber-500'
                       : log.actionType === 'PERBAIKAN_USER'

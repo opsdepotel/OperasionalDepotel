@@ -3991,8 +3991,35 @@ export default function App() {
 
   const handleDeleteUsageItem = async (itemId: string, deleteAssociatedRequest?: boolean) => {
     const deletedItem = usageItems.find(i => i.id === itemId);
-    const targetReqId = deletedItem?.requestId || selectedRequest?.id;
+    const targetReqId = deletedItem?.requestId || selectedRequest?.id || '';
     const targetReq = requests.find(r => r.id === targetReqId) || (selectedRequest?.id === targetReqId ? selectedRequest : null);
+
+    const isUserDeleting = (activeRole || userProfile?.role) === Role.USER;
+    const now = new Date();
+    const pad = (n: number) => String(n).padStart(2, '0');
+    const timestampStr = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`;
+
+    const deleteHistoryLog: ItemReviewHistory | null = isUserDeleting
+      ? {
+          id: `IRH-${Date.now()}-${Math.floor(1000 + Math.random() * 9000)}`,
+          itemUid: itemId,
+          requestUid: targetReqId || itemId,
+          timestamp: timestampStr,
+          actorRole: Role.USER,
+          actorEmail: userProfile?.email || user?.email || '',
+          actorNama: userProfile?.nama || userProfile?.userId || user?.displayName || 'User',
+          actionType: 'ITEM_DELETED',
+          status: 'DELETED',
+          catatan: deleteAssociatedRequest && targetReq
+            ? 'Item laporan dan UID Dana Talangan terkait dihapus oleh user'
+            : 'Item laporan penggunaan dihapus oleh user',
+          tanggalPenggunaan: deletedItem?.tanggalPenggunaan || targetReq?.tanggalPemakaian || '',
+          nominal: Number(deletedItem?.nominal) || 0,
+          keterangan: deletedItem?.keterangan || targetReq?.keterangan || '',
+          buktiFileId: deletedItem?.buktiFileId || '',
+          buktiUrl: deletedItem?.buktiUrl || ''
+        }
+      : null;
 
     if (deleteAssociatedRequest && targetReq) {
       // 1. Immediately update local state & cached storage
@@ -4018,12 +4045,23 @@ export default function App() {
           await deleteUsageItem(currentToken, currentSheetId, itemId);
           // Delete budget request from Pengajuan sheet
           await deleteBudgetRequest(currentToken, currentSheetId, targetReq.id);
+          // Record deletion audit trail in ItemReviewHistory for USER role
+          if (deleteHistoryLog) {
+            await createItemReviewHistory(currentToken, currentSheetId, deleteHistoryLog);
+          }
         },
         'Gagal menghapus item laporan dan UID terkait.'
       );
 
       if (success === null) {
         throw new Error('Gagal menghapus item laporan dan UID terkait dari database.');
+      }
+      if (deleteHistoryLog) {
+        setItemReviewHistories(prev => {
+          const next = [deleteHistoryLog, ...prev];
+          safeSetJson('op_app_cached_item_review_histories', next, 50);
+          return next;
+        });
       }
       return;
     }
@@ -4061,10 +4099,20 @@ export default function App() {
         if (updatedReq) {
           await updateBudgetRequest(currentToken, currentSheetId, updatedReq);
         }
+        if (deleteHistoryLog) {
+          await createItemReviewHistory(currentToken, currentSheetId, deleteHistoryLog);
+        }
       },
       'Gagal menghapus item penggunaan.'
     );
     if (success !== null) {
+      if (deleteHistoryLog) {
+        setItemReviewHistories(prev => {
+          const next = [deleteHistoryLog, ...prev];
+          safeSetJson('op_app_cached_item_review_histories', next, 50);
+          return next;
+        });
+      }
       safeSetJson('op_app_cached_usage_items', updatedUsageItems, 150);
       if (updatedReq) {
         setRequests(prev => {
