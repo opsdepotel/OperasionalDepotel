@@ -2078,6 +2078,7 @@ const handleVerifyBbmReceipt = async (req: express.Request, res: express.Respons
       itemId,
       spreadsheetId,
       persistToSheet,
+      skipDuplicateCheck,
     } = req.body || {};
 
     if (!imageBase64 && !imageUrl && !fileId) {
@@ -2381,7 +2382,7 @@ Pedoman penting pembacaan struk SPBU Indonesia:
     }
 
     // Check if the extracted transaction (No. Transaksi + Tanggal + Waktu + SPBU) has already been used in another active Laporan item
-    if (finalExtracted.noTransaksiNota) {
+    if (!skipDuplicateCheck && finalExtracted.noTransaksiNota) {
       const duplicateMatch = await findDuplicateBbmTransactionOnServer({
         spreadsheetId,
         currentItemId: itemId ? String(itemId) : undefined,

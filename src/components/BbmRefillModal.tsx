@@ -8,7 +8,8 @@ import { createPortal } from 'react-dom';
 import { BudgetRequest, UsageReportItem, RequestStatus, ItemStatus, SiteInfo, UserProfile, formatTimestamp } from '../types';
 import { parseNumericValue, generateUniqueUID } from '../lib/googleApi';
 import { saveOfflineBbmRefill } from '../lib/offlineReportStorage';
-import { Fuel, Calendar, MapPin, Coins, FileText, Camera, RefreshCw, CheckCircle2, AlertCircle, X, ExternalLink, UploadCloud } from 'lucide-react';
+import { scanBbmReceiptForAutoFill } from '../lib/bbmReceiptVerifier';
+import { Fuel, Calendar, MapPin, Coins, FileText, Camera, RefreshCw, CheckCircle2, AlertCircle, AlertTriangle, Sparkles, X, UploadCloud } from 'lucide-react';
 
 interface BbmRefillModalProps {
   userEmail: string;
@@ -119,6 +120,32 @@ export const BbmRefillModal: React.FC<BbmRefillModalProps> = ({
   const [nominal, setNominal] = useState<string>('');
   const [keterangan, setKeterangan] = useState('');
   const [photoDataUrl, setPhotoDataUrl] = useState<string | null>(null);
+  // Higher-res OCR image kept in memory only (not saved to localStorage draft) for sharper AI reading
+  const ocrImageRef = useRef<string | null>(null);
+
+  // Non-blocking AI Auto-Fill state (helper only — never locks or blocks manual editing/submission)
+  const [isScanningAi, setIsScanningAi] = useState(false);
+  const [aiScanNotice, setAiScanNotice] = useState<{
+    tone: 'success' | 'info' | 'warning';
+    message: string;
+  } | null>(null);
+  const [aiFilledFields, setAiFilledFields] = useState<{ nominal: boolean; keterangan: boolean }>({
+    nominal: false,
+    keterangan: false
+  });
+  const [aiReceiptDateMismatch, setAiReceiptDateMismatch] = useState<string | null>(null);
+  const [aiDetectedMeta, setAiDetectedMeta] = useState<{
+    nominal?: number | null;
+    tanggalNota?: string;
+    platNomor?: string;
+    jenisBbm?: string;
+  } | null>(null);
+
+  // Track manual edits made after photo capture so AI never overwrites user-typed values
+  const userEditedNominalRef = useRef(false);
+  const userEditedKeteranganRef = useRef(false);
+  const scanAbortRef = useRef<AbortController | null>(null);
+  const scanTokenRef = useRef(0);
 
   // Compression & step status
   const [isCompressing, setIsCompressing] = useState(false);
@@ -180,8 +207,29 @@ export const BbmRefillModal: React.FC<BbmRefillModalProps> = ({
     }
   }, [siteId, nominal, keterangan, photoDataUrl, draftStorageKey]);
 
+  const cancelOngoingAiScan = () => {
+    scanTokenRef.current += 1;
+    if (scanAbortRef.current) {
+      scanAbortRef.current.abort();
+      scanAbortRef.current = null;
+    }
+    setIsScanningAi(false);
+  };
+
+  const resetAiScanFeedback = () => {
+    setAiScanNotice(null);
+    setAiFilledFields({ nominal: false, keterangan: false });
+    setAiReceiptDateMismatch(null);
+    setAiDetectedMeta(null);
+  };
+
   // Clear draft helper
   const handleClearDraft = () => {
+    cancelOngoingAiScan();
+    resetAiScanFeedback();
+    ocrImageRef.current = null;
+    userEditedNominalRef.current = false;
+    userEditedKeteranganRef.current = false;
     try {
       localStorage.removeItem(draftStorageKey);
     } catch {}
@@ -267,16 +315,159 @@ export const BbmRefillModal: React.FC<BbmRefillModalProps> = ({
   useEffect(() => {
     return () => {
       stopCamera();
+      cancelOngoingAiScan();
     };
   }, []);
 
-  // Capture Photo from Video Stream with compression
+  // Trigger non-blocking AI auto-fill for Nominal, Plat Nomor, and Receipt Date check (Opsi B)
+  const runAiReceiptAutoFill = async (
+    imageForOcr: string,
+    opts?: { allowOverwriteExisting?: boolean }
+  ) => {
+    cancelOngoingAiScan();
+    resetAiScanFeedback();
+
+    if (!imageForOcr) return;
+
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      setAiScanNotice({
+        tone: 'info',
+        message: 'Mode offline — pengisian otomatis AI dilewati. Silakan isi Nominal & Plat Nomor secara manual.'
+      });
+      return;
+    }
+
+    const token = scanTokenRef.current;
+    const controller = new AbortController();
+    scanAbortRef.current = controller;
+
+    if (opts?.allowOverwriteExisting) {
+      userEditedNominalRef.current = false;
+      userEditedKeteranganRef.current = false;
+    }
+
+    setIsScanningAi(true);
+    try {
+      const res = await scanBbmReceiptForAutoFill(
+        {
+          imageBase64: imageForOcr,
+          tanggalSystem: tanggal
+        },
+        { timeoutMs: 24000, signal: controller.signal }
+      );
+
+      if (token !== scanTokenRef.current) return;
+
+      if (!res.success || !res.extracted) {
+        if (res.aborted) return;
+        setAiScanNotice({
+          tone: 'info',
+          message: res.offline
+            ? 'Mode offline — pengisian otomatis AI dilewati. Silakan isi Nominal & Plat Nomor secara manual.'
+            : `${res.reason || 'AI belum dapat membaca struk.'} Anda tetap dapat mengisi manual.`
+        });
+        return;
+      }
+
+      const ext = res.extracted;
+      setAiDetectedMeta({
+        nominal: ext.nominalNota,
+        tanggalNota: ext.tanggalNota,
+        platNomor: ext.platNomorNota,
+        jenisBbm: ext.jenisBbm
+      });
+
+      // Opsi B: Tanggal transaksi tetap mengikuti hari ini, beri peringatan jika tanggal nota berbeda
+      if (ext.tanggalNota && ext.tanggalNota !== tanggal) {
+        setAiReceiptDateMismatch(ext.tanggalNota);
+      } else {
+        setAiReceiptDateMismatch(null);
+      }
+
+      const filledLabels: string[] = [];
+      const missingLabels: string[] = [];
+      let nextNominalAi = false;
+      let nextKetAi = false;
+
+      if (ext.nominalNota && ext.nominalNota > 0) {
+        if (!userEditedNominalRef.current) {
+          setNominal(String(ext.nominalNota));
+          nextNominalAi = true;
+          filledLabels.push(`Nominal (Rp ${ext.nominalNota.toLocaleString('id-ID')})`);
+        } else {
+          filledLabels.push(`Nominal terbaca Rp ${ext.nominalNota.toLocaleString('id-ID')} (isian manual dipertahankan)`);
+        }
+      } else {
+        missingLabels.push('Nominal');
+      }
+
+      if (ext.platNomorNota) {
+        if (!userEditedKeteranganRef.current) {
+          setKeterangan(ext.platNomorNota);
+          nextKetAi = true;
+          filledLabels.push(`Plat Nomor (${ext.platNomorNota})`);
+        } else {
+          filledLabels.push(`Plat terbaca ${ext.platNomorNota} (isian manual dipertahankan)`);
+        }
+      } else {
+        missingLabels.push('Plat Nomor');
+      }
+
+      setAiFilledFields({ nominal: nextNominalAi, keterangan: nextKetAi });
+
+      if (ext.isNonStandardHandwritten) {
+        setAiScanNotice({
+          tone: 'warning',
+          message:
+            filledLabels.length > 0
+              ? `Nota tulis tangan/non-standar. ${filledLabels.join(' & ')} terisi — silakan periksa kembali atau ubah manual.`
+              : 'Nota terdeteksi non-standar/tulis tangan. Silakan isi Nominal & Plat Nomor secara manual.'
+        });
+      } else if (filledLabels.length > 0 && missingLabels.length === 0) {
+        setAiScanNotice({
+          tone: 'success',
+          message: `Diisi otomatis oleh AI: ${filledLabels.join(' & ')}. Silakan periksa atau ubah bila perlu.`
+        });
+      } else if (filledLabels.length > 0) {
+        setAiScanNotice({
+          tone: 'success',
+          message: `AI mengisi ${filledLabels.join(' & ')}. ${missingLabels.join(' & ')} tidak tercetak/tidak terbaca di nota — silakan isi manual.`
+        });
+      } else {
+        setAiScanNotice({
+          tone: 'info',
+          message: 'Struk kurang jelas terbaca oleh AI. Silakan isi Nominal & Plat Nomor secara manual.'
+        });
+      }
+    } catch {
+      if (token !== scanTokenRef.current) return;
+      setAiScanNotice({
+        tone: 'info',
+        message: 'Pengisian otomatis AI tidak tersedia saat ini. Silakan isi secara manual.'
+      });
+    } finally {
+      if (token === scanTokenRef.current) {
+        setIsScanningAi(false);
+        scanAbortRef.current = null;
+      }
+    }
+  };
+
+  // Capture Photo from Video Stream with compression + automatic AI Auto-Fill
   const capturePhoto = async () => {
     if (!videoRef.current) return;
     setIsCompressing(true);
     try {
-      const dataUrl = await compressImageDataUrl(videoRef.current, 0.72, 1024);
-      setPhotoDataUrl(dataUrl);
+      const videoEl = videoRef.current;
+      const [saveDataUrl, ocrDataUrl] = await Promise.all([
+        compressImageDataUrl(videoEl, 0.72, 1024),
+        compressImageDataUrl(videoEl, 0.86, 1600)
+      ]);
+      setPhotoDataUrl(saveDataUrl);
+      ocrImageRef.current = ocrDataUrl || saveDataUrl;
+      userEditedNominalRef.current = Boolean(nominal.trim()) && !aiFilledFields.nominal;
+      userEditedKeteranganRef.current = Boolean(keterangan.trim()) && !aiFilledFields.keterangan;
+      void runAiReceiptAutoFill(ocrDataUrl || saveDataUrl);
     } catch (e) {
       console.warn('Gagal kompresi foto:', e);
     } finally {
@@ -285,7 +476,7 @@ export const BbmRefillModal: React.FC<BbmRefillModalProps> = ({
     }
   };
 
-  // Handle camera/file input fallback with optimized auto-compression (~100-180KB)
+  // Handle camera/file input fallback with optimized auto-compression (~100-180KB) + automatic AI Auto-Fill
   const handleFileCapture = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (file) {
@@ -293,11 +484,23 @@ export const BbmRefillModal: React.FC<BbmRefillModalProps> = ({
       const reader = new FileReader();
       reader.onloadend = async () => {
         if (typeof reader.result === 'string') {
+          const rawDataUrl = reader.result;
           try {
-            const compressedUrl = await compressImageDataUrl(reader.result, 0.72, 1024);
+            const [compressedUrl, ocrUrl] = await Promise.all([
+              compressImageDataUrl(rawDataUrl, 0.72, 1024),
+              compressImageDataUrl(rawDataUrl, 0.86, 1600)
+            ]);
             setPhotoDataUrl(compressedUrl);
+            ocrImageRef.current = ocrUrl || compressedUrl;
+            userEditedNominalRef.current = Boolean(nominal.trim()) && !aiFilledFields.nominal;
+            userEditedKeteranganRef.current = Boolean(keterangan.trim()) && !aiFilledFields.keterangan;
+            void runAiReceiptAutoFill(ocrUrl || compressedUrl);
           } catch {
-            setPhotoDataUrl(reader.result);
+            setPhotoDataUrl(rawDataUrl);
+            ocrImageRef.current = rawDataUrl;
+            userEditedNominalRef.current = Boolean(nominal.trim()) && !aiFilledFields.nominal;
+            userEditedKeteranganRef.current = Boolean(keterangan.trim()) && !aiFilledFields.keterangan;
+            void runAiReceiptAutoFill(rawDataUrl);
           } finally {
             setIsCompressing(false);
           }
@@ -349,6 +552,7 @@ export const BbmRefillModal: React.FC<BbmRefillModalProps> = ({
       return;
     }
 
+    cancelOngoingAiScan();
     setIsSubmitting(true);
     setSubmitStep('Menyiapkan transaksi BBM...');
     try {
@@ -551,14 +755,271 @@ export const BbmRefillModal: React.FC<BbmRefillModalProps> = ({
         {/* Form */}
         <form onSubmit={handleSubmit} className="mt-4 space-y-4">
           
-          {/* Display Tanggal Pengisian (Sesuai tanggal sistem) */}
-          <div className="p-3 bg-slate-50 border border-slate-200 rounded-2xl flex items-center justify-between">
-            <div className="flex items-center gap-2">
-              <Calendar className="w-4 h-4 text-indigo-600 shrink-0" />
-              <span className="text-xs font-bold text-slate-800">
-                Tanggal Pengisian : <span className="text-indigo-600">{formattedSystemDate}</span>
-              </span>
+          {/* Display Tanggal Pengisian (Opsi B: Tetap sesuai tanggal sistem hari ini + peringatan jika tanggal nota berbeda) */}
+          <div className="space-y-2">
+            <div className="p-3 bg-slate-50 border border-slate-200 rounded-2xl flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Calendar className="w-4 h-4 text-indigo-600 shrink-0" />
+                <span className="text-xs font-bold text-slate-800">
+                  Tanggal Pengisian : <span className="text-indigo-600">{formattedSystemDate}</span>
+                </span>
+              </div>
+              {aiDetectedMeta?.tanggalNota && aiDetectedMeta.tanggalNota === tanggal && (
+                <span className="text-[10px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-full flex items-center gap-1 shrink-0">
+                  <CheckCircle2 className="w-3 h-3" /> Nota Sesuai
+                </span>
+              )}
             </div>
+
+            {aiReceiptDateMismatch && (
+              <div className="p-3 bg-amber-50 border border-amber-300 rounded-2xl flex items-start gap-2.5 text-xs text-amber-900">
+                <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                <div className="space-y-0.5">
+                  <p className="font-bold text-amber-950">
+                    Tanggal pada nota berbeda dari hari ini
+                  </p>
+                  <p className="text-[11px] text-amber-800 leading-relaxed">
+                    Tanggal nota terbaca <strong>{formatDateDisplay(aiReceiptDateMismatch)}</strong>, sedangkan tanggal pengisian tetap tercatat <strong>{formattedSystemDate}</strong>. Harap pastikan foto nota yang diambil sudah benar.
+                  </p>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Step 1: Photo Nota BBM (Dipindahkan ke atas agar langsung memicu Auto-Fill AI) */}
+          <div>
+            <label className="block text-xs font-bold text-slate-700 mb-1.5 flex items-center justify-between gap-2">
+              <span className="flex items-center gap-1.5">
+                <Camera className="w-3.5 h-3.5 text-amber-600" />
+                <span>Photo Nota BBM</span>
+                <span className="text-[10px] font-semibold text-indigo-600 bg-indigo-50 border border-indigo-100 px-1.5 py-0.5 rounded-md inline-flex items-center gap-1">
+                  <Sparkles className="w-2.5 h-2.5" /> Auto-Fill AI
+                </span>
+              </span>
+              {photoDataUrl ? (
+                <span className="text-[10px] font-bold text-emerald-600 flex items-center gap-1 shrink-0">
+                  <CheckCircle2 className="w-3 h-3" /> Foto Siap
+                </span>
+              ) : null}
+            </label>
+
+            {/* Compressing indicator */}
+            {isCompressing && (
+              <div className="mb-2 p-3 bg-amber-50 border border-amber-200 rounded-2xl flex items-center gap-2.5 text-xs text-amber-900 animate-pulse">
+                <RefreshCw className="w-4 h-4 text-amber-600 animate-spin shrink-0" />
+                <span>Mengompresi dan mengoptimalkan ukuran foto nota...</span>
+              </div>
+            )}
+
+            {/* Photo Captured Preview */}
+            {photoDataUrl ? (
+              <div className="space-y-2">
+                <div className="relative rounded-2xl overflow-hidden border border-slate-200 bg-slate-900">
+                  <img
+                    src={photoDataUrl}
+                    alt="Nota BBM"
+                    className="w-full h-44 object-cover"
+                  />
+                  <div className="absolute top-2 right-2 flex items-center gap-1.5">
+                    {!isScanningAi && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void runAiReceiptAutoFill(ocrImageRef.current || photoDataUrl, {
+                            allowOverwriteExisting: true
+                          });
+                        }}
+                        className="px-2.5 py-1.5 bg-indigo-600/95 hover:bg-indigo-700 text-white font-bold text-[11px] rounded-xl shadow-md transition-all flex items-center gap-1 cursor-pointer"
+                        title="Baca ulang nominal, tanggal & plat nomor dari foto nota dengan AI"
+                      >
+                        <Sparkles className="w-3 h-3" />
+                        <span>Baca AI</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        cancelOngoingAiScan();
+                        resetAiScanFeedback();
+                        ocrImageRef.current = null;
+                        setPhotoDataUrl(null);
+                        if (fileInputRef.current) fileInputRef.current.value = '';
+                        if (galleryInputRef.current) galleryInputRef.current.value = '';
+                      }}
+                      className="px-2.5 py-1.5 bg-white/95 hover:bg-white text-slate-800 font-bold text-[11px] rounded-xl shadow-md transition-all flex items-center gap-1 cursor-pointer"
+                    >
+                      <RefreshCw className="w-3 h-3 text-amber-600" />
+                      <span>Foto Ulang</span>
+                    </button>
+                  </div>
+                </div>
+
+                {/* Non-blocking AI scanning status */}
+                {isScanningAi && (
+                  <div className="p-2.5 bg-indigo-50 border border-indigo-200 rounded-2xl flex items-center justify-between gap-2 text-xs text-indigo-900">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <RefreshCw className="w-3.5 h-3.5 text-indigo-600 animate-spin shrink-0" />
+                      <span className="text-[11px] font-semibold">
+                        AI sedang membaca nominal, tanggal & plat nomor... (Anda tetap bisa mengetik manual)
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        cancelOngoingAiScan();
+                        setAiScanNotice({
+                          tone: 'info',
+                          message: 'Pembacaan AI dilewati. Silakan isi data secara manual.'
+                        });
+                      }}
+                      className="text-[10px] font-bold text-indigo-700 hover:text-indigo-950 underline shrink-0 cursor-pointer"
+                    >
+                      Lewati
+                    </button>
+                  </div>
+                )}
+
+                {!isScanningAi && aiScanNotice && (
+                  <div
+                    className={`p-2.5 rounded-2xl border flex items-start gap-2 text-[11px] leading-relaxed ${
+                      aiScanNotice.tone === 'success'
+                        ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                        : aiScanNotice.tone === 'warning'
+                          ? 'bg-amber-50 border-amber-200 text-amber-900'
+                          : 'bg-slate-50 border-slate-200 text-slate-700'
+                    }`}
+                  >
+                    {aiScanNotice.tone === 'success' ? (
+                      <Sparkles className="w-3.5 h-3.5 text-emerald-600 shrink-0 mt-0.5" />
+                    ) : aiScanNotice.tone === 'warning' ? (
+                      <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0 mt-0.5" />
+                    ) : (
+                      <AlertCircle className="w-3.5 h-3.5 text-slate-500 shrink-0 mt-0.5" />
+                    )}
+                    <span>{aiScanNotice.message}</span>
+                  </div>
+                )}
+              </div>
+            ) : isMobileUser ? (
+              /* Wajib Mobile User - Only Native Camera allowed */
+              <div>
+                <label className="w-full border-2 border-dashed border-amber-300/80 hover:border-amber-500 bg-amber-50/50 hover:bg-amber-50/90 rounded-2xl p-4 text-center cursor-pointer transition-all active:scale-[0.99] group flex flex-col items-center justify-center block">
+                  <div className="w-11 h-11 rounded-2xl bg-amber-100 text-amber-700 mx-auto flex items-center justify-center mb-1.5 shadow-xs group-hover:scale-105 group-hover:bg-amber-500 group-hover:text-white transition-all">
+                    <Camera className="w-5 h-5" />
+                  </div>
+                  <p className="text-xs font-bold text-slate-800 group-hover:text-amber-900 transition-colors">
+                    Foto Nota BBM (Isi Otomatis AI)
+                  </p>
+                  <p className="text-[10px] text-amber-700/80 mt-0.5 font-medium">
+                    Nominal & plat nomor terisi otomatis, tetap bisa diedit manual
+                  </p>
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    accept="image/*"
+                    capture="environment"
+                    onChange={handleFileCapture}
+                    className="hidden"
+                  />
+                </label>
+              </div>
+            ) : (
+              /* Non-Wajib Mobile User - Option for Native Camera or Gallery Upload */
+              <div className="grid grid-cols-2 gap-2.5">
+                <label className="p-3.5 bg-amber-50/80 hover:bg-amber-100/80 text-amber-800 border border-amber-200/80 rounded-2xl text-center flex flex-col items-center justify-center gap-1 transition-all text-xs font-bold cursor-pointer active:scale-[0.99] group">
+                  <Camera className="w-5 h-5 text-amber-600 mb-0.5 group-hover:scale-110 transition-transform" />
+                  <span>Kamera Bawaan HP</span>
+                  <span className="text-[9px] font-normal text-amber-700/80">Foto + Auto-Fill AI</span>
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    accept="image/*"
+                    capture="environment"
+                    onChange={handleFileCapture}
+                    className="hidden"
+                  />
+                </label>
+
+                <label className="p-3.5 bg-slate-50 hover:bg-indigo-50 hover:text-indigo-600 border border-slate-200 hover:border-indigo-200 rounded-2xl text-center flex flex-col items-center justify-center gap-1 transition-all text-xs font-bold text-slate-600 cursor-pointer active:scale-[0.99] group">
+                  <UploadCloud className="w-5 h-5 text-indigo-500 mb-0.5 group-hover:scale-110 transition-transform" />
+                  <span>Upload Galeri</span>
+                  <span className="text-[9px] font-normal text-slate-400">Pilih + Auto-Fill AI</span>
+                  <input
+                    ref={galleryInputRef}
+                    type="file"
+                    accept="image/*"
+                    onChange={handleFileCapture}
+                    className="hidden"
+                  />
+                </label>
+              </div>
+            )}
+          </div>
+
+          {/* Nominal */}
+          <div>
+            <label className="block text-xs font-bold text-slate-700 mb-1.5 flex items-center justify-between gap-2">
+              <span className="flex items-center gap-1.5">
+                <Coins className="w-3.5 h-3.5 text-amber-600" />
+                <span>Nominal Pengisian (Rp)</span>
+              </span>
+              {aiFilledFields.nominal && (
+                <span className="text-[10px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 rounded-md inline-flex items-center gap-1">
+                  <Sparkles className="w-2.5 h-2.5" /> Diisi AI
+                </span>
+              )}
+            </label>
+            <div className="relative">
+              <span className="absolute left-3.5 top-1/2 -translate-y-1/2 text-xs font-bold text-slate-400">
+                Rp
+              </span>
+              <input
+                type="text"
+                inputMode="numeric"
+                pattern="[0-9]*"
+                value={nominal}
+                onChange={(e) => {
+                  userEditedNominalRef.current = true;
+                  setAiFilledFields(prev => (prev.nominal ? { ...prev, nominal: false } : prev));
+                  setNominal(e.target.value.replace(/\D/g, ''));
+                }}
+                placeholder="0"
+                required
+                className="w-full pl-10 pr-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-slate-800 focus:bg-white focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20 outline-none transition-all"
+              />
+            </div>
+            {nominal && parseNumericValue(nominal) > 0 && (
+              <p className="text-[10px] text-indigo-600 font-bold mt-1">
+                Total Nominal: Rp {parseNumericValue(nominal).toLocaleString('id-ID')}
+              </p>
+            )}
+          </div>
+
+          {/* Keterangan (Plat Nomor Kendaraan) */}
+          <div>
+            <label className="block text-xs font-bold text-slate-700 mb-1.5 flex items-center justify-between gap-2">
+              <span className="flex items-center gap-1.5">
+                <FileText className="w-3.5 h-3.5 text-indigo-600" />
+                <span>Keterangan Pengisian BBM</span>
+              </span>
+              {aiFilledFields.keterangan && (
+                <span className="text-[10px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 rounded-md inline-flex items-center gap-1">
+                  <Sparkles className="w-2.5 h-2.5" /> Diisi AI
+                </span>
+              )}
+            </label>
+            <input
+              type="text"
+              value={keterangan}
+              onChange={(e) => {
+                userEditedKeteranganRef.current = true;
+                setAiFilledFields(prev => (prev.keterangan ? { ...prev, keterangan: false } : prev));
+                setKeterangan(e.target.value);
+              }}
+              placeholder="Isikan plat nomor kendaraan..."
+              required
+              className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-medium text-slate-800 focus:bg-white focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20 outline-none transition-all"
+            />
           </div>
 
           {/* Rencana Site ID / Lokasi (Multi-site ID support) */}
@@ -610,151 +1071,6 @@ export const BbmRefillModal: React.FC<BbmRefillModalProps> = ({
                   </div>
                 ) : null
               )
-            )}
-          </div>
-
-          {/* Nominal */}
-          <div>
-            <label className="block text-xs font-bold text-slate-700 mb-1.5 flex items-center gap-1.5">
-              <Coins className="w-3.5 h-3.5 text-amber-600" />
-              <span>Nominal Pengisian (Rp)</span>
-            </label>
-            <div className="relative">
-              <span className="absolute left-3.5 top-1/2 -translate-y-1/2 text-xs font-bold text-slate-400">
-                Rp
-              </span>
-              <input
-                type="text"
-                inputMode="numeric"
-                pattern="[0-9]*"
-                value={nominal}
-                onChange={(e) => setNominal(e.target.value.replace(/\D/g, ''))}
-                placeholder="0"
-                required
-                className="w-full pl-10 pr-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-slate-800 focus:bg-white focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20 outline-none transition-all"
-              />
-            </div>
-            {nominal && parseNumericValue(nominal) > 0 && (
-              <p className="text-[10px] text-indigo-600 font-bold mt-1">
-                Total Nominal: Rp {parseNumericValue(nominal).toLocaleString('id-ID')}
-              </p>
-            )}
-          </div>
-
-          {/* Keterangan */}
-          <div>
-            <label className="block text-xs font-bold text-slate-700 mb-1.5 flex items-center gap-1.5">
-              <FileText className="w-3.5 h-3.5 text-indigo-600" />
-              <span>Keterangan Pengisian BBM</span>
-            </label>
-            <input
-              type="text"
-              value={keterangan}
-              onChange={(e) => setKeterangan(e.target.value)}
-              placeholder="Isikan plat nomor kendaraan..."
-              required
-              className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-medium text-slate-800 focus:bg-white focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20 outline-none transition-all"
-            />
-          </div>
-
-          {/* Photo Nota BBM (Kamera) */}
-          <div>
-            <label className="block text-xs font-bold text-slate-700 mb-1.5 flex items-center justify-between">
-              <span className="flex items-center gap-1.5">
-                <Camera className="w-3.5 h-3.5 text-amber-600" />
-                <span>Photo Nota BBM</span>
-              </span>
-              {photoDataUrl ? (
-                <span className="text-[10px] font-bold text-emerald-600 flex items-center gap-1">
-                  <CheckCircle2 className="w-3 h-3" /> Foto Terverifikasi
-                </span>
-              ) : null}
-            </label>
-
-            {/* Compressing indicator */}
-            {isCompressing && (
-              <div className="mb-2 p-3 bg-amber-50 border border-amber-200 rounded-2xl flex items-center gap-2.5 text-xs text-amber-900 animate-pulse">
-                <RefreshCw className="w-4 h-4 text-amber-600 animate-spin shrink-0" />
-                <span>Mengompresi dan mengoptimalkan ukuran foto nota (~120KB)...</span>
-              </div>
-            )}
-
-            {/* Photo Captured Preview */}
-            {photoDataUrl ? (
-              <div className="relative rounded-2xl overflow-hidden border border-slate-200 bg-slate-900 group">
-                <img
-                  src={photoDataUrl}
-                  alt="Nota BBM"
-                  className="w-full h-48 object-cover"
-                />
-                <div className="absolute inset-0 bg-slate-900/40 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setPhotoDataUrl(null);
-                      if (fileInputRef.current) fileInputRef.current.value = '';
-                      if (galleryInputRef.current) galleryInputRef.current.value = '';
-                    }}
-                    className="px-3.5 py-1.5 bg-white/90 hover:bg-white text-slate-800 font-bold text-xs rounded-xl shadow-md transition-all flex items-center gap-1.5 cursor-pointer"
-                  >
-                    <RefreshCw className="w-3.5 h-3.5 text-amber-600" />
-                    Ambil Foto Ulang
-                  </button>
-                </div>
-              </div>
-            ) : isMobileUser ? (
-              /* Wajib Mobile User - Only Native Camera allowed */
-              <div>
-                <label className="w-full border-2 border-dashed border-amber-300/80 hover:border-amber-500 bg-amber-50/50 hover:bg-amber-50/90 rounded-2xl p-5 text-center cursor-pointer transition-all active:scale-[0.99] group flex flex-col items-center justify-center block">
-                  <div className="w-12 h-12 rounded-2xl bg-amber-100 text-amber-700 mx-auto flex items-center justify-center mb-2 shadow-xs group-hover:scale-105 group-hover:bg-amber-500 group-hover:text-white transition-all">
-                    <Camera className="w-6 h-6" />
-                  </div>
-                  <p className="text-xs font-bold text-slate-800 group-hover:text-amber-900 transition-colors">
-                    Buka Kamera HP
-                  </p>
-                  <p className="text-[10px] text-amber-700/80 mt-1 font-medium">
-                    Pengguna Wajib Mobile
-                  </p>
-                  <input
-                    ref={fileInputRef}
-                    type="file"
-                    accept="image/*"
-                    capture="environment"
-                    onChange={handleFileCapture}
-                    className="hidden"
-                  />
-                </label>
-              </div>
-            ) : (
-              /* Non-Wajib Mobile User - Option for Native Camera or Gallery Upload */
-              <div className="grid grid-cols-2 gap-2.5">
-                <label className="p-4 bg-amber-50/80 hover:bg-amber-100/80 text-amber-800 border border-amber-200/80 rounded-2xl text-center flex flex-col items-center justify-center gap-1.5 transition-all text-xs font-bold cursor-pointer active:scale-[0.99] group">
-                  <Camera className="w-6 h-6 text-amber-600 mb-0.5 group-hover:scale-110 transition-transform" />
-                  <span>Kamera Bawaan HP</span>
-                  <span className="text-[9px] font-normal text-amber-700/80">Foto Langsung</span>
-                  <input
-                    ref={fileInputRef}
-                    type="file"
-                    accept="image/*"
-                    capture="environment"
-                    onChange={handleFileCapture}
-                    className="hidden"
-                  />
-                </label>
-
-                <label className="p-4 bg-slate-50 hover:bg-indigo-50 hover:text-indigo-600 border border-slate-200 hover:border-indigo-200 rounded-2xl text-center flex flex-col items-center justify-center gap-1.5 transition-all text-xs font-bold text-slate-600 cursor-pointer active:scale-[0.99] group">
-                  <UploadCloud className="w-6 h-6 text-indigo-500 mb-0.5 group-hover:scale-110 transition-transform" />
-                  <span>Upload Galeri</span>
-                  <span className="text-[9px] font-normal text-slate-400">Pilih Berkas</span>
-                  <input
-                    ref={galleryInputRef}
-                    type="file"
-                    accept="image/*"
-                    onChange={handleFileCapture}
-                    className="hidden"
-                  />
-                </label>
-              </div>
             )}
           </div>
 

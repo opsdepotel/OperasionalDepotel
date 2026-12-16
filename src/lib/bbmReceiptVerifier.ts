@@ -315,3 +315,113 @@ export function triggerPostSaveBbmVerification(
     }
   })();
 }
+
+export interface ScanBbmReceiptAutoFillResult {
+  success: boolean;
+  offline?: boolean;
+  aborted?: boolean;
+  extracted?: ExtractedBbmReceiptData;
+  reason?: string;
+}
+
+/**
+ * Lightweight, non-blocking AI receipt scan specifically for assisting form auto-fill
+ * (e.g., BBM Duren Sawit). Never writes to Sheets, skips duplicate Sheets lookup,
+ * and never throws uncaught errors so manual entry always stays unblocked.
+ */
+export async function scanBbmReceiptForAutoFill(
+  params: {
+    imageBase64: string;
+    tanggalSystem: string;
+  },
+  options?: { timeoutMs?: number; signal?: AbortSignal }
+): Promise<ScanBbmReceiptAutoFillResult> {
+  const timeoutMs = options?.timeoutMs ?? 24000;
+
+  try {
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      return {
+        success: false,
+        offline: true,
+        reason: 'Perangkat sedang offline.',
+      };
+    }
+
+    if (!params.imageBase64 || !params.imageBase64.startsWith('data:image/')) {
+      return {
+        success: false,
+        reason: 'Format foto nota tidak valid.',
+      };
+    }
+
+    const controller = new AbortController();
+    const onExternalAbort = () => controller.abort();
+    if (options?.signal) {
+      if (options.signal.aborted) {
+        return { success: false, aborted: true, reason: 'Dibatalkan.' };
+      }
+      options.signal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+    try {
+      const res = await apiFetch('/api/ai/verify-bbm-receipt', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
+        body: JSON.stringify({
+          imageBase64: params.imageBase64,
+          nominalInput: 0,
+          tanggalInput: params.tanggalSystem,
+          platNomorInput: '',
+          vehicleType: '',
+          persistToSheet: false,
+          skipDuplicateCheck: true,
+        }),
+      });
+
+      const contentType = res.headers.get('content-type') || '';
+      if (!contentType.includes('application/json')) {
+        return {
+          success: false,
+          reason: 'Layanan AI sementara tidak merespons.',
+        };
+      }
+
+      const json = await res.json();
+      if (!json || !json.success || !json.extracted) {
+        return {
+          success: false,
+          reason: json?.reason || json?.error || 'AI belum dapat membaca data nota.',
+        };
+      }
+
+      const extracted = sanitizeExtractedReceiptData(json.extracted);
+      return {
+        success: true,
+        extracted,
+      };
+    } finally {
+      clearTimeout(timer);
+      if (options?.signal) {
+        options.signal.removeEventListener('abort', onExternalAbort);
+      }
+    }
+  } catch (err: any) {
+    if (err?.name === 'AbortError' || options?.signal?.aborted) {
+      return {
+        success: false,
+        aborted: Boolean(options?.signal?.aborted),
+        reason: options?.signal?.aborted
+          ? 'Pembacaan AI dibatalkan.'
+          : 'Waktu pembacaan AI habis. Silakan isi manual.',
+      };
+    }
+    return {
+      success: false,
+      offline: typeof navigator !== 'undefined' && !navigator.onLine,
+      reason: 'Pembacaan otomatis AI tidak tersedia. Silakan isi manual.',
+    };
+  }
+}
