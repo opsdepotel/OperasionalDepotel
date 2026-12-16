@@ -28,9 +28,10 @@ import { requireFirebaseAuth } from './authMiddleware.js';
 import { getServiceAccountAuth, getServerAccessToken } from '../lib/serverGoogleAuth.js';
 import {
   BbmVehicleType,
+  areBbmTransactionsDuplicate,
+  buildBbmTransactionSignature,
   evaluateBbmReceiptVerification,
   normalizeNoTransaksiForComparison,
-  normalizeReceiptDateToYmd,
   parseReceiptNominal,
   sanitizeExtractedReceiptData,
   sanitizeNoTransaksiBbm,
@@ -1192,6 +1193,10 @@ const BBM_RECEIPT_EXTRACTION_SCHEMA = {
       type: Type.STRING,
       description: 'Tanggal transaksi pembelian BBM pada struk dalam format YYYY-MM-DD (misal 2026-04-15). Perhatikan format tanggal Indonesia DD/MM/YYYY atau DD-MM-YY pada struk SPBU. Kosongkan ("") jika tidak terbaca.',
     },
+    waktuNota: {
+      type: Type.STRING,
+      description: 'Jam/waktu transaksi pembelian BBM yang tercetak pada struk dalam format 24 jam HH:MM (misal "14:32" atau "08:05"). Ambil jam dan menit transaksi, bukan nomor shift. Kosongkan ("") jika tidak tercetak atau tidak terbaca.',
+    },
     platNomorNota: {
       type: Type.STRING,
       description: 'Nomor polisi / plat nomor kendaraan yang tercetak pada struk SPBU (misal pada struk Pertalite mobil / MyPertamina), huruf kapital tanpa spasi/tanda baca (misal B1234XYZ). Kosongkan ("") jika tidak ada plat nomor pada struk (jangan mengarang atau mengambil kode SPBU/shift/nozzle).',
@@ -1207,6 +1212,10 @@ const BBM_RECEIPT_EXTRACTION_SCHEMA = {
     kodeSpbu: {
       type: Type.STRING,
       description: 'Nomor atau kode identitas SPBU yang tercetak pada struk (misal "34.134.08" atau "31.123.01"). Kosongkan ("") jika tidak terbaca.',
+    },
+    namaSpbu: {
+      type: Type.STRING,
+      description: 'Nama atau lokasi POM bensin / SPBU yang tercetak di bagian header atas struk (misal "SPBU 34.134.08 DUREN SAWIT", "SHELL ANTASARI", "BP KELAPA GADING", "VIVO BEKASI", "SPBU JL. RAYA BOGOR KM 28"). Ambil ringkas maksimal 1 baris nama/lokasi SPBU tanpa nomor telepon. Kosongkan ("") jika tidak tercetak atau tidak terbaca.',
     },
     isNonStandardHandwritten: {
       type: Type.BOOLEAN,
@@ -1361,6 +1370,9 @@ async function findDuplicateBbmTransactionOnServer(params: {
   noTransaksiNota: string;
   tanggalNota?: string;
   tanggalInput?: string;
+  waktuNota?: string;
+  kodeSpbu?: string;
+  namaSpbu?: string;
   nominalNota?: number | null;
   nominalInput?: number;
   googleAccessToken?: string;
@@ -1468,10 +1480,6 @@ async function findDuplicateBbmTransactionOnServer(params: {
     }
 
     const currentItemUpper = String(params.currentItemId || '').trim().toUpperCase();
-    const targetDateNota = normalizeReceiptDateToYmd(params.tanggalNota);
-    const targetDateInput = normalizeReceiptDateToYmd(params.tanggalInput);
-    const targetNominalNota = params.nominalNota ?? null;
-    const targetNominalInput = Number(params.nominalInput) || 0;
 
     // Resolve the current item's parent request UID if present in Laporan so we can label same-UID active item duplicates clearly
     let currentRequestUidUpper = '';
@@ -1512,24 +1520,25 @@ async function findDuplicateBbmTransactionOnServer(params: {
       }
       if (!candidateNoTrans) continue;
 
-      const rowNorm = normalizeNoTransaksiForComparison(candidateNoTrans);
-      if (!rowNorm || rowNorm !== targetNorm) continue;
-
-      // For short sequential numbers (< 6 chars), require BOTH date AND nominal to match
-      // so two different fuel refills with short receipt counters on the same date or same amount never collide
-      if (targetNorm.length < 6) {
-        const rowDate = normalizeReceiptDateToYmd(String(row[tanggalIdx] || ''));
-        const rowNominal = parseReceiptNominal(row[nominalIdx]);
-        const dateMatches =
-          Boolean(targetDateNota && rowDate === targetDateNota) ||
-          Boolean(targetDateInput && rowDate === targetDateInput);
-        const nominalMatches =
-          Boolean(targetNominalNota && rowNominal && Math.abs(rowNominal - targetNominalNota) <= 5) ||
-          Boolean(targetNominalInput > 0 && rowNominal && Math.abs(rowNominal - targetNominalInput) <= 5);
-        if (!dateMatches || !nominalMatches) {
-          continue;
+      const isDuplicate = areBbmTransactionsDuplicate(
+        {
+          noTransaksiNota: params.noTransaksiNota,
+          tanggalNota: params.tanggalNota,
+          tanggalInput: params.tanggalInput,
+          waktuNota: params.waktuNota,
+          kodeSpbu: params.kodeSpbu,
+          namaSpbu: params.namaSpbu,
+          nominalNota: params.nominalNota,
+          nominalInput: params.nominalInput,
+        },
+        {
+          signatureRaw: candidateNoTrans,
+          rowDate: String(row[tanggalIdx] || ''),
+          rowNominal: parseReceiptNominal(row[nominalIdx]),
         }
-      }
+      );
+
+      if (!isDuplicate) continue;
 
       const isSameRequestUid =
         Boolean(currentRequestUidUpper) && rowReqUid.toUpperCase() === currentRequestUidUpper;
@@ -1731,9 +1740,13 @@ async function updateLaporanBbmVerifiedOnServer(params: {
 }): Promise<boolean> {
   const cleanItemId = String(params.itemId || '').trim();
   const cleanBbmVerified = String(params.bbmVerified || '').trim();
-  const cleanNoTransaksi = params.rawNoTransaksiPreserve
-    ? String(params.noTransaksiBBM || '').trim().slice(0, 900)
-    : sanitizeNoTransaksiBbm(params.noTransaksiBBM);
+  const rawNoTransaksiStr = String(params.noTransaksiBBM || '').trim();
+  const cleanNoTransaksi =
+    params.rawNoTransaksiPreserve ||
+    rawNoTransaksiStr.toUpperCase().startsWith('BBM|') ||
+    rawNoTransaksiStr.toUpperCase().startsWith('TOL|')
+      ? rawNoTransaksiStr.slice(0, 900)
+      : sanitizeNoTransaksiBbm(rawNoTransaksiStr);
   if (!cleanItemId || !cleanBbmVerified) return false;
 
   const targetSpreadsheetId =
@@ -2136,9 +2149,10 @@ Tugas Anda adalah membaca teks apa adanya secara objektif dan akurat dari foto s
 Pedoman penting pembacaan struk SPBU Indonesia:
 1. **nominalNota**: Ambil angka TOTAL BAYAR / TOTAL HARGA / JUMLAH pembayaran BBM (angka bulat Rupiah tanpa pemisah ribuan). Jangan tertukar dengan Harga/Liter, Volume (Liter), Uang Tunai yang diberikan (Cash), atau Kembalian (Change).
 2. **tanggalNota**: Konversi tanggal transaksi pada struk ke format YYYY-MM-DD. Struk SPBU di Indonesia umumnya memakai format DD/MM/YYYY, DD-MM-YYYY, atau DD/MM/YY (hari dulu, lalu bulan). Jangan tertukar dengan jam atau nomor struk.
-3. **jenisBbm**: Baca nama produk BBM secara persis seperti tertulis pada struk (misal "Pertalite", "Pertamina Dex", "Dexlite", "Bio Solar", "Solar", "Pertamax", "Pertamax Turbo", "Shell Super", dll.). Bedakan dengan sangat teliti antara **Pertamina Dex** (termasuk singkatan P.DEX / PERTADEX) dengan **Dexlite** maupun **Pertalite**.
-4. **platNomorNota**: Baca Nomor Polisi / Plat Nomor kendaraan HANYA JIKA benar-benar tercetak pada struk (umumnya tercetak pada struk BBM Pertalite mobil / MyPertamina, misal "No. Plat: B 1234 XYZ" atau "Nopol: D1234ABC"). Hapus spasi dan simbol. JIKA TIDAK ADA plat nomor tercetak pada struk (misalnya struk sepeda motor atau Pertamax tanpa plat), WAJIB kosongkan "". Jangan pernah mengarang plat nomor dan jangan mengambil nomor SPBU (misal 34.134.xx), nomor pompa/nozzle, nomor shift, atau nomor transaksi sebagai plat nomor.
-5. **noTransaksiNota**: Baca Nomor/ID Transaksi yang tercetak pada struk SPBU. Periksa seluruh variasi label yang umum dipakai mesin printer SPBU (Pertamina, MyPertamina, Shell, BP, Vivo, AKR, maupun EDC/POS), antara lain:
+3. **waktuNota**: Baca jam/waktu transaksi pada struk dalam format 24 jam HH:MM (misal "14:32" atau "08:05"). Jangan tertukar dengan nomor shift, nomor pompa, atau tanggal. Kosongkan "" jika tidak tercetak/tidak terbaca.
+4. **jenisBbm**: Baca nama produk BBM secara persis seperti tertulis pada struk (misal "Pertalite", "Pertamina Dex", "Dexlite", "Bio Solar", "Solar", "Pertamax", "Pertamax Turbo", "Shell Super", dll.). Bedakan dengan sangat teliti antara **Pertamina Dex** (termasuk singkatan P.DEX / PERTADEX) dengan **Dexlite** maupun **Pertalite**.
+5. **platNomorNota**: Baca Nomor Polisi / Plat Nomor kendaraan HANYA JIKA benar-benar tercetak pada struk (umumnya tercetak pada struk BBM Pertalite mobil / MyPertamina, misal "No. Plat: B 1234 XYZ" atau "Nopol: D1234ABC"). Hapus spasi dan simbol. JIKA TIDAK ADA plat nomor tercetak pada struk (misalnya struk sepeda motor atau Pertamax tanpa plat), WAJIB kosongkan "". Jangan pernah mengarang plat nomor dan jangan mengambil nomor SPBU (misal 34.134.xx), nomor pompa/nozzle, nomor shift, atau nomor transaksi sebagai plat nomor.
+6. **noTransaksiNota**: Baca Nomor/ID Transaksi yang tercetak pada struk SPBU. Periksa seluruh variasi label yang umum dipakai mesin printer SPBU (Pertamina, MyPertamina, Shell, BP, Vivo, AKR, maupun EDC/POS), antara lain:
    - **No. Trans** / **No.Trans** / **Nomor Transaksi** / **ID Transaksi** / **Kode Transaksi**
    - **No. Nota** / **Nomor Nota** / **No. Struk** / **Nomor Struk** / **No. Bon**
    - **No. Urut** / **Urut** / **Seq No.** / **Sequence No.**
@@ -2146,9 +2160,10 @@ Pedoman penting pembacaan struk SPBU Indonesia:
    - **Receipt No.** / **Receipt ID** / **Bill No.** / **Doc No.** / **No. Dokumen** / **Invoice No.** / **Inv No.**
    - **Ref No.** / **No. Ref** / **Reff No.** / **Trace No.** / **STAN**
    - *Petunjuk posisi*: Pada struk SPBU Pertamina/standar, baris nomor transaksi biasanya terletak di bagian atas struk (di bawah header nama/alamat SPBU, berdekatan dengan baris Tanggal, Jam, Shift, atau Operator) atau di bagian bawah pada struk MyPertamina/EDC. Jika huruf label di sebelah kiri agak pudar/terpotong (misal hanya tampak "...Trans : 104829" atau "No. ... : 0045812"), tetap ambil angka nomor transaksinya. Ambil kode/angkanya saja tanpa label. Jangan tertukar dengan Nomor/Kode SPBU (misal 34.134.xx), Nomor Shift (biasanya 1 digit di baris Shift), Nomor Pompa/Nozzle/Selang, Jam (HH:MM), atau Plat Nomor. Jika benar-benar tidak ada atau tidak terbaca, kosongkan "".
-6. **kodeSpbu**: Baca Nomor/Kode SPBU jika tercetak pada header struk (misal "34.134.08" atau "31.123.01"). Kosongkan "" jika tidak terbaca.
-7. **isNonStandardHandwritten**: Isi **true** JIKA nota tersebut merupakan nota BBM non-standar yang ditulis tangan (misal bon kontan / kuitansi manual / nota warung atau eceran tulis tangan, atau kertas nota yang tanggal/nominal/jenis BBM-nya ditulis menggunakan pulpen/tulisan tangan, BUKAN hasil cetakan mesin printer SPBU). Isi **false** jika merupakan struk cetak mesin SPBU resmi (meskipun ada coretan kecil/paraf di tepi kertas, selama rincian transaksi utama seperti produk BBM, liter, tanggal, dan total harga tercetak oleh mesin printer SPBU).
-8. **confidence**: Berikan skor kejujuran 0–100. Turunkan di bawah 70 jika kertas thermal pudar, terlipat, buram, silau, atau angka sulit dipastikan.`;
+7. **kodeSpbu**: Baca Nomor/Kode SPBU jika tercetak pada header struk (misal "34.134.08" atau "31.123.01"). Kosongkan "" jika tidak terbaca.
+8. **namaSpbu**: Baca nama atau lokasi POM bensin / SPBU dari header bagian atas struk (misal "SPBU 34.134.08 DUREN SAWIT", "SHELL ANTASARI", "BP KELAPA GADING", "VIVO BEKASI", "SPBU JL. RAYA BOGOR KM 28"). Ringkas maksimal 1 baris tanpa nomor telepon. Kosongkan "" jika tidak tercetak/tidak terbaca.
+9. **isNonStandardHandwritten**: Isi **true** JIKA nota tersebut merupakan nota BBM non-standar yang ditulis tangan (misal bon kontan / kuitansi manual / nota warung atau eceran tulis tangan, atau kertas nota yang tanggal/nominal/jenis BBM-nya ditulis menggunakan pulpen/tulisan tangan, BUKAN hasil cetakan mesin printer SPBU). Isi **false** jika merupakan struk cetak mesin SPBU resmi (meskipun ada coretan kecil/paraf di tepi kertas, selama rincian transaksi utama seperti produk BBM, liter, tanggal, dan total harga tercetak oleh mesin printer SPBU).
+10. **confidence**: Berikan skor kejujuran 0–100. Turunkan di bawah 70 jika kertas thermal pudar, terlipat, buram, silau, atau angka sulit dipastikan.`;
 
     let ai: GoogleGenAI;
     try {
@@ -2309,9 +2324,11 @@ Pedoman penting pembacaan struk SPBU Indonesia:
                   ? fbExt.nominalNota
                   : finalExtracted.nominalNota,
               tanggalNota: fbExt.tanggalNota || finalExtracted.tanggalNota,
+              waktuNota: fbExt.waktuNota || finalExtracted.waktuNota,
               platNomorNota: fbExt.platNomorNota || finalExtracted.platNomorNota,
               jenisBbm: fbExt.jenisBbm || finalExtracted.jenisBbm,
               kodeSpbu: fbExt.kodeSpbu || finalExtracted.kodeSpbu,
+              namaSpbu: fbExt.namaSpbu || finalExtracted.namaSpbu,
               noTransaksiNota: fbExt.noTransaksiNota || finalExtracted.noTransaksiNota,
               confidence: Math.max(fbExt.confidence || 0, finalExtracted.confidence || 0),
             };
@@ -2363,7 +2380,7 @@ Pedoman penting pembacaan struk SPBU Indonesia:
       });
     }
 
-    // Check if the extracted transaction number has already been used in another active Laporan item
+    // Check if the extracted transaction (No. Transaksi + Tanggal + Waktu + SPBU) has already been used in another active Laporan item
     if (finalExtracted.noTransaksiNota) {
       const duplicateMatch = await findDuplicateBbmTransactionOnServer({
         spreadsheetId,
@@ -2371,6 +2388,9 @@ Pedoman penting pembacaan struk SPBU Indonesia:
         noTransaksiNota: finalExtracted.noTransaksiNota,
         tanggalNota: finalExtracted.tanggalNota,
         tanggalInput: cleanedTanggalInput,
+        waktuNota: finalExtracted.waktuNota,
+        kodeSpbu: finalExtracted.kodeSpbu,
+        namaSpbu: finalExtracted.namaSpbu,
         nominalNota: finalExtracted.nominalNota,
         nominalInput: parsedNominalInput,
         googleAccessToken,
@@ -2385,13 +2405,23 @@ Pedoman penting pembacaan struk SPBU Indonesia:
       }
     }
 
+    const storedNoTransaksiBbm = buildBbmTransactionSignature({
+      noTransaksiNota: finalExtracted.noTransaksiNota,
+      tanggalNota: finalExtracted.tanggalNota,
+      tanggalInput: cleanedTanggalInput,
+      waktuNota: finalExtracted.waktuNota,
+      kodeSpbu: finalExtracted.kodeSpbu,
+      namaSpbu: finalExtracted.namaSpbu,
+    });
+
     let persistedToSheet = false;
     if (persistToSheet && itemId && finalEvaluation.bbmVerified) {
       persistedToSheet = await updateLaporanBbmVerifiedOnServer({
         spreadsheetId,
         itemId: String(itemId),
         bbmVerified: finalEvaluation.bbmVerified,
-        noTransaksiBBM: finalExtracted.noTransaksiNota || '',
+        noTransaksiBBM: storedNoTransaksiBbm,
+        rawNoTransaksiPreserve: true,
         googleAccessToken,
       });
     }
@@ -2399,7 +2429,7 @@ Pedoman penting pembacaan struk SPBU Indonesia:
     return res.json({
       success: true,
       bbmVerified: finalEvaluation.bbmVerified,
-      noTransaksiBBM: finalExtracted.noTransaksiNota || '',
+      noTransaksiBBM: storedNoTransaksiBbm,
       persistedToSheet,
       modelUsed,
       escalated,

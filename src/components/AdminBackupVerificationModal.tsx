@@ -9,7 +9,7 @@ import { BudgetRequest, RequestStatus, UsageReportItem, UserActivity, UserProfil
 import { useBackHandler } from '../hooks/useBackHandler';
 import { fetchAllBbmUsageItems, SPREADSHEET_ID } from '../lib/googleApi';
 import { buildKnownPlatIndex, KnownPlatRecord, sanitizePlatNomor } from '../lib/platNomorUtils';
-import { BbmVehicleType } from '../lib/bbmReceiptVerificationLogic';
+import { BbmVehicleType, formatBbmNoTransaksiDisplay } from '../lib/bbmReceiptVerificationLogic';
 import { verifyBbmReceiptOnServer } from '../lib/bbmReceiptVerifier';
 import {
   X,
@@ -568,7 +568,8 @@ export const AdminBackupVerificationModal: React.FC<AdminBackupVerificationModal
         return;
       }
 
-      const detectedNoTrans = res.extracted?.noTransaksiNota || '';
+      const detectedNoTrans = res.noTransaksiBBM || res.extracted?.noTransaksiNota || '';
+      const detectedDisplay = formatBbmNoTransaksiDisplay(detectedNoTrans);
       await onUpdateBbmVerified(
         item,
         res.bbmVerified,
@@ -592,7 +593,7 @@ export const AdminBackupVerificationModal: React.FC<AdminBackupVerificationModal
         )
       );
       setLastVerifiedInfo(
-        `Hasil AI untuk ${item.requestId} (${formatDisplayDate(item.tanggalPenggunaan)}): "${res.bbmVerified}"${detectedNoTrans ? ` (No. Trans: ${detectedNoTrans})` : ''} telah disimpan.`
+        `Hasil AI untuk ${item.requestId} (${formatDisplayDate(item.tanggalPenggunaan)}): "${res.bbmVerified}"${detectedDisplay.noTransaksi ? ` (No. Trans: ${detectedDisplay.noTransaksi}${detectedDisplay.metaText ? ` • ${detectedDisplay.metaText}` : ''})` : ''} telah disimpan.`
       );
     } catch (err: any) {
       setErrorMessage(err?.message || 'Gagal menyimpan hasil cek AI ke Google Sheets.');
@@ -1021,14 +1022,20 @@ export const AdminBackupVerificationModal: React.FC<AdminBackupVerificationModal
                                     <span>Belum Diverifikasi</span>
                                   </span>
                                 )}
-                                {item.noTransaksiBBM && (
-                                  <span
-                                    className="inline-flex items-center gap-1 text-[10px] font-mono font-semibold text-slate-600 bg-slate-100 border border-slate-200 px-1.5 py-0.5 rounded"
-                                    title={`Nomor Transaksi Struk BBM: ${item.noTransaksiBBM}`}
-                                  >
-                                    No. Trans: {item.noTransaksiBBM}
-                                  </span>
-                                )}
+                                {item.noTransaksiBBM && (() => {
+                                  const noTransDisplay = formatBbmNoTransaksiDisplay(item.noTransaksiBBM);
+                                  return (
+                                    <span
+                                      className="inline-flex items-center gap-1 text-[10px] font-mono font-semibold text-slate-600 bg-slate-100 border border-slate-200 px-1.5 py-0.5 rounded max-w-full"
+                                      title={noTransDisplay.tooltipText}
+                                    >
+                                      <span className="truncate">
+                                        No. Trans: {noTransDisplay.noTransaksi}
+                                        {noTransDisplay.metaText ? ` • ${noTransDisplay.metaText}` : ''}
+                                      </span>
+                                    </span>
+                                  );
+                                })()}
                               </div>
                               {item.keterangan && (
                                 <p
@@ -1202,14 +1209,20 @@ export const AdminBackupVerificationModal: React.FC<AdminBackupVerificationModal
                                 <span>Belum Diverifikasi (Kosong)</span>
                               </span>
                             )}
-                            {item.noTransaksiBBM && (
-                              <span
-                                className="inline-flex items-center gap-1 text-[10px] font-mono font-semibold text-slate-600 bg-slate-100 border border-slate-200 px-2 py-0.5 rounded-lg"
-                                title={`Nomor Transaksi Struk BBM: ${item.noTransaksiBBM}`}
-                              >
-                                No. Trans: {item.noTransaksiBBM}
-                              </span>
-                            )}
+                            {item.noTransaksiBBM && (() => {
+                              const noTransDisplay = formatBbmNoTransaksiDisplay(item.noTransaksiBBM);
+                              return (
+                                <span
+                                  className="inline-flex items-center gap-1 text-[10px] font-mono font-semibold text-slate-600 bg-slate-100 border border-slate-200 px-2 py-0.5 rounded-lg max-w-full"
+                                  title={noTransDisplay.tooltipText}
+                                >
+                                  <span className="truncate">
+                                    No. Trans: {noTransDisplay.noTransaksi}
+                                    {noTransDisplay.metaText ? ` • ${noTransDisplay.metaText}` : ''}
+                                  </span>
+                                </span>
+                              );
+                            })()}
                           </div>
                         </div>
 

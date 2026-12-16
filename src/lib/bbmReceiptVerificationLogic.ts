@@ -10,10 +10,12 @@ export interface ExtractedBbmReceiptData {
   confidence: number; // 0 - 100
   nominalNota: number | null; // integer Rupiah on receipt
   tanggalNota: string; // YYYY-MM-DD or ''
+  waktuNota?: string; // HH:MM (24-hour) or ''
   platNomorNota: string; // sanitized uppercase alphanumeric e.g. 'B1234XYZ' or ''
   jenisBbm: string; // e.g. 'Pertalite', 'Pertamax', 'Solar', 'Dexlite', etc.
   noTransaksiNota: string; // sanitized receipt transaction number e.g. '045812' or ''
   kodeSpbu?: string; // optional SPBU code e.g. '34.134.08' or ''
+  namaSpbu?: string; // optional SPBU / fuel station name e.g. 'SPBU 34.134.08 DUREN SAWIT' or 'SHELL ANTASARI'
   isNonStandardHandwritten?: boolean; // true if receipt is handwritten / non-standard SPBU receipt
   summary: string;
 }
@@ -296,6 +298,500 @@ export function normalizeNoTransaksiForComparison(raw?: string | null): string {
   return alnum;
 }
 
+/**
+ * Normalizes printed receipt time strings into 24-hour "HH:MM" format.
+ * Supports "14:32", "14:32:05", "14.32 WIB", "2026-12-15 14:32:10", "2:32 PM", etc.
+ */
+export function normalizeReceiptTimeToHm(raw?: string | null): string {
+  const str = String(raw || '').trim();
+  if (!str) return '';
+
+  // Match HH:MM(:SS)? or HH.MM(.SS)? with optional AM/PM
+  const match = str.match(/(?:^|[\sT])(\d{1,2})[:.](\d{2})(?:[:.]\d{2})?(?:\s*(AM|PM))?(?:\s*(?:WIB|WITA|WIT))?(?:\b|$)/i);
+  if (!match) return '';
+
+  let hour = parseInt(match[1], 10);
+  const minute = parseInt(match[2], 10);
+  const meridiem = (match[3] || '').toUpperCase();
+
+  if (meridiem === 'PM' && hour >= 1 && hour <= 11) {
+    hour += 12;
+  } else if (meridiem === 'AM' && hour === 12) {
+    hour = 0;
+  }
+
+  if (Number.isNaN(hour) || Number.isNaN(minute) || hour < 0 || hour > 23 || minute < 0 || minute > 59) {
+    return '';
+  }
+
+  return `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`;
+}
+
+export function timeHmToMinutes(hm?: string | null): number | null {
+  const normalized = normalizeReceiptTimeToHm(hm);
+  if (!normalized) return null;
+  const [hStr, mStr] = normalized.split(':');
+  const h = parseInt(hStr, 10);
+  const m = parseInt(mStr, 10);
+  if (Number.isNaN(h) || Number.isNaN(m)) return null;
+  return h * 60 + m;
+}
+
+const SPBU_FILLER_TOKENS = new Set([
+  'PT',
+  'CV',
+  'UD',
+  'TBK',
+  'PERSERO',
+  'PERTAMINA',
+  'PATRA',
+  'NIAGA',
+  'RETAIL',
+  'SPBU',
+  'PASTI',
+  'PAS',
+  'PRIMA',
+  'POM',
+  'BENSIN',
+  'STATION',
+  'FUEL',
+  'GAS',
+  'JL',
+  'JLN',
+  'JALAN',
+  'RAYA',
+  'NO',
+  'KM',
+  'RT',
+  'RW',
+  'KEL',
+  'KEC',
+  'KOTA',
+  'KAB',
+  'KABUPATEN',
+  'PROV',
+  'INDONESIA',
+  'TERIMA',
+  'KASIH',
+]);
+
+const SPBU_BRAND_TOKENS = new Set([
+  'PERTAMINA',
+  'SHELL',
+  'BP',
+  'AKR',
+  'VIVO',
+  'TOTAL',
+  'EXXON',
+  'MOBIL',
+  'PETRONAS',
+]);
+
+/**
+ * Extracts normalized numeric SPBU code (e.g. "34.134.08" -> "3413408").
+ * Also inspects namaSpbu when kodeSpbu is omitted (e.g. "SPBU 34.134.08 DUREN SAWIT").
+ */
+export function extractNormalizedSpbuCode(kodeSpbu?: string | null, namaSpbu?: string | null): string {
+  const rawKode = String(kodeSpbu || '').trim();
+  if (rawKode) {
+    // Prefer standard Indonesian SPBU dotted/hyphenated code if present
+    const codeMatch = rawKode.match(/\b([1-9]\d)[.\-\s]?(\d{3})[.\-\s]?(\d{2})\b/);
+    if (codeMatch) {
+      return `${codeMatch[1]}${codeMatch[2]}${codeMatch[3]}`;
+    }
+    const digitsOnly = rawKode.replace(/[^0-9]/g, '');
+    if (digitsOnly.length >= 5 && digitsOnly.length <= 10 && !/^0+$/.test(digitsOnly)) {
+      return digitsOnly;
+    }
+  }
+
+  const rawNama = String(namaSpbu || '').trim();
+  if (rawNama) {
+    const codeInName = rawNama.match(/\b([1-9]\d)[.\-\s](\d{3})[.\-\s](\d{2})\b/);
+    if (codeInName) {
+      return `${codeInName[1]}${codeInName[2]}${codeInName[3]}`;
+    }
+  }
+
+  return '';
+}
+
+export function sanitizeSpbuText(raw?: string | null): string {
+  const cleaned = String(raw || '')
+    .replace(/[|\r\n\t]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return '';
+  const upper = cleaned.toUpperCase();
+  if (['NULL', 'NONE', 'UNDEFINED', 'N/A', 'NA', 'TIDAK ADA', 'TIDAK TERBACA', '-'].includes(upper)) {
+    return '';
+  }
+  return cleaned.slice(0, 80);
+}
+
+export function buildSpbuDisplayLabel(kodeSpbu?: string | null, namaSpbu?: string | null): string {
+  const cleanKode = sanitizeSpbuText(kodeSpbu).slice(0, 20);
+  const cleanNama = sanitizeSpbuText(namaSpbu);
+
+  if (cleanKode && cleanNama) {
+    const kodeDigits = cleanKode.replace(/[^0-9]/g, '');
+    const namaDigits = cleanNama.replace(/[^0-9]/g, '');
+    if (kodeDigits && namaDigits.includes(kodeDigits)) {
+      return cleanNama.slice(0, 56);
+    }
+    return `${cleanKode} - ${cleanNama}`.slice(0, 56);
+  }
+  return (cleanKode || cleanNama).slice(0, 56);
+}
+
+function tokenizeSpbuNameForComparison(raw?: string | null): {
+  allTokens: string[];
+  locationTokens: string[];
+  brandTokens: string[];
+} {
+  const clean = String(raw || '')
+    .toUpperCase()
+    .replace(/[^A-Z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (!clean) {
+    return { allTokens: [], locationTokens: [], brandTokens: [] };
+  }
+
+  const rawTokens = clean.split(' ').filter((t) => t.length >= 2);
+  const brandTokens: string[] = [];
+  const locationTokens: string[] = [];
+  const allTokens: string[] = [];
+
+  for (const token of rawTokens) {
+    if (SPBU_BRAND_TOKENS.has(token)) {
+      if (!brandTokens.includes(token)) brandTokens.push(token);
+      if (!allTokens.includes(token)) allTokens.push(token);
+      continue;
+    }
+    if (SPBU_FILLER_TOKENS.has(token)) continue;
+    // Skip standalone short numbers like "12" unless it's a long SPBU code
+    if (/^\d+$/.test(token) && token.length < 5) continue;
+    if (!locationTokens.includes(token)) locationTokens.push(token);
+    if (!allTokens.includes(token)) allTokens.push(token);
+  }
+
+  return { allTokens, locationTokens, brandTokens };
+}
+
+/**
+ * Compares two SPBU station identities.
+ * Returns:
+ * - true: same station
+ * - false: clearly different stations
+ * - null: insufficient station metadata on at least one side
+ */
+export function compareSpbuIdentities(
+  a: { spbuCode?: string; spbuLabel?: string },
+  b: { spbuCode?: string; spbuLabel?: string }
+): boolean | null {
+  const codeA = extractNormalizedSpbuCode(a.spbuCode, a.spbuLabel);
+  const codeB = extractNormalizedSpbuCode(b.spbuCode, b.spbuLabel);
+
+  // 1. Both have numeric SPBU codes (e.g. Pertamina 3413408 vs 3413412) -> definitive comparison
+  if (codeA && codeB) {
+    return codeA === codeB;
+  }
+
+  const labelA = sanitizeSpbuText(a.spbuLabel || a.spbuCode);
+  const labelB = sanitizeSpbuText(b.spbuLabel || b.spbuCode);
+  if (!labelA || !labelB) {
+    return null;
+  }
+
+  const tokA = tokenizeSpbuNameForComparison(labelA);
+  const tokB = tokenizeSpbuNameForComparison(labelB);
+
+  // If both identify a specific fuel brand and brands differ (e.g. SHELL vs BP / VIVO / PERTAMINA), clearly different
+  if (tokA.brandTokens.length > 0 && tokB.brandTokens.length > 0) {
+    const sharesBrand = tokA.brandTokens.some((bt) => tokB.brandTokens.includes(bt));
+    if (!sharesBrand) return false;
+  }
+
+  // Compare location/specific tokens when both sides have them
+  if (tokA.locationTokens.length > 0 && tokB.locationTokens.length > 0) {
+    const locMatches = tokA.locationTokens.filter((ta) =>
+      tokB.locationTokens.some(
+        (tb) => ta === tb || (ta.length >= 4 && tb.length >= 4 && (ta.includes(tb) || tb.includes(ta)))
+      )
+    );
+    if (locMatches.length > 0) {
+      return true;
+    }
+    return false;
+  }
+
+  // Fallback normalized alphanumeric string comparison when location tokens couldn't be separated
+  const compactA = labelA.toUpperCase().replace(/[^A-Z0-9]/g, '');
+  const compactB = labelB.toUpperCase().replace(/[^A-Z0-9]/g, '');
+  if (compactA.length >= 4 && compactB.length >= 4) {
+    if (compactA === compactB || compactA.includes(compactB) || compactB.includes(compactA)) {
+      return true;
+    }
+    // If one side has only a generic brand (e.g. "PERTAMINA") and the other has a Pertamina code, treat as inconclusive
+    if (
+      (tokA.locationTokens.length === 0 && tokA.brandTokens.length > 0) ||
+      (tokB.locationTokens.length === 0 && tokB.brandTokens.length > 0)
+    ) {
+      return null;
+    }
+    return false;
+  }
+
+  return null;
+}
+
+export interface ParsedBbmTransactionSignature {
+  raw: string;
+  isStructured: boolean;
+  noTransaksi: string;
+  noTransaksiNorm: string;
+  tanggalYmd: string;
+  waktuHm: string;
+  spbuLabel: string;
+  spbuCode: string;
+}
+
+/**
+ * Builds structured BBM transaction fingerprint stored in NoTransaksiBBM column:
+ * Format: BBM|<noTransaksi>|<YYYY-MM-DD>|<HH:MM>|<kode/nama SPBU>
+ * Falls back to plain sanitized transaction number only if noTransaksi exists without metadata.
+ */
+export function buildBbmTransactionSignature(params: {
+  noTransaksiNota?: string | null;
+  tanggalNota?: string | null;
+  tanggalInput?: string | null;
+  waktuNota?: string | null;
+  kodeSpbu?: string | null;
+  namaSpbu?: string | null;
+}): string {
+  const cleanNoTrans = sanitizeNoTransaksiBbm(params.noTransaksiNota);
+  if (!cleanNoTrans) return '';
+
+  const dateYmd =
+    normalizeReceiptDateToYmd(params.tanggalNota) || normalizeReceiptDateToYmd(params.tanggalInput);
+  const timeHm = normalizeReceiptTimeToHm(params.waktuNota);
+  const spbuLabel = buildSpbuDisplayLabel(params.kodeSpbu, params.namaSpbu);
+
+  if (!dateYmd && !timeHm && !spbuLabel) {
+    return cleanNoTrans;
+  }
+
+  return `BBM|${cleanNoTrans}|${dateYmd}|${timeHm}|${spbuLabel}`;
+}
+
+/**
+ * Parses either structured ("BBM|noTrans|YYYY-MM-DD|HH:MM|SPBU") or legacy plain NoTransaksiBBM strings.
+ * Returns null for empty strings or Toll signatures ("TOL|...").
+ */
+export function parseBbmTransactionSignature(
+  raw?: string | null,
+  fallbackDate?: string | null
+): ParsedBbmTransactionSignature | null {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return null;
+  if (trimmed.toUpperCase().startsWith('TOL|')) return null;
+
+  if (trimmed.toUpperCase().startsWith('BBM|')) {
+    const parts = trimmed.split('|');
+    const noTransaksi = sanitizeNoTransaksiBbm(parts[1] || '');
+    const noTransaksiNorm = normalizeNoTransaksiForComparison(noTransaksi);
+    if (!noTransaksi || !noTransaksiNorm) return null;
+
+    const tanggalYmd =
+      normalizeReceiptDateToYmd(parts[2] || '') || normalizeReceiptDateToYmd(fallbackDate);
+    const waktuHm = normalizeReceiptTimeToHm(parts[3] || '');
+    const spbuLabel = sanitizeSpbuText(parts.slice(4).join(' '));
+    const spbuCode = extractNormalizedSpbuCode(spbuLabel, spbuLabel);
+
+    return {
+      raw: trimmed,
+      isStructured: true,
+      noTransaksi,
+      noTransaksiNorm,
+      tanggalYmd,
+      waktuHm,
+      spbuLabel,
+      spbuCode,
+    };
+  }
+
+  // Legacy plain transaction number
+  const noTransaksi = sanitizeNoTransaksiBbm(trimmed);
+  const noTransaksiNorm = normalizeNoTransaksiForComparison(noTransaksi);
+  if (!noTransaksi || !noTransaksiNorm) return null;
+
+  return {
+    raw: trimmed,
+    isStructured: false,
+    noTransaksi,
+    noTransaksiNorm,
+    tanggalYmd: normalizeReceiptDateToYmd(fallbackDate),
+    waktuHm: '',
+    spbuLabel: '',
+    spbuCode: '',
+  };
+}
+
+/**
+ * Formats stored NoTransaksiBBM (structured or legacy) into clean display text for UI badges/tooltips.
+ */
+export function formatBbmNoTransaksiDisplay(raw?: string | null): {
+  noTransaksi: string;
+  waktuHm: string;
+  spbuLabel: string;
+  metaText: string;
+  tooltipText: string;
+} {
+  const parsed = parseBbmTransactionSignature(raw);
+  if (!parsed) {
+    const clean = String(raw || '').trim();
+    return {
+      noTransaksi: clean,
+      waktuHm: '',
+      spbuLabel: '',
+      metaText: '',
+      tooltipText: clean,
+    };
+  }
+
+  const metaParts: string[] = [];
+  if (parsed.waktuHm) metaParts.push(parsed.waktuHm);
+  if (parsed.spbuLabel) metaParts.push(parsed.spbuLabel);
+  const metaText = metaParts.join(' • ');
+  const tooltipParts = [`No. Trans: ${parsed.noTransaksi}`];
+  if (parsed.tanggalYmd) tooltipParts.push(`Tgl: ${parsed.tanggalYmd}`);
+  if (parsed.waktuHm) tooltipParts.push(`Jam: ${parsed.waktuHm}`);
+  if (parsed.spbuLabel) tooltipParts.push(`SPBU: ${parsed.spbuLabel}`);
+
+  return {
+    noTransaksi: parsed.noTransaksi,
+    waktuHm: parsed.waktuHm,
+    spbuLabel: parsed.spbuLabel,
+    metaText,
+    tooltipText: tooltipParts.join(' | '),
+  };
+}
+
+/**
+ * Multi-factor BBM duplicate evaluation combining:
+ * 1. Transaction number (required)
+ * 2. Receipt date (blocks cross-day collisions)
+ * 3. Receipt time HH:MM within ±1 minute tolerance (blocks different-hour collisions)
+ * 4. SPBU station code/name identity (blocks cross-station collisions)
+ * 5. Nominal confirmation fallback when comparing against legacy rows or faded receipts lacking time/SPBU
+ */
+export function areBbmTransactionsDuplicate(
+  target: {
+    noTransaksiNota?: string | null;
+    tanggalNota?: string | null;
+    tanggalInput?: string | null;
+    waktuNota?: string | null;
+    kodeSpbu?: string | null;
+    namaSpbu?: string | null;
+    nominalNota?: number | null;
+    nominalInput?: number | null;
+  },
+  candidate: {
+    signatureRaw?: string | null;
+    rowDate?: string | null;
+    rowNominal?: number | null;
+  }
+): boolean {
+  const targetNorm = normalizeNoTransaksiForComparison(target.noTransaksiNota);
+  if (!targetNorm) return false;
+
+  const candParsed = parseBbmTransactionSignature(candidate.signatureRaw, candidate.rowDate);
+  if (!candParsed || candParsed.noTransaksiNorm !== targetNorm) return false;
+
+  // 1. Date comparison (receipt date preferred, input date as secondary fallback)
+  const targetDateNota = normalizeReceiptDateToYmd(target.tanggalNota);
+  const targetDateInput = normalizeReceiptDateToYmd(target.tanggalInput);
+  const candDateSig = candParsed.tanggalYmd;
+  const candDateRow = normalizeReceiptDateToYmd(candidate.rowDate);
+  const candDates = [candDateSig, candDateRow].filter(Boolean);
+  const targetDates = [targetDateNota, targetDateInput].filter(Boolean);
+
+  let dateMatched = false;
+  if (targetDates.length > 0 && candDates.length > 0) {
+    // If both have receipt-level dates (AI extracted), compare those directly first
+    if (targetDateNota && candDateSig) {
+      if (targetDateNota !== candDateSig) return false;
+      dateMatched = true;
+    } else {
+      const anyMatch = targetDates.some((td) => candDates.includes(td));
+      if (!anyMatch) return false;
+      dateMatched = true;
+    }
+  }
+
+  // 2. Time comparison (HH:MM with ±1 minute OCR tolerance)
+  const targetMin = timeHmToMinutes(target.waktuNota);
+  const candMin = timeHmToMinutes(candParsed.waktuHm);
+  let timeStatus: boolean | null = null;
+  if (targetMin !== null && candMin !== null) {
+    const diffMin = Math.abs(targetMin - candMin);
+    if (diffMin > 1) return false; // Clearly different transaction time -> NOT duplicate
+    timeStatus = true;
+  }
+
+  // 3. SPBU station comparison (code & name)
+  const targetSpbuCode = extractNormalizedSpbuCode(target.kodeSpbu, target.namaSpbu);
+  const targetSpbuLabel = buildSpbuDisplayLabel(target.kodeSpbu, target.namaSpbu);
+  const spbuStatus = compareSpbuIdentities(
+    { spbuCode: targetSpbuCode, spbuLabel: targetSpbuLabel },
+    { spbuCode: candParsed.spbuCode, spbuLabel: candParsed.spbuLabel }
+  );
+  if (spbuStatus === false) {
+    return false; // Clearly different SPBU -> NOT duplicate
+  }
+
+  // 4. Nominal check (used as confirmation when time or SPBU metadata is missing/legacy)
+  const candNominal = parseReceiptNominal(candidate.rowNominal);
+  const targetNominalNota = parseReceiptNominal(target.nominalNota);
+  const targetNominalInput = parseReceiptNominal(target.nominalInput);
+  const nominalMatches =
+    (targetNominalNota !== null && candNominal !== null && Math.abs(candNominal - targetNominalNota) <= 5) ||
+    (targetNominalInput !== null && candNominal !== null && Math.abs(candNominal - targetNominalInput) <= 5);
+
+  // Strong confirmation: Same No. Transaksi + Same Date + Same Time + Same SPBU
+  if (dateMatched && timeStatus === true && spbuStatus === true) {
+    return true;
+  }
+
+  // Short sequential numbers (< 6 chars) require strong evidence:
+  // either (Date + Time + Nominal) or (Date + SPBU + Nominal) or (Date + Time + SPBU handled above)
+  if (targetNorm.length < 6) {
+    if (!dateMatched || !nominalMatches) return false;
+    return true;
+  }
+
+  // For >= 6 char transaction numbers:
+  // - If exact time (±1 min) matched on same date and SPBU did not contradict -> duplicate
+  if (dateMatched && timeStatus === true) {
+    return true;
+  }
+
+  // - If SPBU matched on same date and nominal matched -> duplicate
+  if (dateMatched && spbuStatus === true && nominalMatches) {
+    return true;
+  }
+
+  // - Legacy / faded fallback (time & SPBU unavailable on at least one side):
+  //   require BOTH same date AND same nominal so two unrelated receipts sharing a number never collide
+  if (dateMatched && nominalMatches) {
+    return true;
+  }
+
+  return false;
+}
+
 function joinIndonesianList(parts: string[]): string {
   if (parts.length === 0) return '';
   if (parts.length === 1) return parts[0];
@@ -315,10 +811,12 @@ export function sanitizeExtractedReceiptData(raw: any): ExtractedBbmReceiptData 
     confidence,
     nominalNota: parseReceiptNominal(raw?.nominalNota),
     tanggalNota: normalizeReceiptDateToYmd(raw?.tanggalNota),
+    waktuNota: normalizeReceiptTimeToHm(raw?.waktuNota),
     platNomorNota: normalizePlatForBbmCheck(raw?.platNomorNota),
     jenisBbm: String(raw?.jenisBbm || '').trim(),
     noTransaksiNota: sanitizeNoTransaksiBbm(raw?.noTransaksiNota),
-    kodeSpbu: String(raw?.kodeSpbu || '').trim(),
+    kodeSpbu: sanitizeSpbuText(raw?.kodeSpbu).slice(0, 24),
+    namaSpbu: sanitizeSpbuText(raw?.namaSpbu),
     isNonStandardHandwritten: Boolean(raw?.isNonStandardHandwritten),
     summary: String(raw?.summary || '').trim(),
   };
@@ -565,12 +1063,17 @@ export function evaluateBbmReceiptVerification(
     }
   }
 
-  // 5. Duplicate Transaction Number Check (if provided from database lookup)
+  // 5. Duplicate Transaction Number Check (multi-factor: No. Transaksi + Tanggal + Waktu + SPBU)
   const duplicateOfRequestUid = String(input.duplicateOfRequestUid || '').trim();
   const duplicateNoTransaksi = sanitizeNoTransaksiBbm(input.duplicateNoTransaksi || noTransaksiNota);
   const isDuplicateReceipt = Boolean(duplicateOfRequestUid && duplicateNoTransaksi);
+  const duplicateContextParts: string[] = [`No. Trans: ${duplicateNoTransaksi}`];
+  const waktuLabel = normalizeReceiptTimeToHm(extracted.waktuNota);
+  const spbuLabel = buildSpbuDisplayLabel(extracted.kodeSpbu, extracted.namaSpbu);
+  if (waktuLabel) duplicateContextParts.push(`Jam: ${waktuLabel}`);
+  if (spbuLabel) duplicateContextParts.push(`SPBU: ${spbuLabel}`);
   const duplicateReceiptNote = isDuplicateReceipt
-    ? `Nota Duplikat (No. Trans: ${duplicateNoTransaksi} sudah dipakai di ${duplicateOfRequestUid})`
+    ? `Nota Duplikat (${duplicateContextParts.join(', ')} sudah dipakai di ${duplicateOfRequestUid})`
     : '';
 
   // Build final BBMVerified string

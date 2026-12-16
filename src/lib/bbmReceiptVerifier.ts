@@ -3,6 +3,7 @@ import {
   BbmVehicleType,
   BbmVerificationEvaluation,
   ExtractedBbmReceiptData,
+  buildBbmTransactionSignature,
   evaluateBbmReceiptVerification,
   sanitizeExtractedReceiptData,
 } from './bbmReceiptVerificationLogic';
@@ -27,6 +28,7 @@ export interface VerifyBbmReceiptClientResult {
   success: boolean;
   skipped?: boolean;
   bbmVerified: string;
+  noTransaksiBBM?: string;
   persistedToSheet?: boolean;
   modelUsed?: string;
   escalated?: boolean;
@@ -221,9 +223,22 @@ export async function verifyBbmReceiptOnServer(
         duplicateNoTransaksi: extracted.noTransaksiNota || undefined,
       });
 
+      const noTransaksiBBM =
+        typeof json.noTransaksiBBM === 'string' && json.noTransaksiBBM.trim()
+          ? json.noTransaksiBBM.trim()
+          : buildBbmTransactionSignature({
+              noTransaksiNota: extracted.noTransaksiNota,
+              tanggalNota: extracted.tanggalNota,
+              tanggalInput: params.tanggalInput,
+              waktuNota: extracted.waktuNota,
+              kodeSpbu: extracted.kodeSpbu,
+              namaSpbu: extracted.namaSpbu,
+            });
+
       return {
         success: true,
         bbmVerified: evaluation.bbmVerified,
+        noTransaksiBBM,
         persistedToSheet: Boolean(json.persistedToSheet),
         modelUsed: json.modelUsed,
         escalated: Boolean(json.escalated),
@@ -292,7 +307,7 @@ export function triggerPostSaveBbmVerification(
         params.onVerified?.(
           res.bbmVerified,
           Boolean(res.persistedToSheet),
-          res.extracted?.noTransaksiNota || ''
+          res.noTransaksiBBM || res.extracted?.noTransaksiNota || ''
         );
       }
     } catch (err) {
