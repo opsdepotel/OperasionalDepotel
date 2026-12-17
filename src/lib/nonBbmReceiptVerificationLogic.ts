@@ -14,11 +14,22 @@ export interface NonBbmReceiptSubItem {
   isHandwritten: boolean;
   catatan: string;
   isToll?: boolean;
+  isPartialEdge?: boolean;
   tollGate?: string;
   receiptTime?: string;
   receiptRef?: string;
   tollSignature?: string;
   duplicateOfRequestUid?: string;
+  duplicateOfItemId?: string;
+  duplicateSameRequestUid?: boolean;
+}
+
+export interface CrossRequestTollDuplicateMatch {
+  itemIndex: number;
+  duplicateOfRequestUid: string;
+  duplicateOfItemId?: string;
+  isSameRequestUid?: boolean;
+  duplicateDisplayLabel?: string;
 }
 
 export interface ExtractedNonBbmReceiptData {
@@ -39,6 +50,7 @@ export interface NonBbmVerificationEvaluation {
   receiptCount: number;
   hasHandwritten: boolean;
   items: NonBbmReceiptSubItem[];
+  ignoredEdgeItems?: NonBbmReceiptSubItem[];
   summary: string;
   tollSignatures?: string[];
   tollSignaturesJoined?: string;
@@ -53,6 +65,7 @@ export interface NonBbmPersistedDetail {
   receiptCount: number;
   hasHandwritten: boolean;
   items: NonBbmReceiptSubItem[];
+  ignoredEdgeItems?: NonBbmReceiptSubItem[];
   modelUsed: string;
   escalated: boolean;
   confidence: number;
@@ -275,6 +288,7 @@ export function sanitizeExtractedNonBbmReceiptData(raw: any): ExtractedNonBbmRec
       const isToll =
         Boolean(obj.isToll) ||
         (!isHandwritten && /\b(tol|toll|jasamarga|jasa\s*marga|gerbang\s*tol|e-?toll|etoll)\b/i.test(jenis));
+      const isPartialEdge = Boolean(obj.isPartialEdge);
       const tollGate = String(obj.tollGate || '').trim().slice(0, 50);
       const receiptTime = String(obj.receiptTime || '').trim().slice(0, 16);
       const receiptRef = String(obj.receiptRef || '').trim().slice(0, 30);
@@ -286,6 +300,7 @@ export function sanitizeExtractedNonBbmReceiptData(raw: any): ExtractedNonBbmRec
         isHandwritten,
         catatan,
         ...(isToll ? { isToll: true } : {}),
+        ...(isPartialEdge ? { isPartialEdge: true } : {}),
         ...(tollGate ? { tollGate } : {}),
         ...(receiptTime ? { receiptTime } : {}),
         ...(receiptRef ? { receiptRef } : {}),
@@ -296,7 +311,13 @@ export function sanitizeExtractedNonBbmReceiptData(raw: any): ExtractedNonBbmRec
         subItem.tollSignature = sig;
       }
       if (obj.duplicateOfRequestUid) {
-        subItem.duplicateOfRequestUid = String(obj.duplicateOfRequestUid).trim().slice(0, 40);
+        subItem.duplicateOfRequestUid = String(obj.duplicateOfRequestUid).trim().slice(0, 80);
+      }
+      if (obj.duplicateOfItemId) {
+        subItem.duplicateOfItemId = String(obj.duplicateOfItemId).trim().slice(0, 60);
+      }
+      if (obj.duplicateSameRequestUid) {
+        subItem.duplicateSameRequestUid = true;
       }
 
       return subItem;
@@ -409,11 +430,40 @@ export function evaluateNonBbmReceiptVerification(
   nominalInputRaw: number
 ): NonBbmVerificationEvaluation {
   const nominalInput = Math.max(0, Math.round(Number(nominalInputRaw) || 0));
-  const totalNota = extracted.items.reduce((sum, item) => sum + (Number(item.nominal) || 0), 0);
-  const selisih = totalNota - nominalInput;
-  const bonCount = extracted.items.length;
 
-  const tollSignatures = collectTollSignaturesFromItems(extracted.items);
+  // Filter out accidental partial/edge-cropped receipts that intruded into the photo frame
+  // ONLY when intact main receipts exist and excluding them matches (or brings total closer to) nominalInput.
+  // If adding the edge receipt is actually required to match nominalInput, keep it so claimed slips remain audited.
+  const allItems = Array.isArray(extracted.items) ? extracted.items : [];
+  const mainItems = allItems.filter((it) => !it.isPartialEdge);
+  const edgeItems = allItems.filter((it) => Boolean(it.isPartialEdge));
+
+  let effectiveItems = allItems;
+  let ignoredEdgeItems: NonBbmReceiptSubItem[] = [];
+
+  if (edgeItems.length > 0 && mainItems.length > 0) {
+    const mainTotal = mainItems.reduce((sum, item) => sum + (Number(item.nominal) || 0), 0);
+    const allTotal = allItems.reduce((sum, item) => sum + (Number(item.nominal) || 0), 0);
+
+    if (nominalInput > 0) {
+      const mainDiff = Math.abs(mainTotal - nominalInput);
+      const allDiff = Math.abs(allTotal - nominalInput);
+      if (mainDiff <= 100 || (allDiff > 100 && mainDiff < allDiff)) {
+        effectiveItems = mainItems;
+        ignoredEdgeItems = edgeItems;
+      }
+    } else {
+      effectiveItems = mainItems;
+      ignoredEdgeItems = edgeItems;
+    }
+  }
+
+  const totalNota = effectiveItems.reduce((sum, item) => sum + (Number(item.nominal) || 0), 0);
+  const selisih = totalNota - nominalInput;
+  const bonCount = effectiveItems.length;
+  const effectiveHasHandwritten = effectiveItems.some((it) => it.isHandwritten);
+
+  const tollSignatures = collectTollSignaturesFromItems(effectiveItems);
   const tollSignaturesJoined = tollSignatures.join(';');
 
   if (bonCount === 0 || totalNota <= 0) {
@@ -426,6 +476,7 @@ export function evaluateNonBbmReceiptVerification(
       receiptCount: 0,
       hasHandwritten: extracted.hasHandwritten,
       items: [],
+      ...(ignoredEdgeItems.length > 0 ? { ignoredEdgeItems } : {}),
       summary: extracted.summary || 'Nominal pada nota tidak dapat terbaca.',
       tollSignatures: [],
       tollSignaturesJoined: '',
@@ -438,7 +489,7 @@ export function evaluateNonBbmReceiptVerification(
   // Detect intra-photo duplicate toll slips (e.g., identical slip copied twice in the same collage)
   const parsedOwnSigs: Array<{ idx: number; parsed: ParsedTollSignature }> = [];
   let intraDuplicateCount = 0;
-  const markedItems = extracted.items.map((item, idx) => {
+  const markedItems = effectiveItems.map((item, idx) => {
     const sigStr = item.tollSignature || buildTollReceiptSignature(item);
     const parsedList = sigStr ? parseTollSignaturesFromStored(sigStr) : [];
     const parsedSig = parsedList[0];
@@ -472,8 +523,9 @@ export function evaluateNonBbmReceiptVerification(
       nominalInput,
       selisih,
       receiptCount: bonCount,
-      hasHandwritten: extracted.hasHandwritten,
+      hasHandwritten: effectiveHasHandwritten,
       items: markedItems,
+      ...(ignoredEdgeItems.length > 0 ? { ignoredEdgeItems } : {}),
       summary: extracted.summary,
       tollSignatures,
       tollSignaturesJoined,
@@ -491,8 +543,9 @@ export function evaluateNonBbmReceiptVerification(
       nominalInput: 0,
       selisih: totalNota,
       receiptCount: bonCount,
-      hasHandwritten: extracted.hasHandwritten,
+      hasHandwritten: effectiveHasHandwritten,
       items: markedItems,
+      ...(ignoredEdgeItems.length > 0 ? { ignoredEdgeItems } : {}),
       summary: extracted.summary,
       tollSignatures,
       tollSignaturesJoined,
@@ -511,8 +564,9 @@ export function evaluateNonBbmReceiptVerification(
     nominalInput,
     selisih,
     receiptCount: bonCount,
-    hasHandwritten: extracted.hasHandwritten,
+    hasHandwritten: effectiveHasHandwritten,
     items: markedItems,
+    ...(ignoredEdgeItems.length > 0 ? { ignoredEdgeItems } : {}),
     summary: extracted.summary,
     tollSignatures,
     tollSignaturesJoined,
@@ -521,37 +575,55 @@ export function evaluateNonBbmReceiptVerification(
 
 export function applyCrossRequestTollDuplicatesToEvaluation(
   evaluation: NonBbmVerificationEvaluation,
-  duplicateMatches: Array<{ itemIndex: number; duplicateOfRequestUid: string }>
+  duplicateMatches: CrossRequestTollDuplicateMatch[]
 ): NonBbmVerificationEvaluation {
   if (!duplicateMatches || duplicateMatches.length === 0) {
     return evaluation;
   }
 
-  const dupByIndex = new Map<number, string>();
-  const uniqueUids: string[] = [];
-  const seenUid = new Set<string>();
+  const dupByIndex = new Map<number, CrossRequestTollDuplicateMatch>();
+  const uniqueLabels: string[] = [];
+  const seenLabel = new Set<string>();
+  let allSameRequestUid = true;
 
   for (const m of duplicateMatches) {
     if (!dupByIndex.has(m.itemIndex)) {
-      dupByIndex.set(m.itemIndex, m.duplicateOfRequestUid);
+      dupByIndex.set(m.itemIndex, m);
     }
-    const cleanUid = String(m.duplicateOfRequestUid || '').trim();
-    if (cleanUid && !seenUid.has(cleanUid.toUpperCase())) {
-      seenUid.add(cleanUid.toUpperCase());
-      uniqueUids.push(cleanUid);
+    if (!m.isSameRequestUid) {
+      allSameRequestUid = false;
+    }
+    const displayLabel = String(
+      m.duplicateDisplayLabel ||
+        (m.isSameRequestUid && m.duplicateOfItemId
+          ? `item lain di UID ini [${m.duplicateOfItemId}]`
+          : m.duplicateOfRequestUid || '')
+    ).trim();
+    if (displayLabel && !seenLabel.has(displayLabel.toUpperCase())) {
+      seenLabel.add(displayLabel.toUpperCase());
+      uniqueLabels.push(displayLabel);
     }
   }
 
   const updatedItems = evaluation.items.map((it, idx) => {
-    const dupUid = dupByIndex.get(idx);
-    return dupUid ? { ...it, duplicateOfRequestUid: dupUid } : it;
+    const match = dupByIndex.get(idx);
+    if (!match) return it;
+    return {
+      ...it,
+      duplicateOfRequestUid:
+        match.isSameRequestUid && match.duplicateDisplayLabel
+          ? match.duplicateDisplayLabel
+          : match.duplicateOfRequestUid,
+      ...(match.duplicateOfItemId ? { duplicateOfItemId: match.duplicateOfItemId } : {}),
+      ...(match.isSameRequestUid ? { duplicateSameRequestUid: true } : {}),
+    };
   });
 
   const dupCount = dupByIndex.size;
-  const uidLabel =
-    uniqueUids.length <= 2
-      ? uniqueUids.join(', ')
-      : `${uniqueUids.slice(0, 2).join(', ')} (+${uniqueUids.length - 2})`;
+  const targetLabel =
+    uniqueLabels.length <= 2
+      ? uniqueLabels.join(', ')
+      : `${uniqueLabels.slice(0, 2).join(', ')} (+${uniqueLabels.length - 2})`;
   const totalFmt = formatNonBbmRupiah(evaluation.totalNota);
   const bonLabel = `${evaluation.receiptCount} bon`;
   const hasNominalMismatch =
@@ -563,18 +635,47 @@ export function applyCrossRequestTollDuplicatesToEvaluation(
         : `Nota ${totalFmt} vs Input ${formatNonBbmRupiah(evaluation.nominalInput)}`
       : `Nota ${totalFmt}`;
 
+  const duplicateReasonText = allSameRequestUid
+    ? `${dupCount} bon juga tercatat di item lain pada UID ini • ${targetLabel}`
+    : `${dupCount} bon dipakai di ${targetLabel}`;
+
   return {
     ...evaluation,
-    nonBbmVerified: `Duplikat Nota Tol (${dupCount} bon dipakai di ${uidLabel}) • ${nominalPart} | ${bonLabel}`,
+    nonBbmVerified: `Duplikat Nota Tol (${duplicateReasonText}) • ${nominalPart} | ${bonLabel}`,
     isMatched: false,
     items: updatedItems,
     hasTollDuplicate: true,
-    duplicateTollUids: uniqueUids,
+    duplicateTollUids: uniqueLabels,
   };
 }
 
 export function serializeNonBbmDetail(detail: NonBbmPersistedDetail): string {
   try {
+    const serializeSubItem = (it: NonBbmReceiptSubItem): NonBbmReceiptSubItem => ({
+      jenis: String(it.jenis || '').slice(0, 60),
+      tanggal: String(it.tanggal || '').slice(0, 16),
+      nominal: Math.round(Number(it.nominal) || 0),
+      isHandwritten: Boolean(it.isHandwritten),
+      catatan: String(it.catatan || '').slice(0, 80),
+      ...(it.isToll ? { isToll: true } : {}),
+      ...(it.isPartialEdge ? { isPartialEdge: true } : {}),
+      ...(it.tollGate ? { tollGate: String(it.tollGate).slice(0, 40) } : {}),
+      ...(it.receiptTime ? { receiptTime: String(it.receiptTime).slice(0, 12) } : {}),
+      ...(it.receiptRef ? { receiptRef: String(it.receiptRef).slice(0, 24) } : {}),
+      ...(it.tollSignature ? { tollSignature: String(it.tollSignature).slice(0, 72) } : {}),
+      ...(it.duplicateOfRequestUid
+        ? { duplicateOfRequestUid: String(it.duplicateOfRequestUid).slice(0, 80) }
+        : {}),
+      ...(it.duplicateOfItemId
+        ? { duplicateOfItemId: String(it.duplicateOfItemId).slice(0, 60) }
+        : {}),
+      ...(it.duplicateSameRequestUid ? { duplicateSameRequestUid: true } : {}),
+    });
+
+    const compactIgnored = Array.isArray(detail.ignoredEdgeItems)
+      ? detail.ignoredEdgeItems.slice(0, 5).map(serializeSubItem)
+      : [];
+
     // Keep compact JSON within Google Sheets cell limits
     const compact: NonBbmPersistedDetail = {
       totalNota: Math.round(Number(detail.totalNota) || 0),
@@ -582,23 +683,8 @@ export function serializeNonBbmDetail(detail: NonBbmPersistedDetail): string {
       selisih: Math.round(Number(detail.selisih) || 0),
       receiptCount: Math.max(0, Math.round(Number(detail.receiptCount) || 0)),
       hasHandwritten: Boolean(detail.hasHandwritten),
-      items: Array.isArray(detail.items)
-        ? detail.items.slice(0, 20).map((it) => ({
-            jenis: String(it.jenis || '').slice(0, 60),
-            tanggal: String(it.tanggal || '').slice(0, 16),
-            nominal: Math.round(Number(it.nominal) || 0),
-            isHandwritten: Boolean(it.isHandwritten),
-            catatan: String(it.catatan || '').slice(0, 80),
-            ...(it.isToll ? { isToll: true } : {}),
-            ...(it.tollGate ? { tollGate: String(it.tollGate).slice(0, 40) } : {}),
-            ...(it.receiptTime ? { receiptTime: String(it.receiptTime).slice(0, 12) } : {}),
-            ...(it.receiptRef ? { receiptRef: String(it.receiptRef).slice(0, 24) } : {}),
-            ...(it.tollSignature ? { tollSignature: String(it.tollSignature).slice(0, 72) } : {}),
-            ...(it.duplicateOfRequestUid
-              ? { duplicateOfRequestUid: String(it.duplicateOfRequestUid).slice(0, 40) }
-              : {}),
-          }))
-        : [],
+      items: Array.isArray(detail.items) ? detail.items.slice(0, 20).map(serializeSubItem) : [],
+      ...(compactIgnored.length > 0 ? { ignoredEdgeItems: compactIgnored } : {}),
       modelUsed: String(detail.modelUsed || '').slice(0, 50),
       escalated: Boolean(detail.escalated),
       confidence: Math.max(0, Math.min(100, Math.round(Number(detail.confidence) || 0))),
@@ -618,29 +704,39 @@ export function parseNonBbmDetail(raw?: string): NonBbmPersistedDetail | null {
   try {
     const parsed = JSON.parse(trimmed);
     if (!parsed || typeof parsed !== 'object') return null;
+    const parseSubItem = (it: any): NonBbmReceiptSubItem => ({
+      jenis: String(it?.jenis || 'Bon / Nota'),
+      tanggal: String(it?.tanggal || ''),
+      nominal: Math.round(Number(it?.nominal) || 0),
+      isHandwritten: Boolean(it?.isHandwritten),
+      catatan: String(it?.catatan || ''),
+      ...(it?.isToll ? { isToll: true } : {}),
+      ...(it?.isPartialEdge ? { isPartialEdge: true } : {}),
+      ...(it?.tollGate ? { tollGate: String(it.tollGate) } : {}),
+      ...(it?.receiptTime ? { receiptTime: String(it.receiptTime) } : {}),
+      ...(it?.receiptRef ? { receiptRef: String(it.receiptRef) } : {}),
+      ...(it?.tollSignature ? { tollSignature: String(it.tollSignature) } : {}),
+      ...(it?.duplicateOfRequestUid
+        ? { duplicateOfRequestUid: String(it.duplicateOfRequestUid) }
+        : {}),
+      ...(it?.duplicateOfItemId
+        ? { duplicateOfItemId: String(it.duplicateOfItemId) }
+        : {}),
+      ...(it?.duplicateSameRequestUid ? { duplicateSameRequestUid: true } : {}),
+    });
+
+    const parsedIgnored = Array.isArray(parsed.ignoredEdgeItems)
+      ? parsed.ignoredEdgeItems.map(parseSubItem)
+      : [];
+
     return {
       totalNota: Math.round(Number(parsed.totalNota) || 0),
       nominalInput: Math.round(Number(parsed.nominalInput) || 0),
       selisih: Math.round(Number(parsed.selisih) || 0),
       receiptCount: Math.max(0, Math.round(Number(parsed.receiptCount) || 0)),
       hasHandwritten: Boolean(parsed.hasHandwritten),
-      items: Array.isArray(parsed.items)
-        ? parsed.items.map((it: any) => ({
-            jenis: String(it?.jenis || 'Bon / Nota'),
-            tanggal: String(it?.tanggal || ''),
-            nominal: Math.round(Number(it?.nominal) || 0),
-            isHandwritten: Boolean(it?.isHandwritten),
-            catatan: String(it?.catatan || ''),
-            ...(it?.isToll ? { isToll: true } : {}),
-            ...(it?.tollGate ? { tollGate: String(it.tollGate) } : {}),
-            ...(it?.receiptTime ? { receiptTime: String(it.receiptTime) } : {}),
-            ...(it?.receiptRef ? { receiptRef: String(it.receiptRef) } : {}),
-            ...(it?.tollSignature ? { tollSignature: String(it.tollSignature) } : {}),
-            ...(it?.duplicateOfRequestUid
-              ? { duplicateOfRequestUid: String(it.duplicateOfRequestUid) }
-              : {}),
-          }))
-        : [],
+      items: Array.isArray(parsed.items) ? parsed.items.map(parseSubItem) : [],
+      ...(parsedIgnored.length > 0 ? { ignoredEdgeItems: parsedIgnored } : {}),
       modelUsed: String(parsed.modelUsed || ''),
       escalated: Boolean(parsed.escalated),
       confidence: Math.max(0, Math.min(100, Math.round(Number(parsed.confidence) || 0))),

@@ -70,6 +70,10 @@ export interface LightDriveClient {
 
 export interface LightSheetsClient {
   spreadsheets: {
+    get: (params: {
+      spreadsheetId: string;
+      fields?: string;
+    }) => Promise<LightGoogleApiResponse<any>>;
     batchUpdate: (params: {
       spreadsheetId: string;
       requestBody: Record<string, any>;
@@ -82,6 +86,10 @@ export interface LightSheetsClient {
       batchGet: (params: {
         spreadsheetId: string;
         ranges: string[];
+      }) => Promise<LightGoogleApiResponse<any>>;
+      batchClear: (params: {
+        spreadsheetId: string;
+        requestBody: { ranges: string[] };
       }) => Promise<LightGoogleApiResponse<any>>;
       append: (params: {
         spreadsheetId: string;
@@ -366,6 +374,13 @@ export function createLightDriveClient(auth: any): LightDriveClient {
 export function createLightSheetsClient(auth: any): LightSheetsClient {
   return {
     spreadsheets: {
+      async get(params) {
+        const qs = new URLSearchParams();
+        if (params.fields) qs.set('fields', params.fields);
+        const queryStr = qs.toString();
+        const url = `${SHEETS_API_BASE}/spreadsheets/${encodeURIComponent(params.spreadsheetId)}${queryStr ? `?${queryStr}` : ''}`;
+        return googleFetch(auth, url, { method: 'GET' });
+      },
       async batchUpdate(params) {
         const url = `${SHEETS_API_BASE}/spreadsheets/${encodeURIComponent(params.spreadsheetId)}:batchUpdate`;
         return googleFetch(auth, url, {
@@ -386,6 +401,14 @@ export function createLightSheetsClient(auth: any): LightSheetsClient {
           }
           const url = `${SHEETS_API_BASE}/spreadsheets/${encodeURIComponent(params.spreadsheetId)}/values:batchGet?${qs.toString()}`;
           return googleFetch(auth, url, { method: 'GET' });
+        },
+        async batchClear(params) {
+          const url = `${SHEETS_API_BASE}/spreadsheets/${encodeURIComponent(params.spreadsheetId)}/values:batchClear`;
+          return googleFetch(auth, url, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(params.requestBody || { ranges: [] })
+          });
         },
         async append(params) {
           const qs = new URLSearchParams();

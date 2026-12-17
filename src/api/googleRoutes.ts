@@ -1,6 +1,9 @@
+import crypto from 'crypto';
 import express from 'express';
 import { OAuth2Client } from 'google-auth-library';
 import stream from 'stream';
+import { Role } from '../types.js';
+import { requireFirebaseAuth, requireRole } from './authMiddleware.js';
 import { createLightDriveClient, createLightSheetsClient } from '../lib/googleRestClient.js';
 import {
   getServerGoogleAuth,
@@ -9,6 +12,22 @@ import {
   getServiceAccountAuth,
   getServiceAccountStatus
 } from '../lib/serverGoogleAuth.js';
+import {
+  GOOGLE_SHEETS_MIME,
+  DriveFileBasic,
+  MirrorSafetyGuardResult,
+  PersistedMirrorBackupMeta,
+  buildPhotoIdReplacementMap,
+  evaluateMirrorSafetyGuard,
+  findFixedMirrorSpreadsheet,
+  formatWibDateKey,
+  getMirrorBackupSpreadsheetTitle,
+  isValidGoogleDriveId,
+  parseMirrorMetadataFromDescription,
+  quoteSheetTabName,
+  rewriteSheetRowsPhotoLinks,
+  serializeMirrorMetadataToDescription,
+} from '../lib/driveBackupMirrorLogic.js';
 
 export const googleAuthRouter = express.Router();
 
@@ -409,24 +428,69 @@ googleAuthRouter.post('/upload-receipt', async (req, res) => {
 });
 
 interface FolderCacheEntry {
-  files: Array<{ id: string; name: string; mimeType?: string }>;
+  files: DriveFileBasic[];
   timestamp: number;
 }
 const folderFilesCache = new Map<string, FolderCacheEntry>();
 const CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes cache
 
+const DEFAULT_BACKUP_TARGET_FOLDER_ID = '1_XLMT5VIqctS1EyPlhHs0JzggzT39RZ2';
+const DEFAULT_MASTER_SPREADSHEET_ID = '1H39tuO0E_WLJUtl6ebzH4w3kd76XZa9rMLadwDuxwQs';
+const DEFAULT_SOURCE_PHOTOS_FOLDER_ID = '1RZHDhcGEdrEu1S1OJh24Za1qkxfU-1kE';
+
+let backupInFlightLock = false;
+let lastServerMirrorMeta: PersistedMirrorBackupMeta | null = null;
+let lastServerMirrorSheet: { id: string; name: string; webViewLink?: string; modifiedTime?: string } | null = null;
+
+function constantTimeSecretMatches(candidate: string, expected: string): boolean {
+  const hashA = crypto.createHash('sha256').update(candidate, 'utf8').digest();
+  const hashB = crypto.createHash('sha256').update(expected, 'utf8').digest();
+  return crypto.timingSafeEqual(hashA, hashB);
+}
+
+function verifyBackupCronSecret(req: express.Request): { ok: boolean; status?: number; error?: string } {
+  const expected = String(process.env.BACKUP_CRON_SECRET || '').trim();
+  if (!expected) {
+    return {
+      ok: false,
+      status: 503,
+      error: 'BACKUP_CRON_SECRET belum dikonfigurasi pada environment server. Set secret terlebih dahulu untuk mengaktifkan backup terjadwal.'
+    };
+  }
+
+  const headerSecret = String(req.headers['x-backup-cron-secret'] || '').trim();
+  const authHeader = String(req.headers.authorization || '').trim();
+  const bearerSecret = authHeader.toLowerCase().startsWith('bearer ')
+    ? authHeader.slice(7).trim()
+    : '';
+  const provided = headerSecret || bearerSecret;
+
+  if (!provided || !constantTimeSecretMatches(provided, expected)) {
+    return {
+      ok: false,
+      status: 401,
+      error: 'Kredensial Cloud Scheduler (X-Backup-Cron-Secret) tidak valid.'
+    };
+  }
+
+  return { ok: true };
+}
+
 async function getFolderFilesCached(
   drive: any,
   folderId: string,
   forceRefresh = false
-): Promise<Array<{ id: string; name: string; mimeType?: string }>> {
+): Promise<DriveFileBasic[]> {
+  if (!isValidGoogleDriveId(folderId)) {
+    throw new Error('Format ID folder Google Drive tidak valid.');
+  }
   const now = Date.now();
   const cached = folderFilesCache.get(folderId);
   if (!forceRefresh && cached && now - cached.timestamp < CACHE_TTL_MS) {
     return cached.files;
   }
 
-  const files: Array<{ id: string; name: string; mimeType?: string }> = [];
+  const files: DriveFileBasic[] = [];
   let pageToken: string | undefined = undefined;
   do {
     const listRes: any = await drive.files.list({
@@ -435,9 +499,9 @@ async function getFolderFilesCached(
       pageToken,
       supportsAllDrives: true,
       includeItemsFromAllDrives: true,
-      fields: 'nextPageToken, files(id, name, mimeType)'
+      fields: 'nextPageToken, files(id, name, mimeType, webViewLink, modifiedTime)'
     });
-    const batch = (listRes.data.files as any[]) || [];
+    const batch = (listRes.data.files as DriveFileBasic[]) || [];
     files.push(...batch);
     pageToken = listRes.data.nextPageToken || undefined;
   } while (pageToken);
@@ -450,335 +514,924 @@ async function getFolderFilesCached(
   return files;
 }
 
-/**
- * Backup endpoint to copy Google Sheet database and Photos to Google Drive Cadangan.
- * Target Folder ID: 1_XLMT5VIqctS1EyPlhHs0JzggzT39RZ2
- */
-googleAuthRouter.post('/backup', async (req, res) => {
+async function resolveExistingMirrorSheet(
+  drive: any,
+  existingFilesInBackup: DriveFileBasic[],
+  masterSpreadsheetName: string,
+  configuredBackupSpreadsheetId?: string
+): Promise<DriveFileBasic | null> {
+  const envConfiguredId = String(configuredBackupSpreadsheetId || process.env.BACKUP_SPREADSHEET_ID || '').trim();
+
+  if (envConfiguredId && isValidGoogleDriveId(envConfiguredId)) {
+    try {
+      const res = await drive.files.get({
+        fileId: envConfiguredId,
+        supportsAllDrives: true,
+        fields: 'id, name, mimeType, webViewLink, modifiedTime, description'
+      });
+      if (res?.data?.id) {
+        return {
+          id: res.data.id,
+          name: res.data.name || getMirrorBackupSpreadsheetTitle(masterSpreadsheetName),
+          mimeType: res.data.mimeType || GOOGLE_SHEETS_MIME,
+          webViewLink: res.data.webViewLink || `https://docs.google.com/spreadsheets/d/${res.data.id}/edit`,
+          modifiedTime: res.data.modifiedTime,
+          description: res.data.description
+        };
+      }
+    } catch (err: any) {
+      console.warn('[backup] Configured BACKUP_SPREADSHEET_ID not accessible, falling back to folder lookup:', err?.message || err);
+    }
+  }
+
+  const found = findFixedMirrorSpreadsheet(existingFilesInBackup, masterSpreadsheetName);
+  if (!found?.id) return null;
+
   try {
-    let authObj = await getServerGoogleAuth();
-    const {
-      action = 'run',
-      targetBackupFolderId = '1_XLMT5VIqctS1EyPlhHs0JzggzT39RZ2',
-      spreadsheetId = '1H39tuO0E_WLJUtl6ebzH4w3kd76XZa9rMLadwDuxwQs',
-      sourceFolderId = '1RZHDhcGEdrEu1S1OJh24Za1qkxfU-1kE',
-      copySpreadsheet = true,
-      copyPhotos = true,
-      forceRefresh = false,
-      userToken
-    } = req.body || {};
+    const fullMeta = await drive.files.get({
+      fileId: found.id,
+      supportsAllDrives: true,
+      fields: 'id, name, mimeType, webViewLink, modifiedTime, description'
+    });
+    return {
+      id: fullMeta.data.id || found.id,
+      name: fullMeta.data.name || found.name,
+      mimeType: fullMeta.data.mimeType || found.mimeType || GOOGLE_SHEETS_MIME,
+      webViewLink: fullMeta.data.webViewLink || found.webViewLink || `https://docs.google.com/spreadsheets/d/${found.id}/edit`,
+      modifiedTime: fullMeta.data.modifiedTime || found.modifiedTime,
+      description: fullMeta.data.description
+    };
+  } catch {
+    return {
+      ...found,
+      webViewLink: found.webViewLink || `https://docs.google.com/spreadsheets/d/${found.id}/edit`
+    };
+  }
+}
 
-    if (!authObj && userToken) {
-      const oauth2Client = new OAuth2Client();
-      oauth2Client.setCredentials({ access_token: userToken });
-      authObj = { auth: oauth2Client, type: 'oauth' };
+async function runMirrorDriveBackup(params: {
+  auth: any;
+  action: 'scan' | 'run';
+  mode: 'MANUAL' | 'SCHEDULED';
+  targetBackupFolderId: string;
+  spreadsheetId: string;
+  sourceFolderId: string;
+  backupSpreadsheetId?: string;
+  copySpreadsheet: boolean;
+  copyPhotos: boolean;
+  maxPhotos: number;
+  forceRefresh: boolean;
+  forceRun?: boolean;
+}) {
+  const {
+    auth,
+    action,
+    mode,
+    targetBackupFolderId,
+    spreadsheetId,
+    sourceFolderId,
+    backupSpreadsheetId,
+    copySpreadsheet,
+    copyPhotos,
+    maxPhotos,
+    forceRefresh,
+    forceRun = false
+  } = params;
+
+  if (!isValidGoogleDriveId(targetBackupFolderId)) {
+    throw Object.assign(new Error('Format ID Folder Google Drive cadangan tidak valid.'), { status: 400 });
+  }
+  if (!isValidGoogleDriveId(spreadsheetId)) {
+    throw Object.assign(new Error('Format ID Spreadsheet Master tidak valid.'), { status: 400 });
+  }
+  if (!isValidGoogleDriveId(sourceFolderId)) {
+    throw Object.assign(new Error('Format ID Folder Foto Master tidak valid.'), { status: 400 });
+  }
+  if (backupSpreadsheetId && !isValidGoogleDriveId(backupSpreadsheetId)) {
+    throw Object.assign(new Error('Format ID Spreadsheet Backup tidak valid.'), { status: 400 });
+  }
+
+  const drive = createLightDriveClient(auth);
+  const sheets = createLightSheetsClient(auth);
+
+  // 1. Verify Target Backup Folder accessibility
+  let targetFolderName = 'Google Drive Cadangan';
+  try {
+    const targetFolderRes = await drive.files.get({
+      fileId: targetBackupFolderId,
+      supportsAllDrives: true,
+      fields: 'id, name, mimeType'
+    });
+    targetFolderName = targetFolderRes.data.name || targetFolderName;
+  } catch (folderErr: any) {
+    const status = folderErr?.response?.status || folderErr?.status || 403;
+    if (status === 401) {
+      throw Object.assign(
+        new Error('Sesi otorisasi Google telah kedaluwarsa (HTTP 401). Silakan refresh halaman.'),
+        { status: 401 }
+      );
     }
+    throw Object.assign(
+      new Error(`Folder Google Drive cadangan (ID: ${targetBackupFolderId}) tidak dapat diakses atau belum dibagikan. Pastikan folder cadangan sudah dibagikan (Akses Editor) ke akun Google atau Service Account.`),
+      { status: 403 }
+    );
+  }
 
-    if (!authObj) {
-      return res.status(503).json({
-        success: false,
-        error: 'Google Auth belum terkonfigurasi di server atau token tidak valid. Silakan hubungkan akun Google Anda.'
-      });
-    }
+  // 2. Fetch master spreadsheet metadata
+  let spreadsheetName = 'Operasional Perusahaan DB';
+  try {
+    const sheetRes = await drive.files.get({
+      fileId: spreadsheetId,
+      supportsAllDrives: true,
+      fields: 'id, name'
+    });
+    spreadsheetName = sheetRes.data.name || spreadsheetName;
+  } catch (sheetErr) {
+    console.warn('Could not read master spreadsheet metadata:', sheetErr);
+  }
 
-    const drive = createLightDriveClient(authObj.auth);
+  // 3. List files in source & backup folders (always needed for photo sync & in-memory 100% link mapping)
+  let sourceAllFiles: DriveFileBasic[] = [];
+  let existingAllInBackup: DriveFileBasic[] = [];
 
-    // 1. Verify Target Backup Folder accessibility
-    let targetFolderName = 'Google Drive Cadangan';
-    try {
-      const targetFolderRes = await drive.files.get({
-        fileId: targetBackupFolderId,
-        supportsAllDrives: true,
-        fields: 'id, name, mimeType'
-      });
-      targetFolderName = targetFolderRes.data.name || targetFolderName;
-    } catch (folderErr: any) {
-      const status = folderErr?.response?.status || folderErr?.status || 403;
-      if (status === 401) {
-        return res.status(401).json({
-          success: false,
-          error: `Sesi otorisasi Google telah kedaluwarsa (HTTP 401). Silakan refresh halaman.`
-        });
-      }
-      return res.status(403).json({
-        success: false,
-        error: `Folder Google Drive cadangan (ID: ${targetBackupFolderId}) tidak dapat diakses atau belum dibagikan. Pastikan folder cadangan sudah dibagikan (Akses Editor) ke akun Google atau Service Account.`
-      });
-    }
+  try {
+    sourceAllFiles = await getFolderFilesCached(drive, sourceFolderId, forceRefresh);
+  } catch (listErr) {
+    console.warn('Could not list files in source folder:', listErr);
+  }
 
-    // 2. Fetch master spreadsheet metadata
-    let spreadsheetName = 'Operasional Perusahaan DB';
-    try {
-      const sheetRes = await drive.files.get({
-        fileId: spreadsheetId,
-        supportsAllDrives: true,
-        fields: 'id, name'
-      });
-      spreadsheetName = sheetRes.data.name || spreadsheetName;
-    } catch (sheetErr) {
-      console.warn('Could not read master spreadsheet metadata:', sheetErr);
-    }
+  try {
+    existingAllInBackup = await getFolderFilesCached(drive, targetBackupFolderId, forceRefresh);
+  } catch (existErr) {
+    console.warn('Could not list existing files in target backup folder:', existErr);
+  }
 
-    // List files in source and target folders only if needed (for scan or when copying photos)
-    let sourceFiles: Array<{ id: string; name: string; mimeType?: string }> = [];
-    let existingFilesInBackup: Array<{ id: string; name: string; mimeType?: string }> = [];
+  const sourcePhotos = sourceAllFiles.filter((f) => f.mimeType !== GOOGLE_SHEETS_MIME);
+  const existingBackupPhotos = existingAllInBackup.filter((f) => f.mimeType !== GOOGLE_SHEETS_MIME);
 
-    if (action === 'scan' || copyPhotos) {
-      try {
-        sourceFiles = await getFolderFilesCached(drive, sourceFolderId, Boolean(forceRefresh));
-      } catch (listErr) {
-        console.warn('Could not list files in source folder:', listErr);
-      }
+  const existingNamesSet = new Set(existingBackupPhotos.map((f) => f.name));
+  const newPhotosToCopy = sourcePhotos.filter((f) => !existingNamesSet.has(f.name));
 
-      try {
-        existingFilesInBackup = await getFolderFilesCached(drive, targetBackupFolderId, Boolean(forceRefresh));
-      } catch (existErr) {
-        console.warn('Could not list existing files in target backup folder:', existErr);
-      }
-    }
+  // Locate the single fixed 1-on-1 Mirror Backup Spreadsheet
+  const existingMirror = await resolveExistingMirrorSheet(
+    drive,
+    existingAllInBackup,
+    spreadsheetName,
+    backupSpreadsheetId
+  );
+  const persistedMeta = parseMirrorMetadataFromDescription(existingMirror?.description);
+  const expectedMirrorName = getMirrorBackupSpreadsheetTitle(spreadsheetName);
 
-    const existingNamesSet = new Set(existingFilesInBackup.map(f => f.name));
-    const newPhotosToCopy = sourceFiles.filter(f => !existingNamesSet.has(f.name));
+  if (existingMirror) {
+    lastServerMirrorSheet = {
+      id: existingMirror.id,
+      name: existingMirror.name,
+      webViewLink: existingMirror.webViewLink,
+      modifiedTime: existingMirror.modifiedTime
+    };
+  }
+  if (persistedMeta) {
+    lastServerMirrorMeta = persistedMeta;
+  }
 
-    // If action is scan, return preview info immediately
-    if (action === 'scan') {
-      return res.json({
+  // Scan-only preview
+  if (action === 'scan') {
+    return {
+      statusCode: 200,
+      payload: {
         success: true,
         targetFolderId: targetBackupFolderId,
         targetFolderName,
         spreadsheetId,
         spreadsheetName,
-        totalSourcePhotos: sourceFiles.length,
-        alreadyInBackupPhotos: sourceFiles.length - newPhotosToCopy.length,
+        mirrorMode: '1-ON-1',
+        expectedMirrorName,
+        mirrorSheet: existingMirror
+          ? {
+              id: existingMirror.id,
+              name: existingMirror.name,
+              webViewLink: existingMirror.webViewLink,
+              modifiedTime: existingMirror.modifiedTime
+            }
+          : null,
+        lastMirrorMeta: persistedMeta,
+        totalSourcePhotos: sourcePhotos.length,
+        alreadyInBackupPhotos: sourcePhotos.length - newPhotosToCopy.length,
         newPhotosToCopy: newPhotosToCopy.length
-      });
+      }
+    };
+  }
+
+  // Daily WIB idempotency guard for scheduled runs (prevents duplicate nightly runs on retry)
+  const todayWib = formatWibDateKey();
+  if (
+    mode === 'SCHEDULED' &&
+    !forceRun &&
+    persistedMeta &&
+    persistedMeta.mode === 'SCHEDULED' &&
+    persistedMeta.status === 'SUCCESS' &&
+    persistedMeta.wibDate === todayWib &&
+    persistedMeta.remainingPhotos === 0 &&
+    newPhotosToCopy.length === 0
+  ) {
+    return {
+      statusCode: 200,
+      payload: {
+        success: true,
+        skipped: true,
+        mode,
+        timestamp: new Date().toISOString(),
+        wibDate: todayWib,
+        backupFolderId: targetBackupFolderId,
+        backupFolderName: targetFolderName,
+        copiedSheet: existingMirror
+          ? {
+              id: existingMirror.id,
+              name: existingMirror.name,
+              webViewLink: existingMirror.webViewLink,
+              isNewMirror: false
+            }
+          : null,
+        photosSummary: {
+          totalSource: sourcePhotos.length,
+          copied: 0,
+          alreadyPresent: sourcePhotos.length,
+          failed: 0,
+          remaining: 0
+        },
+        details: [`Backup terjadwal harian (${todayWib} WIB) sudah selesai sebelumnya pada ${persistedMeta.timestamp}.`]
+      }
+    };
+  }
+
+  // Execute 1-on-1 Mirror Backup
+  const details: string[] = [];
+
+  // Step A: Incremental Photo Copy FIRST so newly copied photos are immediately included in Sheet link mapping
+  let copiedPhotosCount = 0;
+  let failedPhotosCount = 0;
+  const alreadyPresentCount = sourcePhotos.length - newPhotosToCopy.length;
+  const safeMaxPhotos = Math.min(250, Math.max(1, Number(maxPhotos) || 50));
+  const photosToProcess = copyPhotos ? newPhotosToCopy.slice(0, safeMaxPhotos) : [];
+  const remainingToCopy = copyPhotos ? Math.max(0, newPhotosToCopy.length - photosToProcess.length) : newPhotosToCopy.length;
+
+  const backupFilesByName = new Map<string, string>();
+  for (const bf of existingBackupPhotos) {
+    if (bf.name && bf.id && !backupFilesByName.has(bf.name)) {
+      backupFilesByName.set(bf.name, bf.id);
     }
+  }
 
-    // Execute Backup
-    const details: string[] = [];
-    let copiedSheetResult: any = null;
+  if (copyPhotos && photosToProcess.length > 0) {
+    const chunkSize = 5;
+    for (let i = 0; i < photosToProcess.length; i += chunkSize) {
+      const chunk = photosToProcess.slice(i, i + chunkSize);
+      await Promise.all(
+        chunk.map(async (photo) => {
+          if (photo.mimeType === 'application/vnd.google-apps.folder') return;
+          try {
+            let newFileId: string | null = null;
+            try {
+              const copiedPhoto = await drive.files.copy({
+                fileId: photo.id,
+                requestBody: {
+                  name: photo.name,
+                  parents: [targetBackupFolderId],
+                  description: `Salinan cadangan dari berkas ${photo.id}`
+                },
+                supportsAllDrives: true,
+                fields: 'id, name'
+              });
+              newFileId = copiedPhoto.data.id || null;
+            } catch (copyErr: any) {
+              const errMsg = copyErr?.response?.data?.error?.message || copyErr?.message || '';
+              const isRestrictedOrNotCopyable =
+                errMsg.includes('cannot be copied') ||
+                copyErr?.status === 403 ||
+                copyErr?.code === 403;
 
-    // Step A: Copy Spreadsheet
-    if (copySpreadsheet) {
+              if (isRestrictedOrNotCopyable) {
+                try {
+                  const meta = await drive.files.get({
+                    fileId: photo.id,
+                    fields: 'id, name, mimeType',
+                    supportsAllDrives: true
+                  }).catch(() => null);
+
+                  const mimeType = meta?.data?.mimeType || photo.mimeType || 'image/jpeg';
+                  const targetName = photo.name || meta?.data?.name || `bukti_${photo.id}.jpg`;
+
+                  const mediaStream = await drive.files.get(
+                    { fileId: photo.id, alt: 'media', supportsAllDrives: true },
+                    { responseType: 'stream' }
+                  );
+
+                  const created = await drive.files.create({
+                    requestBody: {
+                      name: targetName,
+                      parents: [targetBackupFolderId],
+                      description: `Salinan cadangan media dari berkas ${photo.id}`
+                    },
+                    media: {
+                      mimeType,
+                      body: mediaStream.data
+                    },
+                    supportsAllDrives: true,
+                    fields: 'id, name'
+                  });
+
+                  newFileId = created.data.id || null;
+                } catch (streamErr: any) {
+                  throw new Error(`Fallback unduh & unggah gagal: ${streamErr?.response?.data?.error?.message || streamErr?.message || errMsg}`);
+                }
+              } else {
+                throw copyErr;
+              }
+            }
+
+            if (newFileId) {
+              copiedPhotosCount++;
+              if (photo.name) {
+                backupFilesByName.set(photo.name, newFileId);
+                const targetCache = folderFilesCache.get(targetBackupFolderId);
+                if (targetCache && Array.isArray(targetCache.files)) {
+                  targetCache.files.push({ id: newFileId, name: photo.name, mimeType: photo.mimeType });
+                }
+              }
+            } else {
+              failedPhotosCount++;
+            }
+          } catch (photoCopyErr: any) {
+            failedPhotosCount++;
+            const cleanErr = photoCopyErr?.response?.data?.error?.message || photoCopyErr?.message || 'Gagal menyalin';
+            console.warn(`Peringatan backup foto (${photo.name || photo.id}): ${cleanErr}`);
+          }
+        })
+      );
+    }
+    details.push(
+      `Menyalin foto bukti: ${copiedPhotosCount} baru berhasil, ${alreadyPresentCount} sudah ada sebelumnya${failedPhotosCount > 0 ? `, ${failedPhotosCount} gagal` : ''}.${remainingToCopy > 0 ? ` Tersisa ${remainingToCopy} foto antrean berikutnya.` : ''}`
+    );
+  } else if (copyPhotos) {
+    details.push(`Semua foto bukti (${sourcePhotos.length} berkas) sudah lengkap ada di Google Drive cadangan.`);
+  }
+
+  // Step B: 1-on-1 Fixed Mirror Spreadsheet Sync + Anti-Wipe Safety Guard + 100% In-Memory Photo Link Rewriting
+  let mirrorSheetResult: { id: string; name: string; webViewLink?: string; isNewMirror?: boolean } | null =
+    existingMirror
+      ? {
+          id: existingMirror.id,
+          name: existingMirror.name,
+          webViewLink: existingMirror.webViewLink,
+          isNewMirror: false
+        }
+      : null;
+  let safetyGuardResult: MirrorSafetyGuardResult | null = null;
+  let syncedTabsCount = 0;
+  let totalReplacedLinks = 0;
+
+  if (copySpreadsheet) {
+    let targetMirrorId = existingMirror?.id || '';
+    let targetMirrorName = existingMirror?.name || expectedMirrorName;
+    let targetMirrorLink = existingMirror?.webViewLink;
+    let isNewMirror = false;
+
+    // Build complete 100% photo ID replacement map (all historical + newly copied photos)
+    const photoIdMap = buildPhotoIdReplacementMap(sourcePhotos, backupFilesByName);
+
+    if (!targetMirrorId) {
+      // First-time creation of the SINGLE fixed 1-on-1 Mirror Backup Spreadsheet
       try {
-        const now = new Date();
-        const dateTag = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}_${String(now.getHours()).padStart(2, '0')}-${String(now.getMinutes()).padStart(2, '0')}`;
-        const backupSheetTitle = `[BACKUP] ${spreadsheetName} (${dateTag})`;
-
         const copyRes = await drive.files.copy({
           fileId: spreadsheetId,
           requestBody: {
-            name: backupSheetTitle,
+            name: expectedMirrorName,
             parents: [targetBackupFolderId]
           },
           supportsAllDrives: true,
-          fields: 'id, name, webViewLink'
+          fields: 'id, name, webViewLink, modifiedTime'
         });
 
-        copiedSheetResult = {
-          id: copyRes.data.id,
-          name: copyRes.data.name,
-          webViewLink: copyRes.data.webViewLink || (copyRes.data.id ? `https://docs.google.com/spreadsheets/d/${copyRes.data.id}/edit` : undefined)
-        };
-        details.push(`Google Sheet berhasil disalin: ${copyRes.data.name}`);
+        targetMirrorId = String(copyRes.data.id || '');
+        targetMirrorName = String(copyRes.data.name || expectedMirrorName);
+        targetMirrorLink =
+          copyRes.data.webViewLink ||
+          (targetMirrorId ? `https://docs.google.com/spreadsheets/d/${targetMirrorId}/edit` : undefined);
+        isNewMirror = true;
 
+        const targetCache = folderFilesCache.get(targetBackupFolderId);
+        if (targetCache && Array.isArray(targetCache.files) && targetMirrorId) {
+          targetCache.files.push({
+            id: targetMirrorId,
+            name: targetMirrorName,
+            mimeType: GOOGLE_SHEETS_MIME,
+            webViewLink: targetMirrorLink,
+            modifiedTime: copyRes.data.modifiedTime
+          });
+        }
+        details.push(`Membuat 1 file Google Sheet Backup tetap (Mirror): ${targetMirrorName}`);
       } catch (sheetCopyErr: any) {
-        console.error('Failed to copy spreadsheet to backup folder:', sheetCopyErr);
-        throw new Error(`Gagal menyalin Google Sheet master ke Google Drive cadangan: ${sheetCopyErr.message || sheetCopyErr}`);
+        console.error('Failed to create initial 1-on-1 mirror spreadsheet:', sheetCopyErr);
+        throw new Error(`Gagal membuat Google Sheet cadangan tetap: ${sheetCopyErr.message || sheetCopyErr}`);
       }
     }
 
-    // Step B: Copy Photos
-    let copiedPhotosCount = 0;
-    let failedPhotosCount = 0;
-    const alreadyPresentCount = sourceFiles.length - newPhotosToCopy.length;
-    const maxPhotos = req.body?.maxPhotos ? Number(req.body.maxPhotos) : 50;
-    const photosToProcess = newPhotosToCopy.slice(0, maxPhotos);
-    const remainingToCopy = newPhotosToCopy.length - photosToProcess.length;
+    // Read tab metadata of Master and Fixed Mirror
+    const [masterMetaRes, mirrorMetaRes] = await Promise.all([
+      sheets.spreadsheets.get({
+        spreadsheetId,
+        fields: 'properties.title,sheets(properties(sheetId,title))'
+      }),
+      sheets.spreadsheets.get({
+        spreadsheetId: targetMirrorId,
+        fields: 'properties.title,sheets(properties(sheetId,title))'
+      })
+    ]);
 
-    const backupFilesByName = new Map<string, string>();
-    for (const bf of existingFilesInBackup) {
-      if (bf.name && bf.id && !backupFilesByName.has(bf.name)) {
-        backupFilesByName.set(bf.name, bf.id);
-      }
+    const masterTabTitles: string[] = ((masterMetaRes.data?.sheets as any[]) || [])
+      .map((s) => String(s?.properties?.title || '').trim())
+      .filter(Boolean);
+    const mirrorTabTitles: string[] = ((mirrorMetaRes.data?.sheets as any[]) || [])
+      .map((s) => String(s?.properties?.title || '').trim())
+      .filter(Boolean);
+
+    if (masterTabTitles.length === 0) {
+      throw new Error('Spreadsheet Master tidak memiliki tab yang dapat dibaca.');
     }
 
-    if (copyPhotos && photosToProcess.length > 0) {
-      // Process in concurrent chunks of 5 for optimal performance
-      const chunkSize = 5;
-      for (let i = 0; i < photosToProcess.length; i += chunkSize) {
-        const chunk = photosToProcess.slice(i, i + chunkSize);
-        await Promise.all(
-          chunk.map(async (photo) => {
-            // Skip folders or system directories if present
-            if (photo.mimeType === 'application/vnd.google-apps.folder') {
-              return;
-            }
+    // Batch-read all Master tabs and (for existing mirror) all Mirror tabs for Safety Guard comparison
+    const masterRanges = masterTabTitles.map((t) => quoteSheetTabName(t));
+    const mirrorRanges = mirrorTabTitles.map((t) => quoteSheetTabName(t));
 
-            try {
-              let newFileId: string | null = null;
+    const [masterValuesRes, mirrorValuesRes] = await Promise.all([
+      sheets.spreadsheets.values.batchGet({
+        spreadsheetId,
+        ranges: masterRanges
+      }),
+      !isNewMirror && mirrorRanges.length > 0
+        ? sheets.spreadsheets.values.batchGet({
+            spreadsheetId: targetMirrorId,
+            ranges: mirrorRanges
+          })
+        : Promise.resolve({ data: { valueRanges: [] } })
+    ]);
 
-              // Attempt 1: Direct drive.files.copy (fastest, preserves metadata)
-              try {
-                const copiedPhoto = await drive.files.copy({
-                  fileId: photo.id,
-                  requestBody: {
-                    name: photo.name,
-                    parents: [targetBackupFolderId],
-                    description: `Salinan cadangan dari berkas ${photo.id}`
-                  },
-                  supportsAllDrives: true,
-                  fields: 'id, name'
-                });
-                newFileId = copiedPhoto.data.id || null;
-              } catch (copyErr: any) {
-                const errMsg = copyErr?.response?.data?.error?.message || copyErr?.message || '';
-                const isRestrictedOrNotCopyable =
-                  errMsg.includes('cannot be copied') ||
-                  copyErr?.status === 403 ||
-                  copyErr?.code === 403;
+    const masterValueRanges: any[] = Array.isArray(masterValuesRes.data?.valueRanges)
+      ? masterValuesRes.data.valueRanges
+      : [];
+    const mirrorValueRanges: any[] = Array.isArray(mirrorValuesRes.data?.valueRanges)
+      ? mirrorValuesRes.data.valueRanges
+      : [];
 
-                if (isRestrictedOrNotCopyable) {
-                  // Attempt 2: Fallback to downloading media binary stream and uploading directly
-                  // This overcomes permissions where viewers/service accounts cannot call files.copy
-                  try {
-                    const meta = await drive.files.get({
-                      fileId: photo.id,
-                      fields: 'id, name, mimeType',
-                      supportsAllDrives: true
-                    }).catch(() => null);
+    const masterRowsByTab = new Map<string, any[][]>();
+    const masterRowCounts: Record<string, number> = {};
+    masterTabTitles.forEach((title, idx) => {
+      const vals: any[][] = Array.isArray(masterValueRanges[idx]?.values)
+        ? masterValueRanges[idx].values
+        : [];
+      masterRowsByTab.set(title, vals);
+      masterRowCounts[title] = vals.length;
+    });
 
-                    const mimeType = meta?.data?.mimeType || photo.mimeType || 'image/jpeg';
-                    const targetName = photo.name || meta?.data?.name || `bukti_${photo.id}.jpg`;
+    const backupRowCounts: Record<string, number> = {};
+    mirrorTabTitles.forEach((title, idx) => {
+      const vals: any[][] = Array.isArray(mirrorValueRanges[idx]?.values)
+        ? mirrorValueRanges[idx].values
+        : [];
+      backupRowCounts[title] = vals.length;
+    });
 
-                    const mediaStream = await drive.files.get(
-                      { fileId: photo.id, alt: 'media', supportsAllDrives: true },
-                      { responseType: 'stream' }
-                    );
-
-                    const created = await drive.files.create({
-                      requestBody: {
-                        name: targetName,
-                        parents: [targetBackupFolderId],
-                        description: `Salinan cadangan media dari berkas ${photo.id}`
-                      },
-                      media: {
-                        mimeType,
-                        body: mediaStream.data
-                      },
-                      supportsAllDrives: true,
-                      fields: 'id, name'
-                    });
-
-                    newFileId = created.data.id || null;
-                  } catch (streamErr: any) {
-                    throw new Error(`Fallback unduh & unggah gagal: ${streamErr?.response?.data?.error?.message || streamErr?.message || errMsg}`);
-                  }
-                } else {
-                  throw copyErr;
-                }
-              }
-
-              if (newFileId) {
-                copiedPhotosCount++;
-                if (photo.name) {
-                  backupFilesByName.set(photo.name, newFileId);
-                  const targetCache = folderFilesCache.get(targetBackupFolderId);
-                  if (targetCache && Array.isArray(targetCache.files)) {
-                    targetCache.files.push({ id: newFileId, name: photo.name });
-                  }
-                }
-              } else {
-                failedPhotosCount++;
-              }
-            } catch (photoCopyErr: any) {
-              failedPhotosCount++;
-              const cleanErr = photoCopyErr?.response?.data?.error?.message || photoCopyErr?.message || 'Gagal menyalin';
-              console.warn(`Peringatan backup foto (${photo.name || photo.id}): ${cleanErr}`);
+    // Enforce Anti-Wipe & Anti-Mass-Shrink Safety Guard on existing fixed Mirror
+    if (!isNewMirror) {
+      safetyGuardResult = evaluateMirrorSafetyGuard(masterRowCounts, backupRowCounts);
+      if (!safetyGuardResult.safe) {
+        const blockedMeta: PersistedMirrorBackupMeta = {
+          version: 1,
+          timestamp: new Date().toISOString(),
+          wibDate: todayWib,
+          mode,
+          status: 'SAFETY_BLOCKED',
+          copiedPhotos: copiedPhotosCount,
+          alreadyPresentPhotos: alreadyPresentCount,
+          failedPhotos: failedPhotosCount,
+          remainingPhotos: remainingToCopy,
+          syncedTabs: 0,
+          replacedLinks: 0,
+          safetySummary: safetyGuardResult.summary
+        };
+        lastServerMirrorMeta = blockedMeta;
+        await drive.files
+          .update({
+            fileId: targetMirrorId,
+            supportsAllDrives: true,
+            requestBody: {
+              description: serializeMirrorMetadataToDescription(blockedMeta)
             }
           })
-        );
+          .catch(() => {});
+
+        return {
+          statusCode: 409,
+          payload: {
+            success: false,
+            safetyGuardBlocked: true,
+            safetyGuard: safetyGuardResult,
+            mode,
+            timestamp: blockedMeta.timestamp,
+            wibDate: todayWib,
+            backupFolderId: targetBackupFolderId,
+            backupFolderName: targetFolderName,
+            copiedSheet: {
+              id: targetMirrorId,
+              name: targetMirrorName,
+              webViewLink: targetMirrorLink,
+              isNewMirror: false
+            },
+            photosSummary: {
+              totalSource: sourcePhotos.length,
+              copied: copiedPhotosCount,
+              alreadyPresent: alreadyPresentCount,
+              failed: failedPhotosCount,
+              remaining: remainingToCopy
+            },
+            details: [...details, safetyGuardResult.summary],
+            error: safetyGuardResult.summary
+          }
+        };
       }
+      details.push(safetyGuardResult.summary);
+    } else {
+      safetyGuardResult = {
+        safe: true,
+        violations: [],
+        summary: 'Inisialisasi awal file Mirror Backup tetap berhasil dibuat.'
+      };
+    }
+
+    // Ensure any new tab added in Master also exists in the fixed Mirror Spreadsheet
+    const existingMirrorTabSet = new Set(mirrorTabTitles);
+    const missingTabs = masterTabTitles.filter((t) => !existingMirrorTabSet.has(t));
+    if (missingTabs.length > 0) {
+      await sheets.spreadsheets.batchUpdate({
+        spreadsheetId: targetMirrorId,
+        requestBody: {
+          requests: missingTabs.map((title) => ({
+            addSheet: { properties: { title } }
+          }))
+        }
+      });
+      details.push(`Menambahkan ${missingTabs.length} tab baru ke Spreadsheet Backup: ${missingTabs.join(', ')}.`);
+    }
+
+    // Rewrite 100% of Master photo File IDs -> Backup photo File IDs directly in server memory
+    const batchWriteData: Array<{ range: string; values: any[][] }> = [];
+    for (const title of masterTabTitles) {
+      const rawRows = masterRowsByTab.get(title) || [];
+      if (rawRows.length === 0) continue;
+      const { rows: rewrittenRows, replacementsCount } = rewriteSheetRowsPhotoLinks(rawRows, photoIdMap);
+      totalReplacedLinks += replacementsCount;
+      batchWriteData.push({
+        range: `${quoteSheetTabName(title)}!A1`,
+        values: rewrittenRows
+      });
+    }
+
+    // Clear all mirrored tabs in 1 batchClear, then write fresh mirrored data in 1 batchUpdate (RAW preserves exact dates/zeros/IDs)
+    if (!isNewMirror || totalReplacedLinks > 0) {
+      await sheets.spreadsheets.values.batchClear({
+        spreadsheetId: targetMirrorId,
+        requestBody: { ranges: masterRanges }
+      });
+
+      if (batchWriteData.length > 0) {
+        await sheets.spreadsheets.values.batchUpdate({
+          spreadsheetId: targetMirrorId,
+          requestBody: {
+            valueInputOption: 'RAW',
+            data: batchWriteData
+          }
+        });
+      }
+    }
+
+    syncedTabsCount = masterTabTitles.length;
+    mirrorSheetResult = {
+      id: targetMirrorId,
+      name: targetMirrorName,
+      webViewLink: targetMirrorLink,
+      isNewMirror
+    };
+
+    details.push(
+      `Sinkronisasi 1-on-1 Mirror berhasil (${syncedTabsCount} tab diperbarui pada file tetap "${targetMirrorName}" — Version History Google Sheets tetap terjaga).`
+    );
+    if (totalReplacedLinks > 0) {
       details.push(
-        `Menyalin foto bukti: ${copiedPhotosCount} berhasil, ${alreadyPresentCount} dilewati (sudah ada)${failedPhotosCount > 0 ? `, ${failedPhotosCount} gagal/dilewati` : ''}.${remainingToCopy > 0 ? ` Masih ada ${remainingToCopy} foto antrean berikutnya.` : ''}`
+        `Pemetaan link foto otomatis: ${totalReplacedLinks} tautan/ID foto di Sheet Backup diarahkan langsung ke Google Drive cadangan.`
       );
-    } else if (copyPhotos) {
-      details.push(`Semua foto bukti (${sourceFiles.length} berkas) sudah lengkap ada di Google Drive cadangan.`);
     }
 
-    // Step C: Update Photo Links in the Copied Google Sheet to point to Backup Folder Files (only for processed photos)
-    if (copiedSheetResult && copiedSheetResult.id && photosToProcess.length > 0) {
-      try {
-        const replacementsToMake: Array<{ masterId: string; backupId: string }> = [];
-        for (const sf of photosToProcess) {
-          if (sf.name && sf.id) {
-            const bId = backupFilesByName.get(sf.name);
-            if (bId && bId !== sf.id) {
-              replacementsToMake.push({ masterId: sf.id, backupId: bId });
-            }
-          }
-        }
+    // Accumulate counts across multi-batch scheduled loops on the same WIB night
+    // so the morning Admin Dashboard displays the true total photos backed up overnight.
+    const isSameNightContinuation =
+      mode === 'SCHEDULED' &&
+      persistedMeta?.mode === 'SCHEDULED' &&
+      persistedMeta.wibDate === todayWib &&
+      (persistedMeta.remainingPhotos > 0 || persistedMeta.status === 'PARTIAL');
 
-        if (replacementsToMake.length > 0) {
-          const sheets = createLightSheetsClient(authObj.auth);
-          const requests = replacementsToMake.slice(0, 100).map(r => ({
-            findReplace: {
-              find: r.masterId,
-              replacement: r.backupId,
-              allSheets: true,
-              matchCase: true,
-              matchEntireCell: false,
-              includeFormulas: true
-            }
-          }));
+    const totalCopiedForRun = isSameNightContinuation
+      ? persistedMeta.copiedPhotos + copiedPhotosCount
+      : copiedPhotosCount;
+    const totalFailedForRun = isSameNightContinuation
+      ? persistedMeta.failedPhotos + failedPhotosCount
+      : failedPhotosCount;
+    const baselineAlreadyPresent = isSameNightContinuation
+      ? persistedMeta.alreadyPresentPhotos
+      : alreadyPresentCount;
 
-          try {
-            const batchRes = await sheets.spreadsheets.batchUpdate({
-              spreadsheetId: copiedSheetResult.id,
-              requestBody: { requests }
-            });
-            let totalReplacedOccurrences = 0;
-            const replies = batchRes.data.replies || [];
-            for (const reply of replies) {
-              if (reply.findReplace?.occurrencesChanged) {
-                totalReplacedOccurrences += reply.findReplace.occurrencesChanged;
-              }
-            }
-            if (totalReplacedOccurrences > 0) {
-              details.push(`Sinkronisasi link foto: Berhasil mengalihkan ${totalReplacedOccurrences} tautan foto di Google Sheet cadangan langsung ke Google Drive cadangan.`);
-            }
-          } catch (chunkErr: any) {
-            console.warn('Gagal memperbarui batch link spreadsheet cadangan:', chunkErr?.message || chunkErr);
-          }
-        }
-      } catch (linkUpdateErr: any) {
-        console.warn('Peringatan: Gagal memperbarui link foto di Google Sheet cadangan:', linkUpdateErr?.message || linkUpdateErr);
-      }
-    }
-
-    return res.json({
-      success: true,
+    // Persist compact mirror metadata on the Backup Spreadsheet Drive description (survives serverless restarts)
+    const finalMeta: PersistedMirrorBackupMeta = {
+      version: 1,
       timestamp: new Date().toISOString(),
+      wibDate: todayWib,
+      mode,
+      status: totalFailedForRun > 0 || remainingToCopy > 0 ? 'PARTIAL' : 'SUCCESS',
+      copiedPhotos: totalCopiedForRun,
+      alreadyPresentPhotos: baselineAlreadyPresent,
+      failedPhotos: totalFailedForRun,
+      remainingPhotos: remainingToCopy,
+      syncedTabs: syncedTabsCount,
+      replacedLinks: totalReplacedLinks,
+      safetySummary: safetyGuardResult?.summary
+    };
+    lastServerMirrorMeta = finalMeta;
+    lastServerMirrorSheet = {
+      id: targetMirrorId,
+      name: targetMirrorName,
+      webViewLink: targetMirrorLink,
+      modifiedTime: finalMeta.timestamp
+    };
+
+    await drive.files
+      .update({
+        fileId: targetMirrorId,
+        supportsAllDrives: true,
+        requestBody: {
+          description: serializeMirrorMetadataToDescription(finalMeta)
+        }
+      })
+      .catch((descErr: any) => {
+        console.warn('[backup] Could not update mirror description metadata:', descErr?.message || descErr);
+      });
+  }
+
+  return {
+    statusCode: 200,
+    payload: {
+      success: true,
+      mode,
+      mirrorMode: '1-ON-1',
+      timestamp: new Date().toISOString(),
+      wibDate: todayWib,
       backupFolderId: targetBackupFolderId,
       backupFolderName: targetFolderName,
-      copiedSheet: copiedSheetResult,
+      copiedSheet: mirrorSheetResult,
+      safetyGuard: safetyGuardResult,
+      syncedTabs: syncedTabsCount,
+      replacedLinks: totalReplacedLinks,
       photosSummary: {
-        totalSource: sourceFiles.length,
+        totalSource: sourcePhotos.length,
         copied: copiedPhotosCount,
         alreadyPresent: alreadyPresentCount,
         failed: failedPhotosCount,
         remaining: remainingToCopy
       },
       details
-    });
-  } catch (error: any) {
-    console.error('Error in /api/google/backup:', error);
-    return res.status(500).json({
+    }
+  };
+}
+
+/**
+ * GET /api/google/backup/status
+ * Administrator-only status endpoint showing the fixed 1-on-1 Mirror Spreadsheet,
+ * last manual/scheduled backup metadata, and Cloud Scheduler readiness (never exposes secrets).
+ */
+googleAuthRouter.get(
+  '/backup/status',
+  requireFirebaseAuth,
+  requireRole(Role.ADMINISTRATOR),
+  async (req, res) => {
+    try {
+      const authStatus = getGoogleAuthStatus();
+      const targetBackupFolderId = String(req.query.targetBackupFolderId || DEFAULT_BACKUP_TARGET_FOLDER_ID).trim();
+      const spreadsheetId = String(req.query.spreadsheetId || DEFAULT_MASTER_SPREADSHEET_ID).trim();
+
+      let mirrorSheet = lastServerMirrorSheet;
+      let lastBackup = lastServerMirrorMeta;
+
+      const authObj = await getServerGoogleAuth();
+      if (authObj && isValidGoogleDriveId(targetBackupFolderId) && isValidGoogleDriveId(spreadsheetId)) {
+        try {
+          const drive = createLightDriveClient(authObj.auth);
+          let masterName = 'Operasional Perusahaan DB';
+          try {
+            const masterRes = await drive.files.get({
+              fileId: spreadsheetId,
+              supportsAllDrives: true,
+              fields: 'id, name'
+            });
+            masterName = masterRes.data?.name || masterName;
+          } catch {}
+
+          const forceRefreshStatus = String(req.query.forceRefresh || '').toLowerCase() === 'true';
+          const backupFiles = await getFolderFilesCached(drive, targetBackupFolderId, forceRefreshStatus);
+          const resolved = await resolveExistingMirrorSheet(drive, backupFiles, masterName);
+          if (resolved) {
+            mirrorSheet = {
+              id: resolved.id,
+              name: resolved.name,
+              webViewLink: resolved.webViewLink,
+              modifiedTime: resolved.modifiedTime
+            };
+            lastServerMirrorSheet = mirrorSheet;
+            const parsedMeta = parseMirrorMetadataFromDescription(resolved.description);
+            if (parsedMeta) {
+              lastBackup = parsedMeta;
+              lastServerMirrorMeta = parsedMeta;
+            }
+          }
+        } catch (lookupErr: any) {
+          console.warn('[backup/status] Non-blocking mirror lookup warning:', lookupErr?.message || lookupErr);
+        }
+      }
+
+      return res.json({
+        success: true,
+        mirrorMode: '1-ON-1',
+        backupFolderId: targetBackupFolderId,
+        mirrorSheet,
+        lastBackup,
+        scheduler: {
+          endpointPath: '/api/google/backup/scheduled',
+          cronExpression: '0 0 * * *',
+          timeZone: 'Asia/Jakarta',
+          cronSecretConfigured: Boolean(String(process.env.BACKUP_CRON_SECRET || '').trim()),
+          serverAuthConfigured: Boolean(authStatus.isConfigured),
+          serverAuthMode: authStatus.authMode || 'none',
+          inProgress: backupInFlightLock
+        }
+      });
+    } catch (error: any) {
+      return res.status(500).json({
+        success: false,
+        error: error.message || 'Gagal memuat status backup otomatis.'
+      });
+    }
+  }
+);
+
+/**
+ * POST /api/google/backup/scheduled
+ * Headless endpoint triggered nightly at 00:00 WIB by Google Cloud Scheduler.
+ * Protected by constant-time verification of `X-Backup-Cron-Secret` against `process.env.BACKUP_CRON_SECRET`.
+ */
+googleAuthRouter.post('/backup/scheduled', async (req, res) => {
+  const authCheck = verifyBackupCronSecret(req);
+  if (!authCheck.ok) {
+    return res.status(authCheck.status || 401).json({
       success: false,
-      error: error.message || 'Gagal menjalankan proses backup ke Google Drive cadangan.'
+      error: authCheck.error
     });
   }
+
+  if (backupInFlightLock) {
+    return res.status(409).json({
+      success: false,
+      error: 'Proses backup lain sedang berjalan di server. Permintaan jadwal ini dilewati sementara.'
+    });
+  }
+
+  backupInFlightLock = true;
+  try {
+    const authObj = await getServerGoogleAuth();
+    if (!authObj) {
+      return res.status(503).json({
+        success: false,
+        error: 'Google Auth server (GOOGLE_REFRESH_TOKEN / Service Account) belum terkonfigurasi untuk menjalankan backup otomatis.'
+      });
+    }
+
+    const {
+      targetBackupFolderId = DEFAULT_BACKUP_TARGET_FOLDER_ID,
+      spreadsheetId = DEFAULT_MASTER_SPREADSHEET_ID,
+      sourceFolderId = DEFAULT_SOURCE_PHOTOS_FOLDER_ID,
+      backupSpreadsheetId,
+      maxPhotos = 120,
+      force = false
+    } = req.body || {};
+
+    const result = await runMirrorDriveBackup({
+      auth: authObj.auth,
+      action: 'run',
+      mode: 'SCHEDULED',
+      targetBackupFolderId: String(targetBackupFolderId).trim(),
+      spreadsheetId: String(spreadsheetId).trim(),
+      sourceFolderId: String(sourceFolderId).trim(),
+      backupSpreadsheetId: backupSpreadsheetId ? String(backupSpreadsheetId).trim() : undefined,
+      copySpreadsheet: true,
+      copyPhotos: true,
+      maxPhotos: Number(maxPhotos) || 120,
+      forceRefresh: true,
+      forceRun: Boolean(force)
+    });
+
+    return res.status(result.statusCode).json(result.payload);
+  } catch (error: any) {
+    console.error('Error in /api/google/backup/scheduled:', error);
+    const status = Number(error?.status) || 500;
+    return res.status(status).json({
+      success: false,
+      error: error.message || 'Gagal menjalankan proses backup terjadwal 00:00 WIB.'
+    });
+  } finally {
+    backupInFlightLock = false;
+  }
 });
+
+/**
+ * POST /api/google/backup
+ * Manual Administrator backup endpoint (1-on-1 Mirror Spreadsheet + Incremental Photo Copy + Safety Guard).
+ */
+googleAuthRouter.post(
+  '/backup',
+  requireFirebaseAuth,
+  requireRole(Role.ADMINISTRATOR),
+  async (req, res) => {
+    const {
+      action = 'run',
+      targetBackupFolderId = DEFAULT_BACKUP_TARGET_FOLDER_ID,
+      spreadsheetId = DEFAULT_MASTER_SPREADSHEET_ID,
+      sourceFolderId = DEFAULT_SOURCE_PHOTOS_FOLDER_ID,
+      backupSpreadsheetId,
+      copySpreadsheet = true,
+      copyPhotos = true,
+      maxPhotos = 50,
+      forceRefresh = false,
+      userToken
+    } = req.body || {};
+
+    const isRunAction = action !== 'scan';
+    if (isRunAction && backupInFlightLock) {
+      return res.status(409).json({
+        success: false,
+        error: 'Proses backup lain sedang berjalan di server. Tunggu beberapa saat hingga selesai.'
+      });
+    }
+
+    if (isRunAction) backupInFlightLock = true;
+    try {
+      let authObj = await getServerGoogleAuth();
+
+      if (!authObj && userToken) {
+        const oauth2Client = new OAuth2Client();
+        oauth2Client.setCredentials({ access_token: userToken });
+        authObj = { auth: oauth2Client, type: 'oauth' };
+      }
+
+      if (!authObj) {
+        return res.status(503).json({
+          success: false,
+          error: 'Google Auth belum terkonfigurasi di server atau token tidak valid. Silakan hubungkan akun Google Anda.'
+        });
+      }
+
+      const result = await runMirrorDriveBackup({
+        auth: authObj.auth,
+        action: action === 'scan' ? 'scan' : 'run',
+        mode: 'MANUAL',
+        targetBackupFolderId: String(targetBackupFolderId).trim(),
+        spreadsheetId: String(spreadsheetId).trim(),
+        sourceFolderId: String(sourceFolderId).trim(),
+        backupSpreadsheetId: backupSpreadsheetId ? String(backupSpreadsheetId).trim() : undefined,
+        copySpreadsheet: Boolean(copySpreadsheet),
+        copyPhotos: Boolean(copyPhotos),
+        maxPhotos: Number(maxPhotos) || 50,
+        forceRefresh: Boolean(forceRefresh)
+      });
+
+      return res.status(result.statusCode).json(result.payload);
+    } catch (error: any) {
+      console.error('Error in /api/google/backup:', error);
+      const status = Number(error?.status) || 500;
+      return res.status(status).json({
+        success: false,
+        error: error.message || 'Gagal menjalankan proses backup ke Google Drive cadangan.'
+      });
+    } finally {
+      if (isRunAction) backupInFlightLock = false;
+    }
+  }
+);
 
 /**
  * Route: /api/google/photo-migration

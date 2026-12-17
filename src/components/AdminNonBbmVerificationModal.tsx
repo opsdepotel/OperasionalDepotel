@@ -325,13 +325,16 @@ export const AdminNonBbmVerificationModal: React.FC<AdminNonBbmVerificationModal
       }
 
       const detailStr = res.nonBbmDetail || '';
-      const tollSigStr = res.noTransaksiBBM || undefined;
+      const hasValidReadWithoutToll =
+        Boolean(res.evaluation && res.evaluation.receiptCount > 0 && res.evaluation.totalNota > 0) &&
+        !res.noTransaksiBBM;
+      const tollSigStr = res.noTransaksiBBM || (hasValidReadWithoutToll ? '' : undefined);
       setLocalOverrides((prev) => ({
         ...prev,
         [key]: {
           nonBbmVerified: res.nonBbmVerified,
           nonBbmDetail: detailStr,
-          ...(tollSigStr ? { noTransaksiBBM: tollSigStr } : {}),
+          ...(tollSigStr !== undefined ? { noTransaksiBBM: tollSigStr } : {}),
         },
       }));
       setServerItems((prev) =>
@@ -342,7 +345,7 @@ export const AdminNonBbmVerificationModal: React.FC<AdminNonBbmVerificationModal
                 bbmVerified: res.nonBbmVerified,
                 nonBbmVerified: res.nonBbmVerified,
                 nonBbmDetail: detailStr,
-                ...(tollSigStr ? { noTransaksiBBM: tollSigStr } : {}),
+                ...(tollSigStr !== undefined ? { noTransaksiBBM: tollSigStr } : {}),
               }
             : it
         )
@@ -771,10 +774,12 @@ export const AdminNonBbmVerificationModal: React.FC<AdminNonBbmVerificationModal
                               )}
                               {sub.duplicateOfRequestUid && (
                                 <span className="ml-1.5 inline-flex items-center gap-0.5 text-[9px] font-bold bg-rose-100 text-rose-800 border border-rose-200 px-1.5 py-0.5 rounded">
-                                  <AlertTriangle className="w-2.5 h-2.5" />
+                                  <AlertTriangle className="w-2.5 h-2.5 shrink-0" />
                                   {sub.duplicateOfRequestUid === 'FOTO_SAMA'
                                     ? 'Duplikat di Foto Sama'
-                                    : `Duplikat (${sub.duplicateOfRequestUid})`}
+                                    : sub.duplicateSameRequestUid
+                                      ? `Duplikat di Item Lain UID Ini (${sub.duplicateOfRequestUid})`
+                                      : `Duplikat (${sub.duplicateOfRequestUid})`}
                                 </span>
                               )}
                               {(sub.tanggal || sub.receiptTime) && (
@@ -794,6 +799,17 @@ export const AdminNonBbmVerificationModal: React.FC<AdminNonBbmVerificationModal
                           </div>
                         ))}
                       </div>
+                      {detail.ignoredEdgeItems && detail.ignoredEdgeItems.length > 0 && (
+                        <div className="px-2.5 py-1.5 rounded-lg bg-slate-100/80 border border-slate-200 text-[10px] text-slate-600">
+                          <span className="font-bold text-slate-700">
+                            {detail.ignoredEdgeItems.length} potongan nota di tepi frame diabaikan otomatis:
+                          </span>{' '}
+                          {detail.ignoredEdgeItems
+                            .map((edge) => `${edge.jenis} (${formatIDR(edge.nominal)})`)
+                            .join(', ')}{' '}
+                          — tidak dihitung ke total & tidak dicatat sebagai duplikat tol.
+                        </div>
+                      )}
                     </div>
                   )}
 

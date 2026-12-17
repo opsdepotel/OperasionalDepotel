@@ -172,6 +172,7 @@ export function updateUsageCacheItemInPlace(
   updates: {
     bbmVerified?: string;
     noTransaksiBBM?: string;
+    clearNoTransaksi?: boolean;
     nonBbmVerified?: string;
     nonBbmDetail?: string;
   }
@@ -184,7 +185,9 @@ export function updateUsageCacheItemInPlace(
     if (updates.bbmVerified !== undefined) {
       item.bbmVerified = updates.bbmVerified;
     }
-    if (updates.noTransaksiBBM !== undefined && updates.noTransaksiBBM !== '') {
+    if (updates.clearNoTransaksi) {
+      item.noTransaksiBBM = '';
+    } else if (updates.noTransaksiBBM !== undefined && updates.noTransaksiBBM !== '') {
       item.noTransaksiBBM = updates.noTransaksiBBM;
     }
     if (updates.nonBbmVerified !== undefined) {

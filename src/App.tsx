@@ -4671,9 +4671,9 @@ export default function App() {
       const targetIdUpper = item.id.trim().toUpperCase();
       const currentToken = token || 'mock_demo_token';
       const currentSheetId = spreadsheetId || 'mock_sheet_id';
-      const hasNewNoTrx = typeof nextNoTransaksiBBM === 'string' && nextNoTransaksiBBM.trim().length > 0;
-      const resolvedNoTransaksi = hasNewNoTrx
-        ? nextNoTransaksiBBM!.trim()
+      const hasExplicitNoTrx = typeof nextNoTransaksiBBM === 'string';
+      const resolvedNoTransaksi = hasExplicitNoTrx
+        ? nextNoTransaksiBBM.trim()
         : item.noTransaksiBBM || '';
 
       if (!alreadyPersistedOnServer) {
@@ -4694,7 +4694,7 @@ export default function App() {
                 bbmVerified: nextVerified,
                 nonBbmVerified: nextVerified,
                 nonBbmDetail: nextDetail,
-                ...(hasNewNoTrx ? { noTransaksiBBM: resolvedNoTransaksi } : {}),
+                ...(hasExplicitNoTrx ? { noTransaksiBBM: resolvedNoTransaksi } : {}),
               }
             : u
         );
@@ -4705,7 +4705,7 @@ export default function App() {
         bbmVerified: nextVerified,
         nonBbmVerified: nextVerified,
         nonBbmDetail: nextDetail,
-        ...(hasNewNoTrx ? { noTransaksiBBM: resolvedNoTransaksi } : {}),
+        ...(hasExplicitNoTrx ? { noTransaksiBBM: resolvedNoTransaksi } : {}),
       });
     },
     [activeRole, token, spreadsheetId]

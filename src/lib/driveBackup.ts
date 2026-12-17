@@ -46,12 +46,56 @@ export async function getValidDriveToken(providedToken?: string | null): Promise
   return refreshed || providedToken || null;
 }
 
+export interface MirrorSheetSummary {
+  id: string;
+  name: string;
+  webViewLink?: string;
+  modifiedTime?: string;
+  isNewMirror?: boolean;
+}
+
+export interface PersistedMirrorBackupStatusMeta {
+  version: number;
+  timestamp: string;
+  wibDate: string;
+  mode: 'SCHEDULED' | 'MANUAL';
+  status: 'SUCCESS' | 'PARTIAL' | 'SAFETY_BLOCKED';
+  copiedPhotos: number;
+  alreadyPresentPhotos: number;
+  failedPhotos: number;
+  remainingPhotos: number;
+  syncedTabs: number;
+  replacedLinks: number;
+  safetySummary?: string;
+}
+
+export interface BackupMirrorStatusResponse {
+  success: boolean;
+  mirrorMode: '1-ON-1';
+  backupFolderId: string;
+  mirrorSheet: MirrorSheetSummary | null;
+  lastBackup: PersistedMirrorBackupStatusMeta | null;
+  scheduler: {
+    endpointPath: string;
+    cronExpression: string;
+    timeZone: string;
+    cronSecretConfigured: boolean;
+    serverAuthConfigured: boolean;
+    serverAuthMode: string;
+    inProgress: boolean;
+  };
+}
+
 export interface BackupScanResult {
   success: boolean;
   targetFolderId: string;
   targetFolderName?: string;
   spreadsheetId: string;
   spreadsheetName?: string;
+  mirrorMode?: '1-ON-1';
+  expectedMirrorName?: string;
+  mirrorSheet?: MirrorSheetSummary | null;
+  lastMirrorMeta?: PersistedMirrorBackupStatusMeta | null;
   totalSourcePhotos: number;
   alreadyInBackupPhotos: number;
   newPhotosToCopy: number;
@@ -61,14 +105,22 @@ export interface BackupScanResult {
 
 export interface BackupExecutionResult {
   success: boolean;
+  skipped?: boolean;
+  mode?: 'MANUAL' | 'SCHEDULED';
+  mirrorMode?: '1-ON-1';
   timestamp: string;
+  wibDate?: string;
   backupFolderId: string;
   backupFolderName?: string;
-  copiedSheet?: {
-    id: string;
-    name: string;
-    webViewLink?: string;
-  };
+  copiedSheet?: MirrorSheetSummary | null;
+  safetyGuardBlocked?: boolean;
+  safetyGuard?: {
+    safe: boolean;
+    violations: Array<{ tabName: string; masterRows: number; backupRows: number; dropPercent: number; reason: string }>;
+    summary: string;
+  } | null;
+  syncedTabs?: number;
+  replacedLinks?: number;
   photosSummary: {
     totalSource: number;
     copied: number;
@@ -135,6 +187,7 @@ export function formatBackupTimestamp(isoString: string): string {
     const d = new Date(isoString);
     if (isNaN(d.getTime())) return isoString;
     return d.toLocaleString('id-ID', {
+      timeZone: 'Asia/Jakarta',
       day: '2-digit',
       month: 'short',
       year: 'numeric',
@@ -145,6 +198,36 @@ export function formatBackupTimestamp(isoString: string): string {
     }) + ' WIB';
   } catch {
     return isoString;
+  }
+}
+
+/**
+ * Fetches 1-on-1 Mirror Backup & automated schedule readiness status from the server.
+ */
+export async function fetchBackupMirrorStatus({
+  targetFolderId = BACKUP_TARGET_FOLDER_ID,
+  spreadsheetId = SPREADSHEET_ID,
+  forceRefresh = false
+}: {
+  targetFolderId?: string;
+  spreadsheetId?: string;
+  forceRefresh?: boolean;
+} = {}): Promise<BackupMirrorStatusResponse | null> {
+  try {
+    const qs = new URLSearchParams({
+      targetBackupFolderId: targetFolderId,
+      spreadsheetId,
+      ...(forceRefresh ? { forceRefresh: 'true' } : {})
+    });
+    const res = await apiFetch(`/api/google/backup/status?${qs.toString()}`, {
+      method: 'GET'
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    return data && data.success ? (data as BackupMirrorStatusResponse) : null;
+  } catch (err) {
+    console.warn('[fetchBackupMirrorStatus] Non-blocking status fetch warning:', err);
+    return null;
   }
 }
 
@@ -386,12 +469,25 @@ export async function executeDriveBackup({
       if (res.status === 403) {
         throw new Error(errData?.error || `Folder Google Drive cadangan (ID: ${targetFolderId}) tidak dapat diakses atau belum dibagikan (HTTP 403 Forbidden). Pastikan folder cadangan sudah dibagikan dengan hak akses Editor ke akun Google Anda atau Service Account.`);
       }
+      if (res.status === 409) {
+        // Safety Guard blocked overwrite or another backup run is currently active — NEVER bypass via browser fallback
+        const guardErr: any = new Error(errData?.error || 'Safety Guard membatalkan penimpaan Spreadsheet Backup untuk melindungi data cadangan.');
+        guardErr.safetyGuardBlocked = Boolean(errData?.safetyGuardBlocked);
+        guardErr.isConflict = true;
+        throw guardErr;
+      }
       if (errData?.error) {
         throw new Error(errData.error);
       }
     }
   } catch (backendErr: any) {
-    if (backendErr.message?.includes('HTTP 401') || backendErr.message?.includes('HTTP 403')) {
+    if (
+      backendErr.safetyGuardBlocked ||
+      backendErr.isConflict ||
+      backendErr.message?.includes('HTTP 401') ||
+      backendErr.message?.includes('HTTP 403') ||
+      backendErr.message?.includes('Safety Guard')
+    ) {
       throw backendErr;
     }
     console.warn('Backend backup failed, trying direct browser Google Drive API fallback:', backendErr.message);

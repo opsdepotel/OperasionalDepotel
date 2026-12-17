@@ -17,15 +17,20 @@ import {
   ShieldCheck,
   Info,
   Square,
-  X
+  X,
+  Clock,
+  ShieldAlert,
+  Link2
 } from 'lucide-react';
 import {
   BACKUP_TARGET_FOLDER_ID,
   getBackupHistory,
   formatBackupTimestamp,
+  fetchBackupMirrorStatus,
   scanDriveBackup,
   executeDriveBackup,
   BackupHistoryItem,
+  BackupMirrorStatusResponse,
   BackupScanResult,
   BackupExecutionResult
 } from '../lib/driveBackup';
@@ -39,6 +44,8 @@ interface AdminBackupCardProps {
   isOpen?: boolean;
   onClose?: () => void;
   hideCardPreview?: boolean;
+  initialMirrorStatus?: BackupMirrorStatusResponse | null;
+  onMirrorStatusUpdated?: (status: BackupMirrorStatusResponse) => void;
 }
 
 export const AdminBackupCard: React.FC<AdminBackupCardProps> = ({
@@ -48,7 +55,9 @@ export const AdminBackupCard: React.FC<AdminBackupCardProps> = ({
   adminEmail = 'admin@depotel.co.id',
   isOpen,
   onClose,
-  hideCardPreview = false
+  hideCardPreview = false,
+  initialMirrorStatus = null,
+  onMirrorStatusUpdated
 }) => {
   const [copySheet, setCopySheet] = useState(true);
   const [copyPhotos, setCopyPhotos] = useState(true);
@@ -64,8 +73,19 @@ export const AdminBackupCard: React.FC<AdminBackupCardProps> = ({
   const [history, setHistory] = useState<BackupHistoryItem[]>([]);
   const [showHistory, setShowHistory] = useState(false);
   const [copiedFolderId, setCopiedFolderId] = useState(false);
+  const [copiedMirrorId, setCopiedMirrorId] = useState(false);
+  const [copiedCronUrl, setCopiedCronUrl] = useState(false);
+  const [showSchedulerGuide, setShowSchedulerGuide] = useState(false);
+  const [mirrorStatus, setMirrorStatus] = useState<BackupMirrorStatusResponse | null>(initialMirrorStatus);
+  const [isRefreshingStatus, setIsRefreshingStatus] = useState(false);
   const [isModalOpen, setIsModalOpen] = useState(isOpen || false);
   const cancelLoopRef = useRef(false);
+
+  useEffect(() => {
+    if (initialMirrorStatus) {
+      setMirrorStatus(initialMirrorStatus);
+    }
+  }, [initialMirrorStatus]);
 
   useEffect(() => {
     if (typeof isOpen === 'boolean') {
@@ -76,6 +96,29 @@ export const AdminBackupCard: React.FC<AdminBackupCardProps> = ({
   useEffect(() => {
     setHistory(getBackupHistory());
   }, []);
+
+  const refreshMirrorStatus = async (forceRefresh = false) => {
+    setIsRefreshingStatus(true);
+    try {
+      const status = await fetchBackupMirrorStatus({
+        targetFolderId: BACKUP_TARGET_FOLDER_ID,
+        spreadsheetId: spreadsheetId || undefined,
+        forceRefresh
+      });
+      if (status) {
+        setMirrorStatus(status);
+        onMirrorStatusUpdated?.(status);
+      }
+    } finally {
+      setIsRefreshingStatus(false);
+    }
+  };
+
+  useEffect(() => {
+    if (isModalOpen) {
+      void refreshMirrorStatus(false);
+    }
+  }, [isModalOpen, spreadsheetId]);
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -92,6 +135,23 @@ export const AdminBackupCard: React.FC<AdminBackupCardProps> = ({
     navigator.clipboard.writeText(BACKUP_TARGET_FOLDER_ID);
     setCopiedFolderId(true);
     setTimeout(() => setCopiedFolderId(false), 2000);
+  };
+
+  const handleCopyMirrorSheetId = (sheetId: string) => {
+    navigator.clipboard.writeText(sheetId);
+    setCopiedMirrorId(true);
+    setTimeout(() => setCopiedMirrorId(false), 2000);
+  };
+
+  const schedulerEndpointUrl =
+    typeof window !== 'undefined'
+      ? `${window.location.origin}/api/google/backup/scheduled`
+      : '/api/google/backup/scheduled';
+
+  const handleCopyCronUrl = () => {
+    navigator.clipboard.writeText(schedulerEndpointUrl);
+    setCopiedCronUrl(true);
+    setTimeout(() => setCopiedCronUrl(false), 2000);
   };
 
   const getActivePhotoName = (progressDetail?: string): string | null => {
@@ -167,17 +227,20 @@ export const AdminBackupCard: React.FC<AdminBackupCardProps> = ({
     let keepGoing = true;
     let cumulativeCopied = 0;
     let finalResult: BackupExecutionResult | null = null;
+    let sheetSyncedInLoop = false;
 
     try {
       while (keepGoing && !cancelLoopRef.current && loopIteration < 50) {
         loopIteration++;
-        const isFirstLoop = loopIteration === 1;
+        const isSinglePass = !autoLoop || !copyPhotos;
 
         const currentResult = await executeDriveBackup({
           targetFolderId: BACKUP_TARGET_FOLDER_ID,
           spreadsheetId: spreadsheetId || undefined,
           sourceFolderId: driveFolderId || undefined,
-          copySpreadsheet: isFirstLoop ? copySheet : false,
+          // In multi-batch photo autoLoop, sync the fixed 1-on-1 Mirror Sheet ONCE after all photo batches finish
+          // so 100% of newly copied photo links are mapped in a single clean sync.
+          copySpreadsheet: isSinglePass ? copySheet : false,
           copyPhotos: copyPhotos,
           maxPhotos: batchSize,
           token,
@@ -192,9 +255,11 @@ export const AdminBackupCard: React.FC<AdminBackupCardProps> = ({
         });
 
         finalResult = currentResult;
+        if (isSinglePass && copySheet) {
+          sheetSyncedInLoop = true;
+        }
         cumulativeCopied += currentResult.photosSummary?.copied || 0;
 
-        // Check if we should continue the auto-loop
         if (!autoLoop || !copyPhotos || cancelLoopRef.current) {
           keepGoing = false;
         } else {
@@ -202,10 +267,9 @@ export const AdminBackupCard: React.FC<AdminBackupCardProps> = ({
           if (remaining <= 0 || (currentResult.photosSummary?.copied === 0 && (currentResult.photosSummary?.failed ?? 0) > 0)) {
             keepGoing = false;
           } else {
-            // Update progress and wait 600ms before triggering next batch
             setProgress({
               step: 'LOOP_NEXT',
-              percent: Math.min(95, Math.round(((scanResult?.alreadyInBackupPhotos || 0) + cumulativeCopied) / Math.max(1, (scanResult?.totalSourcePhotos || 1000)) * 100)),
+              percent: Math.min(90, Math.round(((scanResult?.alreadyInBackupPhotos || 0) + cumulativeCopied) / Math.max(1, (scanResult?.totalSourcePhotos || 1000)) * 100)),
               detail: `Batch #${loopIteration} selesai (${currentResult.photosSummary?.copied || 0} foto). Menyiapkan batch berikutnya (${remaining} tersisa)...`
             });
             await new Promise((resolve) => setTimeout(resolve, 600));
@@ -213,27 +277,57 @@ export const AdminBackupCard: React.FC<AdminBackupCardProps> = ({
         }
       }
 
+      // Final 1-on-1 Mirror Spreadsheet Sync pass after all photo batches finish
+      if (copySheet && !sheetSyncedInLoop && !cancelLoopRef.current) {
+        setProgress({
+          step: 'UPDATE_LINKS',
+          percent: 94,
+          detail: 'Menyelaraskan 1-on-1 Mirror Google Sheet & memetakan 100% link foto ke Drive cadangan...'
+        });
+        const sheetSyncResult = await executeDriveBackup({
+          targetFolderId: BACKUP_TARGET_FOLDER_ID,
+          spreadsheetId: spreadsheetId || undefined,
+          sourceFolderId: driveFolderId || undefined,
+          copySpreadsheet: true,
+          copyPhotos: false,
+          maxPhotos: batchSize,
+          token,
+          adminEmail
+        });
+        finalResult = {
+          ...sheetSyncResult,
+          photosSummary: {
+            ...(finalResult?.photosSummary || sheetSyncResult.photosSummary),
+            copied: cumulativeCopied
+          },
+          details: [
+            ...(finalResult?.details || []),
+            ...(sheetSyncResult.details || [])
+          ]
+        };
+      } else if (finalResult && loopIteration > 1) {
+        finalResult = {
+          ...finalResult,
+          photosSummary: {
+            ...finalResult.photosSummary,
+            copied: cumulativeCopied
+          }
+        };
+      }
+
       if (finalResult) {
-        // Adjust final photosSummary to reflect cumulative total copied this session
-        if (loopIteration > 1) {
-          finalResult = {
-            ...finalResult,
-            photosSummary: {
-              ...finalResult.photosSummary,
-              copied: cumulativeCopied
-            }
-          };
-        }
         setExecutionResult(finalResult);
       }
 
       const cancelNote = cancelLoopRef.current ? ' (Dihentikan oleh pengguna)' : '';
-      setSuccessMessage(`Proses backup ke Google Drive cadangan selesai!${cancelNote}`);
+      setSuccessMessage(`Sinkronisasi 1-on-1 Mirror ke Google Drive cadangan selesai!${cancelNote}`);
       setHistory(getBackupHistory());
-      // Refresh scan data
+      // Refresh scan & server mirror status
+      void refreshMirrorStatus();
       handleScan().catch(() => {});
     } catch (err: any) {
       setErrorMessage(err.message || 'Gagal menjalankan proses backup ke Google Drive cadangan.');
+      void refreshMirrorStatus();
     } finally {
       setIsExecuting(false);
       cancelLoopRef.current = false;
@@ -241,6 +335,8 @@ export const AdminBackupCard: React.FC<AdminBackupCardProps> = ({
   };
 
   const lastBackup = history.length > 0 ? history[0] : null;
+  const activeMirrorSheet = scanResult?.mirrorSheet || mirrorStatus?.mirrorSheet || executionResult?.copiedSheet || null;
+  const serverLastBackup = scanResult?.lastMirrorMeta || mirrorStatus?.lastBackup || null;
 
   const handleClose = () => {
     if (!isExecuting) {
@@ -355,36 +451,312 @@ export const AdminBackupCard: React.FC<AdminBackupCardProps> = ({
             {/* Modal Scrollable Body */}
             <div className="p-4 sm:p-6 overflow-y-auto space-y-4 text-xs">
 
-      {/* Target Drive Cadangan Information */}
-      <div className="bg-white p-3.5 sm:p-4 rounded-xl border border-slate-200/80 shadow-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
-        <div className="space-y-1">
-          <div className="flex items-center gap-2">
-            <span className="font-bold text-slate-700">ID Folder Cadangan:</span>
-            <code className="bg-slate-100 px-2 py-0.5 rounded font-mono text-[11px] text-slate-800 font-semibold select-all">
-              {BACKUP_TARGET_FOLDER_ID}
-            </code>
-            <button
-              type="button"
-              onClick={handleCopyFolderId}
-              className="p-1 text-slate-400 hover:text-slate-600 rounded transition-colors"
-              title="Salin ID Folder Cadangan"
+      {/* Laporan Hasil Backup Terakhir (Otomatis Semalam / Manual) dari Server */}
+      {serverLastBackup ? (
+        (() => {
+          const isBlocked = serverLastBackup.status === 'SAFETY_BLOCKED';
+          const isPartial =
+            serverLastBackup.status === 'PARTIAL' ||
+            serverLastBackup.remainingPhotos > 0 ||
+            serverLastBackup.failedPhotos > 0;
+          const totalPhotosInBackup =
+            serverLastBackup.alreadyPresentPhotos + serverLastBackup.copiedPhotos;
+
+          return (
+            <div
+              className={`p-3.5 sm:p-4 rounded-xl border shadow-xs space-y-3 ${
+                isBlocked
+                  ? 'bg-rose-50/80 border-rose-200'
+                  : isPartial
+                    ? 'bg-amber-50/70 border-amber-200'
+                    : 'bg-emerald-50/60 border-emerald-200'
+              }`}
+              id="admin-modal-last-backup-report"
             >
-              {copiedFolderId ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
-            </button>
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div className="flex items-center gap-2 flex-wrap">
+                  {isBlocked ? (
+                    <ShieldAlert className="w-4 h-4 text-rose-600 shrink-0" />
+                  ) : isPartial ? (
+                    <AlertCircle className="w-4 h-4 text-amber-600 shrink-0" />
+                  ) : (
+                    <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                  )}
+                  <span className="font-bold text-slate-900 text-xs">
+                    Laporan Hasil Backup Terakhir
+                  </span>
+                  <span
+                    className={`text-[10px] font-bold px-2 py-0.5 rounded-md border uppercase ${
+                      isBlocked
+                        ? 'bg-rose-100 text-rose-800 border-rose-300'
+                        : isPartial
+                          ? 'bg-amber-100 text-amber-800 border-amber-300'
+                          : 'bg-emerald-100 text-emerald-800 border-emerald-300'
+                    }`}
+                  >
+                    {isBlocked ? 'Safety Guard Aktif' : isPartial ? 'Sebagian' : 'Berhasil'}
+                  </span>
+                  <span
+                    className={`text-[10px] font-bold px-2 py-0.5 rounded-md border inline-flex items-center gap-1 ${
+                      serverLastBackup.mode === 'SCHEDULED'
+                        ? 'bg-indigo-50 text-indigo-700 border-indigo-200'
+                        : 'bg-slate-100 text-slate-700 border-slate-200'
+                    }`}
+                  >
+                    <Clock className="w-3 h-3" />
+                    {serverLastBackup.mode === 'SCHEDULED' ? 'Otomatis 00:00 WIB' : 'Manual'}
+                  </span>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <span className="text-[11px] font-semibold text-slate-700">
+                    {formatBackupTimestamp(serverLastBackup.timestamp)}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void refreshMirrorStatus(true)}
+                    disabled={isRefreshingStatus || isExecuting}
+                    className="px-2 py-1 rounded-lg bg-white hover:bg-slate-100 border border-slate-200 text-slate-600 font-bold text-[10px] inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                    title="Muat ulang laporan backup terbaru dari server"
+                  >
+                    <RefreshCw className={`w-3 h-3 ${isRefreshingStatus ? 'animate-spin' : ''}`} />
+                    <span>Segarkan</span>
+                  </button>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                <div className="bg-white p-2.5 rounded-lg border border-slate-200/80">
+                  <span className="text-[10px] font-bold text-slate-400 uppercase block">Tab Disinkronkan</span>
+                  <span className="text-xs font-bold text-slate-800 block mt-0.5">
+                    {serverLastBackup.syncedTabs} tab
+                  </span>
+                  <span className="text-[10px] text-slate-500 block">
+                    Tanggal WIB: {serverLastBackup.wibDate || '-'}
+                  </span>
+                </div>
+
+                <div className="bg-white p-2.5 rounded-lg border border-slate-200/80">
+                  <span className="text-[10px] font-bold text-slate-400 uppercase block">Foto Baru Disalin</span>
+                  <span className="text-xs font-bold text-emerald-700 block mt-0.5">
+                    +{serverLastBackup.copiedPhotos} foto baru
+                  </span>
+                  <span className="text-[10px] text-slate-500 block">
+                    Total {totalPhotosInBackup} foto di cadangan
+                  </span>
+                </div>
+
+                <div className="bg-white p-2.5 rounded-lg border border-slate-200/80">
+                  <span className="text-[10px] font-bold text-slate-400 uppercase flex items-center gap-1">
+                    <Link2 className="w-3 h-3 text-indigo-600" />
+                    Link Diperbarui
+                  </span>
+                  <span className="text-xs font-bold text-slate-800 block mt-0.5">
+                    {serverLastBackup.replacedLinks} tautan
+                  </span>
+                  <span className="text-[10px] text-slate-500 block">
+                    Arah Drive cadangan
+                  </span>
+                </div>
+
+                <div className="bg-white p-2.5 rounded-lg border border-slate-200/80">
+                  <span className="text-[10px] font-bold text-slate-400 uppercase block">Kelengkapan</span>
+                  {isBlocked ? (
+                    <>
+                      <span className="text-xs font-bold text-rose-700 block mt-0.5">Ditahan Guard</span>
+                      <span className="text-[10px] text-rose-600 block">Sheet lama utuh</span>
+                    </>
+                  ) : serverLastBackup.remainingPhotos > 0 || serverLastBackup.failedPhotos > 0 ? (
+                    <>
+                      <span className="text-xs font-bold text-amber-700 block mt-0.5">
+                        {serverLastBackup.remainingPhotos} sisa • {serverLastBackup.failedPhotos} gagal
+                      </span>
+                      <span className="text-[10px] text-amber-700 block">Perlu batch lanjutan</span>
+                    </>
+                  ) : (
+                    <>
+                      <span className="text-xs font-bold text-emerald-700 block mt-0.5">Lengkap 100%</span>
+                      <span className="text-[10px] text-slate-500 block">0 tersisa • 0 gagal</span>
+                    </>
+                  )}
+                </div>
+              </div>
+
+              {serverLastBackup.safetySummary && (
+                <div
+                  className={`text-[11px] px-2.5 py-1.5 rounded-lg border flex items-start gap-2 ${
+                    isBlocked
+                      ? 'bg-rose-100/80 border-rose-300 text-rose-900'
+                      : 'bg-white/80 border-emerald-200 text-emerald-800'
+                  }`}
+                >
+                  <ShieldCheck className={`w-3.5 h-3.5 shrink-0 mt-0.5 ${isBlocked ? 'text-rose-600' : 'text-emerald-600'}`} />
+                  <span>{serverLastBackup.safetySummary}</span>
+                </div>
+              )}
+            </div>
+          );
+        })()
+      ) : isRefreshingStatus ? (
+        <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 flex items-center gap-2 text-xs text-slate-500">
+          <Loader2 className="w-3.5 h-3.5 animate-spin text-emerald-600" />
+          <span>Memuat laporan hasil backup terakhir dari server...</span>
+        </div>
+      ) : null}
+
+      {/* Target Drive & 1-on-1 Mirror Spreadsheet Info */}
+      <div className="bg-white p-3.5 sm:p-4 rounded-xl border border-slate-200/80 shadow-xs space-y-3 text-xs">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="space-y-1">
+            <div className="flex items-center gap-2 flex-wrap">
+              <span className="font-bold text-slate-700">ID Folder Drive Cadangan:</span>
+              <code className="bg-slate-100 px-2 py-0.5 rounded font-mono text-[11px] text-slate-800 font-semibold select-all">
+                {BACKUP_TARGET_FOLDER_ID}
+              </code>
+              <button
+                type="button"
+                onClick={handleCopyFolderId}
+                className="p-1 text-slate-400 hover:text-slate-600 rounded transition-colors cursor-pointer"
+                title="Salin ID Folder Cadangan"
+              >
+                {copiedFolderId ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
+              </button>
+            </div>
+            <p className="text-[11px] text-slate-500">
+              Mode <strong>1-on-1 Mirror</strong>: 1 Spreadsheet Backup tetap + 1 Folder Foto Backup inkremental dengan <strong>Safety Guard</strong> anti-timpa data kosong.
+            </p>
           </div>
-          <p className="text-[11px] text-slate-500">
-            Seluruh salinan Google Sheet dan foto-foto bukti akan ditempatkan di folder ini.
-          </p>
+
+          {(serverLastBackup || lastBackup) && (
+            <div className="text-left sm:text-right border-t sm:border-t-0 sm:border-l border-slate-100 pt-2 sm:pt-0 sm:pl-4 shrink-0">
+              <span className="text-[10px] text-slate-400 uppercase font-bold tracking-wider block">
+                {serverLastBackup?.mode === 'SCHEDULED' ? 'Backup Otomatis Terakhir:' : 'Backup Terakhir:'}
+              </span>
+              <span
+                className={`text-[11px] font-bold block ${
+                  serverLastBackup?.status === 'SAFETY_BLOCKED' ? 'text-rose-700' : 'text-emerald-700'
+                }`}
+              >
+                {formatBackupTimestamp((serverLastBackup || lastBackup)!.timestamp)}
+              </span>
+              {serverLastBackup && (
+                <span className="text-[10px] text-slate-500 block">
+                  {serverLastBackup.status === 'SAFETY_BLOCKED'
+                    ? 'Safety Guard Aktif (Data Backup Aman)'
+                    : `${serverLastBackup.syncedTabs} tab • ${serverLastBackup.copiedPhotos} foto baru`}
+                </span>
+              )}
+            </div>
+          )}
         </div>
 
-        {lastBackup && (
-          <div className="text-right border-t sm:border-t-0 sm:border-l border-slate-100 pt-2 sm:pt-0 sm:pl-4">
-            <span className="text-[10px] text-slate-400 uppercase font-bold tracking-wider block">Backup Terakhir:</span>
-            <span className="text-[11px] font-bold text-emerald-700 block">
-              {formatBackupTimestamp(lastBackup.timestamp)}
-            </span>
+        {/* Fixed 1-on-1 Mirror Spreadsheet Row */}
+        <div className="pt-2.5 border-t border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <FileSpreadsheet className="w-4 h-4 text-emerald-600 shrink-0" />
+            <div className="min-w-0">
+              <span className="text-[10px] text-slate-400 uppercase font-bold block">
+                File Spreadsheet Backup Tetap (1-on-1 Mirror):
+              </span>
+              {activeMirrorSheet ? (
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  <span className="font-bold text-slate-800 truncate">{activeMirrorSheet.name}</span>
+                  <code className="bg-emerald-50 text-emerald-800 border border-emerald-200 px-1.5 py-0.5 rounded font-mono text-[10px] select-all">
+                    {activeMirrorSheet.id}
+                  </code>
+                  <button
+                    type="button"
+                    onClick={() => handleCopyMirrorSheetId(activeMirrorSheet.id)}
+                    className="p-0.5 text-slate-400 hover:text-slate-600 rounded cursor-pointer"
+                    title="Salin ID Spreadsheet Backup"
+                  >
+                    {copiedMirrorId ? <Check className="w-3 h-3 text-emerald-600" /> : <Copy className="w-3 h-3" />}
+                  </button>
+                </div>
+              ) : (
+                <span className="text-[11px] text-slate-500">
+                  Akan dibuat otomatis 1 file tetap saat backup pertama dijalankan.
+                </span>
+              )}
+            </div>
           </div>
-        )}
+
+          {activeMirrorSheet?.webViewLink && (
+            <a
+              href={activeMirrorSheet.webViewLink}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="px-2.5 py-1 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 rounded-lg text-[11px] font-bold inline-flex items-center gap-1 self-start sm:self-center shrink-0 transition-colors"
+            >
+              <span>Buka Mirror Sheet</span>
+              <ExternalLink className="w-3 h-3" />
+            </a>
+          )}
+        </div>
+
+        {/* Cloud Scheduler 00:00 WIB Collapsible Panel */}
+        <div className="pt-2.5 border-t border-slate-100">
+          <button
+            type="button"
+            onClick={() => setShowSchedulerGuide(!showSchedulerGuide)}
+            className="w-full flex items-center justify-between gap-2 text-left cursor-pointer group"
+          >
+            <span className="inline-flex items-center gap-1.5 font-bold text-slate-700 group-hover:text-emerald-700 transition-colors">
+              <Clock className="w-3.5 h-3.5 text-indigo-600" />
+              <span>Jadwal Backup Otomatis 00:00 WIB (Google Apps Script / Cloud Scheduler)</span>
+            </span>
+            <span className="inline-flex items-center gap-1.5 text-[10px] font-bold">
+              {mirrorStatus?.scheduler?.cronSecretConfigured && mirrorStatus?.scheduler?.serverAuthConfigured ? (
+                <span className="text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-md">
+                  Siap Dijadwalkan
+                </span>
+              ) : (
+                <span className="text-amber-700 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded-md">
+                  Perlu Secret Cron
+                </span>
+              )}
+              {showSchedulerGuide ? <ChevronUp className="w-3.5 h-3.5 text-slate-400" /> : <ChevronDown className="w-3.5 h-3.5 text-slate-400" />}
+            </span>
+          </button>
+
+          {showSchedulerGuide && (
+            <div className="mt-2.5 p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-2 text-[11px] text-slate-600">
+              <p className="leading-relaxed">
+                Gunakan <strong>Google Apps Script (Gratis tanpa Billing)</strong> atau <strong>Google Cloud Scheduler</strong> dengan konfigurasi berikut agar server otomatis menjalankan backup 1-on-1 Mirror setiap malam:
+              </p>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <div className="bg-white p-2 rounded-lg border border-slate-200">
+                  <span className="text-[10px] font-bold text-slate-400 uppercase block">Frequency &amp; Timezone</span>
+                  <code className="font-mono font-bold text-slate-800">0 0 * * *</code>{' '}
+                  <span className="text-slate-500">(Asia/Jakarta / WIB)</span>
+                </div>
+                <div className="bg-white p-2 rounded-lg border border-slate-200">
+                  <span className="text-[10px] font-bold text-slate-400 uppercase block">HTTP Method &amp; Header</span>
+                  <code className="font-mono font-bold text-slate-800">POST</code>{' '}
+                  <span className="text-slate-500">• Header: </span>
+                  <code className="font-mono text-indigo-700">X-Backup-Cron-Secret</code>
+                </div>
+              </div>
+              <div className="bg-white p-2 rounded-lg border border-slate-200 flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <span className="text-[10px] font-bold text-slate-400 uppercase block">Target URL Endpoint</span>
+                  <code className="font-mono text-[10px] text-slate-800 break-all">{schedulerEndpointUrl}</code>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleCopyCronUrl}
+                  className="px-2 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-[10px] shrink-0 inline-flex items-center gap-1 cursor-pointer"
+                >
+                  {copiedCronUrl ? <Check className="w-3 h-3 text-emerald-600" /> : <Copy className="w-3 h-3" />}
+                  <span>{copiedCronUrl ? 'Disalin' : 'Salin URL'}</span>
+                </button>
+              </div>
+              <p className="text-[10px] text-slate-500 leading-relaxed">
+                Pastikan variabel <code className="font-mono text-slate-700">BACKUP_CRON_SECRET</code> sudah diisi pada pengaturan Secrets/Environment server dengan nilai acak rahasia yang sama seperti di header Cloud Scheduler.
+              </p>
+            </div>
+          )}
+        </div>
       </div>
 
       {/* Backup Options Checklist */}
@@ -407,10 +779,10 @@ export const AdminBackupCard: React.FC<AdminBackupCardProps> = ({
           <div className="space-y-0.5">
             <div className="flex items-center gap-1.5">
               <FileSpreadsheet className="w-4 h-4 text-emerald-600" />
-              <span className="font-bold text-slate-800 text-xs">Salin Master Google Sheet</span>
+              <span className="font-bold text-slate-800 text-xs">Sinkronkan 1-on-1 Mirror Google Sheet</span>
             </div>
             <p className="text-[11px] text-slate-500 leading-relaxed">
-              Menyalin Google Sheet master lengkap dengan seluruh tabel. Tautan foto di sheet cadangan otomatis dialihkan langsung ke berkas di Google Drive cadangan.
+              Memperbarui 1 file Google Sheet cadangan tetap (Version History terjaga), memetakan 100% link foto ke Drive cadangan, dan dilindungi Safety Guard anti-timpa data kosong.
             </p>
           </div>
         </label>
@@ -433,10 +805,10 @@ export const AdminBackupCard: React.FC<AdminBackupCardProps> = ({
           <div className="space-y-0.5">
             <div className="flex items-center gap-1.5">
               <ImageIcon className="w-4 h-4 text-teal-600" />
-              <span className="font-bold text-slate-800 text-xs">Salin Berkas Foto Bukti</span>
+              <span className="font-bold text-slate-800 text-xs">Salin Berkas Foto Bukti (Inkremental)</span>
             </div>
             <p className="text-[11px] text-slate-500 leading-relaxed">
-              Menyalin seluruh foto nota pengeluaran, bukti transfer, dan kegiatan ke folder cadangan (hanya menyalin foto baru yang belum ada).
+              Menyalin foto nota pengeluaran, bukti transfer, dan kegiatan baru ke folder cadangan (foto yang sudah ada otomatis dilewati).
             </p>
           </div>
         </label>
@@ -638,14 +1010,32 @@ export const AdminBackupCard: React.FC<AdminBackupCardProps> = ({
         </div>
       )}
 
-      {/* Error alert */}
+      {/* Error / Safety Guard alert */}
       {errorMessage && (
-        <div className="p-3.5 bg-rose-50 border border-rose-200 rounded-xl text-rose-800 text-xs flex items-start gap-2.5 animate-fade-in">
-          <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+        <div
+          className={`p-3.5 rounded-xl text-xs flex items-start gap-2.5 animate-fade-in border ${
+            errorMessage.includes('Safety Guard')
+              ? 'bg-amber-50 border-amber-300 text-amber-900'
+              : 'bg-rose-50 border-rose-200 text-rose-800'
+          }`}
+        >
+          {errorMessage.includes('Safety Guard') ? (
+            <ShieldAlert className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+          ) : (
+            <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+          )}
           <div className="space-y-1.5 flex-1">
             <span className="font-bold block">{errorMessage}</span>
-            <p className="text-[11px] text-rose-600 leading-relaxed">
-              {errorMessage.includes('401') ? (
+            <p
+              className={`text-[11px] leading-relaxed ${
+                errorMessage.includes('Safety Guard') ? 'text-amber-700' : 'text-rose-600'
+              }`}
+            >
+              {errorMessage.includes('Safety Guard') ? (
+                <>
+                  Perlindungan aktif: Data pada file Spreadsheet Backup tetap dipertahankan utuh (tidak ditimpa). Periksa kembali kondisi tab di Spreadsheet Master sebelum menjalankan sinkronisasi ulang.
+                </>
+              ) : errorMessage.includes('401') ? (
                 <>
                   Penyebab: Token otorisasi Google di sesi browser Anda telah kedaluwarsa (HTTP 401). Folder cadangan sebenarnya sudah diset Editor, namun kredensial sesi perlu disegarkan.
                 </>
