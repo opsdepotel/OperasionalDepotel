@@ -75,6 +75,7 @@ import { compressTransferReceiptFile } from './lib/imageCompression';
 import { triggerPostSaveBbmVerification } from './lib/bbmReceiptVerifier';
 import { triggerPostSaveNonBbmVerification } from './lib/nonBbmReceiptVerifier';
 import { BbmVehicleType } from './lib/bbmReceiptVerificationLogic';
+import { summarizeUidReceiptAiChecks } from './lib/userReceiptAiSummary';
 import { sanitizePlatNomor, buildKnownPlatIndex } from './lib/platNomorUtils';
 import { BudgetRequest, UsageReportItem, UserProfile, Role, RequestStatus, ItemStatus, SiteInfo, UserActivity, ResetDeviceLog, ItemReviewHistory, formatTimestamp } from './types';
 import { validateDeviceAccessAndBind, requestPersistentStorage, isMobileDevice, generateHardwareFingerprint, isCurrentDeviceValidForUserSync, getBrowserAgnosticHardwareSignature } from './lib/deviceUtils';
@@ -6944,6 +6945,128 @@ export default function App() {
                                   </div>
                                 </div>
                               )}
+
+                              {/* USER-only Read-Only AI Receipt Verification Summary (BBM & Non-BBM) on Active UID Card */}
+                              {activeRole === Role.USER &&
+                                reqItems.length > 0 &&
+                                req.status !== RequestStatus.CLOSED &&
+                                req.status !== RequestStatus.CANCELLED && (() => {
+                                  const aiSummary = summarizeUidReceiptAiChecks(reqItems);
+                                  if (aiSummary.overallState === 'EMPTY') return null;
+
+                                  if (aiSummary.overallState === 'ALL_MATCHED') {
+                                    return (
+                                      <div className="flex items-center justify-between gap-2 bg-emerald-50/80 border border-emerald-200/80 rounded-xl px-3 py-2 text-[11px] text-emerald-800">
+                                        <div className="flex items-center gap-1.5 font-bold">
+                                          <ShieldCheck className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                                          <span>Hasil Cek AI Nota: {aiSummary.matchedCount}/{aiSummary.totalItems} item sesuai</span>
+                                        </div>
+                                        <span className="text-[9px] font-bold uppercase tracking-wide text-emerald-700 bg-white/80 border border-emerald-200 px-1.5 py-0.5 rounded shrink-0">
+                                          BBM &amp; Non-BBM
+                                        </span>
+                                      </div>
+                                    );
+                                  }
+
+                                  if (aiSummary.overallState === 'PENDING_ONLY') {
+                                    return (
+                                      <div className="flex items-center justify-between gap-2 bg-slate-50 border border-slate-200/80 rounded-xl px-3 py-2 text-[11px] text-slate-600">
+                                        <div className="flex items-center gap-1.5 font-semibold">
+                                          <Clock className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                                          <span>
+                                            Hasil Cek AI Nota:{' '}
+                                            {aiSummary.matchedCount > 0 ? (
+                                              <>
+                                                <strong className="text-emerald-700">{aiSummary.matchedCount} sesuai</strong> •{' '}
+                                              </>
+                                            ) : null}
+                                            <span>{aiSummary.uncheckedCount} menunggu cek AI</span>
+                                          </span>
+                                        </div>
+                                      </div>
+                                    );
+                                  }
+
+                                  return (
+                                    <div
+                                      className={`rounded-xl p-3 space-y-2 text-xs shadow-2xs border ${
+                                        aiSummary.hasDuplicate
+                                          ? 'bg-rose-50/85 border-rose-200 text-rose-900'
+                                          : 'bg-amber-50/85 border-amber-200 text-amber-950'
+                                      }`}
+                                    >
+                                      <div className="flex items-center justify-between gap-2 flex-wrap">
+                                        <div
+                                          className={`flex items-center gap-1.5 font-bold text-[11px] ${
+                                            aiSummary.hasDuplicate ? 'text-rose-700' : 'text-amber-800'
+                                          }`}
+                                        >
+                                          <ShieldAlert
+                                            className={`w-4 h-4 shrink-0 ${
+                                              aiSummary.hasDuplicate ? 'text-rose-600' : 'text-amber-600'
+                                            }`}
+                                          />
+                                          <span>
+                                            Hasil Cek AI Nota: {aiSummary.issueCount} dari {aiSummary.totalItems} item perlu perhatian
+                                          </span>
+                                        </div>
+                                        {(aiSummary.matchedCount > 0 || aiSummary.uncheckedCount > 0) && (
+                                          <span className="text-[10px] font-semibold text-slate-600 bg-white/80 px-2 py-0.5 rounded-md border border-slate-200/80">
+                                            {aiSummary.matchedCount > 0 ? `${aiSummary.matchedCount} sesuai` : ''}
+                                            {aiSummary.matchedCount > 0 && aiSummary.uncheckedCount > 0 ? ' • ' : ''}
+                                            {aiSummary.uncheckedCount > 0 ? `${aiSummary.uncheckedCount} belum dicek` : ''}
+                                          </span>
+                                        )}
+                                      </div>
+
+                                      <div className="space-y-1.5">
+                                        {aiSummary.issues.map((issue) => (
+                                          <div
+                                            key={issue.item.id}
+                                            className={`text-[11px] bg-white p-2 rounded-lg border space-y-1 shadow-2xs ${
+                                              issue.isDuplicate ? 'border-rose-200' : 'border-amber-200/80'
+                                            }`}
+                                          >
+                                            <div className="flex items-start justify-between gap-2">
+                                              <div className="flex items-center gap-1.5 flex-wrap min-w-0">
+                                                <span
+                                                  className={`text-[9px] font-bold px-1.5 py-0.2 rounded uppercase border shrink-0 ${
+                                                    issue.isBbm
+                                                      ? 'bg-amber-50 text-amber-800 border-amber-200'
+                                                      : 'bg-indigo-50 text-indigo-700 border-indigo-200'
+                                                  }`}
+                                                >
+                                                  {issue.isBbm ? 'BBM' : 'Non-BBM'}
+                                                </span>
+                                                <span className="font-semibold text-slate-800 truncate">
+                                                  {issue.item.keterangan || 'Item Laporan'}
+                                                </span>
+                                              </div>
+                                              <span className="text-[10px] font-bold text-slate-700 shrink-0">
+                                                {formatIDR(issue.item.nominal)}
+                                              </span>
+                                            </div>
+                                            <p
+                                              className={`text-[10px] font-semibold leading-snug break-words ${
+                                                issue.isDuplicate ? 'text-rose-700' : 'text-amber-800'
+                                              }`}
+                                            >
+                                              {issue.displayLabel}
+                                            </p>
+                                          </div>
+                                        ))}
+                                      </div>
+
+                                      <p
+                                        className={`text-[10px] leading-snug ${
+                                          aiSummary.hasDuplicate ? 'text-rose-700' : 'text-amber-800'
+                                        }`}
+                                      >
+                                        Silakan periksa kembali foto bukti atau kesesuaian nominal pada menu laporan agar proses review berjalan lancar.
+                                      </p>
+                                    </div>
+                                  );
+                                })()}
 
                               {/* Action buttons on card based on role & status */}
                               <div className="flex items-center justify-between pt-2 border-t border-slate-50 text-xs">

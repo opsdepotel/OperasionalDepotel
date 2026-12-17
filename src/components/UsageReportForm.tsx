@@ -21,6 +21,7 @@ import {
   classifyNonBbmVerifiedStatus,
   isNonBbmTollDuplicateStatus,
 } from '../lib/nonBbmReceiptVerificationLogic';
+import { classifyUsageItemReceiptAi } from '../lib/userReceiptAiSummary';
 import { OfflineUsageItem } from '../lib/offlineReportStorage';
 import {
   Plus, Calendar, Coins, FileText, UploadCloud, AlertCircle, CheckCircle2,
@@ -1140,7 +1141,7 @@ export const UsageReportForm: React.FC<UsageReportFormProps> = ({
                                 {item.platNomorKendaraan}
                               </span>
                             )}
-                            {role !== Role.MANAGER && item.bbmVerified && (
+                            {role !== Role.MANAGER && role !== Role.USER && item.bbmVerified && (
                               <span
                                 className={`inline-flex items-center gap-1 px-1.5 py-0.2 rounded border text-[9px] font-bold ${
                                   item.bbmVerified === 'Verified'
@@ -1157,6 +1158,34 @@ export const UsageReportForm: React.FC<UsageReportFormProps> = ({
                               </span>
                             )}
                           </div>
+
+                          {role === Role.USER && (() => {
+                            const aiInfo = classifyUsageItemReceiptAi(item);
+                            return (
+                              <div
+                                className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-lg border text-[10px] font-bold max-w-full ${
+                                  aiInfo.category === 'MATCHED'
+                                    ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                                    : aiInfo.category === 'ISSUE'
+                                      ? aiInfo.isDuplicate
+                                        ? 'bg-rose-100 border-rose-300 text-rose-900'
+                                        : 'bg-amber-50 border-amber-200 text-amber-900'
+                                      : 'bg-slate-50 border-slate-200 text-slate-600'
+                                }`}
+                                title={`Hasil Pemeriksaan AI Nota BBM: ${aiInfo.displayLabel}`}
+                              >
+                                {aiInfo.category === 'MATCHED' ? (
+                                  <CheckCircle2 className="w-3 h-3 text-emerald-600 shrink-0" />
+                                ) : aiInfo.category === 'ISSUE' ? (
+                                  <AlertTriangle className={`w-3 h-3 shrink-0 ${aiInfo.isDuplicate ? 'text-rose-600' : 'text-amber-600'}`} />
+                                ) : (
+                                  <Clock className="w-3 h-3 text-slate-400 shrink-0" />
+                                )}
+                                <span className="font-semibold opacity-75 shrink-0">Cek AI Nota BBM:</span>
+                                <span className="break-words">{aiInfo.displayLabel}</span>
+                              </div>
+                            );
+                          })()}
 
                           {role === Role.MANAGER && (() => {
                             const rawBbmVerified = String(item.bbmVerified || '').trim();
@@ -1220,6 +1249,43 @@ export const UsageReportForm: React.FC<UsageReportFormProps> = ({
                             {isTollDuplicate && (
                               <p className="text-[10px] font-semibold text-rose-700 bg-rose-50/90 border border-rose-200/80 rounded-md px-2 py-0.5 leading-snug">
                                 Terindikasi nota tol ganda — harap periksa foto bukti sebelum Approved atau Reject.
+                              </p>
+                            )}
+                          </div>
+                        );
+                      })()}
+
+                      {!item.isBBM && role === Role.USER && (() => {
+                        const aiInfo = classifyUsageItemReceiptAi(item);
+                        return (
+                          <div className="flex flex-col items-start gap-1 mt-1">
+                            <div
+                              className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-lg border text-[10px] font-bold max-w-full ${
+                                aiInfo.isDuplicate
+                                  ? 'bg-rose-100 border-rose-300 text-rose-900 shadow-2xs'
+                                  : aiInfo.category === 'MATCHED'
+                                    ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                                    : aiInfo.category === 'ISSUE'
+                                      ? 'bg-amber-50 border-amber-200 text-amber-900'
+                                      : 'bg-slate-50 border-slate-200 text-slate-600'
+                              }`}
+                              title={`Hasil Pemeriksaan AI Nota Non-BBM: ${aiInfo.displayLabel}`}
+                            >
+                              {aiInfo.category === 'MATCHED' ? (
+                                <CheckCircle2 className="w-3 h-3 text-emerald-600 shrink-0" />
+                              ) : aiInfo.category === 'ISSUE' ? (
+                                <AlertTriangle className={`w-3 h-3 shrink-0 ${aiInfo.isDuplicate ? 'text-rose-600' : 'text-amber-600'}`} />
+                              ) : (
+                                <Clock className="w-3 h-3 text-slate-400 shrink-0" />
+                              )}
+                              <span className="font-semibold opacity-75 shrink-0">
+                                {aiInfo.isDuplicate ? 'Peringatan AI:' : 'Cek AI Nota:'}
+                              </span>
+                              <span className="break-words">{aiInfo.displayLabel}</span>
+                            </div>
+                            {aiInfo.isDuplicate && (
+                              <p className="text-[10px] font-semibold text-rose-700 bg-rose-50/90 border border-rose-200/80 rounded-md px-2 py-0.5 leading-snug">
+                                Terindikasi nota tol ganda — harap periksa kembali foto bukti Anda.
                               </p>
                             )}
                           </div>
