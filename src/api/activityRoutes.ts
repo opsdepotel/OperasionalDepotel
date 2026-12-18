@@ -754,12 +754,13 @@ activityRouter.post('/', requireFirebaseAuth, async (req, res) => {
         '' // W: BackupVerified
       ];
 
-      // STEP 3: Append row to Activity Sheet with transient retry & SA fallback
+      // STEP 3: Append row to Activity Sheet with INSERT_ROWS, auto grid-row expansion, transient retry & SA fallback
       const appendRowWithClient = async (client: LightSheetsClient) => {
         await client.spreadsheets.values.append({
           spreadsheetId,
           range: 'Activity!A1',
           valueInputOption: 'USER_ENTERED',
+          insertDataOption: 'INSERT_ROWS',
           requestBody: {
             values: [rowData]
           }

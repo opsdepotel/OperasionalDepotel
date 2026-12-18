@@ -170,65 +170,29 @@ export const ActivityLogView: React.FC<ActivityLogViewProps> = ({
 
   // Offline Activities Queue
   const [offlineQueue, setOfflineQueue] = useState<OfflineActivityItem[]>([]);
-
-  // Load offline activities from IndexedDB
-  const refreshOfflineActivities = async () => {
-    try {
-      const logs = await getOfflineActivityLogs();
-      setOfflineQueue(logs);
-    } catch (err) {
-      console.error('Failed to load offline activities:', err);
-    }
-  };
-
+  const offlineQueueRef = useRef<OfflineActivityItem[]>([]);
   useEffect(() => {
-    refreshOfflineActivities();
-  }, []);
+    offlineQueueRef.current = offlineQueue;
+  }, [offlineQueue]);
 
   const [isSyncing, setIsSyncing] = useState(false);
+  const isSyncingRef = useRef(false);
+  const lastAutoSyncAttemptAtRef = useRef<number>(0);
   const [syncNotice, setSyncNotice] = useState<string | null>(null);
 
-  // Save Offline Item
-  const saveOfflineActivity = async (
-    data: {
-      tanggal: string;
-      siteId: string;
-      siteName: string;
-      coordinatesDb: string;
-      coordinatesActual: string;
-      keterangan: string;
-      jenisKendaraan?: string;
-      platNomor?: string;
-      isBackup?: boolean;
-      indikasiFake?: boolean;
-      fakeReason?: string;
-    },
-    photoBlobOrUrl: File | string
-  ) => {
-    const newItem = await saveOfflineActivityLog(
-      {
-        ...data,
-        userEmail: userEmail || userProfile?.email || '',
-        userName: userProfile?.nama || userEmail || 'User'
-      },
-      photoBlobOrUrl
-    );
-
-    setOfflineQueue(prev => [newItem, ...prev.filter(q => q.id !== newItem.id)]);
-    return newItem;
-  };
-
   // Sync Offline Queue
-  const syncOfflineActivities = async () => {
-    if (offlineQueue.length === 0 || isSyncing) return;
+  const syncOfflineActivities = async (overrideQueue?: OfflineActivityItem[]) => {
+    const queueToSync = Array.isArray(overrideQueue) ? overrideQueue : offlineQueueRef.current;
+    if (queueToSync.length === 0 || isSyncingRef.current) return;
+    isSyncingRef.current = true;
     setIsSyncing(true);
     setSyncNotice(null);
 
     let successCount = 0;
-    const remaining = [...offlineQueue];
+    const remaining = [...queueToSync];
 
-    for (let i = offlineQueue.length - 1; i >= 0; i--) {
-      const item = offlineQueue[i];
+    for (let i = queueToSync.length - 1; i >= 0; i--) {
+      const item = queueToSync[i];
       try {
         const photoFile = dataURLtoFile(item.photoDataUrl, item.photoFileName, item.photoBlob);
         await onSaveActivity(
@@ -261,7 +225,9 @@ export const ActivityLogView: React.FC<ActivityLogViewProps> = ({
       }
     }
 
+    offlineQueueRef.current = remaining;
     setOfflineQueue(remaining);
+    isSyncingRef.current = false;
     setIsSyncing(false);
 
     if (successCount > 0) {
@@ -269,12 +235,83 @@ export const ActivityLogView: React.FC<ActivityLogViewProps> = ({
     }
   };
 
+  // Load offline activities from IndexedDB (and auto-sync if already online with pending items)
+  const refreshOfflineActivities = async () => {
+    try {
+      const logs = await getOfflineActivityLogs();
+      offlineQueueRef.current = logs;
+      setOfflineQueue(logs);
+      const onlineNow = typeof navigator !== 'undefined' ? navigator.onLine : true;
+      if (onlineNow && logs.length > 0 && !isSyncingRef.current) {
+        lastAutoSyncAttemptAtRef.current = Date.now();
+        syncOfflineActivities(logs);
+      }
+    } catch (err) {
+      console.error('Failed to load offline activities:', err);
+    }
+  };
+
+  useEffect(() => {
+    refreshOfflineActivities();
+  }, []);
+
+  // Save Offline Item
+  const saveOfflineActivity = async (
+    data: {
+      tanggal: string;
+      siteId: string;
+      siteName: string;
+      coordinatesDb: string;
+      coordinatesActual: string;
+      keterangan: string;
+      jenisKendaraan?: string;
+      platNomor?: string;
+      isBackup?: boolean;
+      indikasiFake?: boolean;
+      fakeReason?: string;
+    },
+    photoBlobOrUrl: File | string
+  ) => {
+    const newItem = await saveOfflineActivityLog(
+      {
+        ...data,
+        userEmail: userEmail || userProfile?.email || '',
+        userName: userProfile?.nama || userEmail || 'User'
+      },
+      photoBlobOrUrl
+    );
+
+    setOfflineQueue(prev => [newItem, ...prev.filter(q => q.id !== newItem.id)]);
+    return newItem;
+  };
+
   // Auto sync when connection returns
   useEffect(() => {
-    if (isOnline && offlineQueue.length > 0 && !isSyncing) {
+    if (isOnline && offlineQueueRef.current.length > 0 && !isSyncingRef.current) {
+      lastAutoSyncAttemptAtRef.current = Date.now();
       syncOfflineActivities();
     }
   }, [isOnline]);
+
+  // Auto sync when returning to the app/tab while online (with 60s cooldown to avoid retry loops)
+  useEffect(() => {
+    const AUTO_SYNC_COOLDOWN_MS = 60 * 1000;
+    const handleResumeSync = () => {
+      if (document.visibilityState === 'hidden') return;
+      const onlineNow = typeof navigator !== 'undefined' ? navigator.onLine : true;
+      if (!onlineNow || offlineQueueRef.current.length === 0 || isSyncingRef.current) return;
+      const now = Date.now();
+      if (now - lastAutoSyncAttemptAtRef.current < AUTO_SYNC_COOLDOWN_MS) return;
+      lastAutoSyncAttemptAtRef.current = now;
+      syncOfflineActivities();
+    };
+    window.addEventListener('focus', handleResumeSync);
+    document.addEventListener('visibilitychange', handleResumeSync);
+    return () => {
+      window.removeEventListener('focus', handleResumeSync);
+      document.removeEventListener('visibilitychange', handleResumeSync);
+    };
+  }, []);
 
   const handleDeleteOfflineDraft = async (id: string) => {
     await removeOfflineActivityLog(id);
@@ -2735,7 +2772,7 @@ export const ActivityLogView: React.FC<ActivityLogViewProps> = ({
             {/* Action Buttons */}
             <div className="pt-1 flex items-center gap-2">
               <button
-                onClick={syncOfflineActivities}
+                onClick={() => syncOfflineActivities()}
                 disabled={isSyncing || !isOnline}
                 className="w-full bg-amber-600 hover:bg-amber-700 text-white font-bold text-xs py-2.5 px-3 rounded-xl transition-all shadow-sm flex items-center justify-center gap-1.5 disabled:opacity-50 cursor-pointer disabled:cursor-not-allowed active:scale-[0.98]"
               >

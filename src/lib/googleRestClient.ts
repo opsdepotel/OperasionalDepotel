@@ -95,6 +95,7 @@ export interface LightSheetsClient {
         spreadsheetId: string;
         range: string;
         valueInputOption?: string;
+        insertDataOption?: 'OVERWRITE' | 'INSERT_ROWS';
         requestBody: Record<string, any>;
       }) => Promise<LightGoogleApiResponse<any>>;
       batchUpdate: (params: {
@@ -413,12 +414,89 @@ export function createLightSheetsClient(auth: any): LightSheetsClient {
         async append(params) {
           const qs = new URLSearchParams();
           qs.set('valueInputOption', params.valueInputOption || 'USER_ENTERED');
+          qs.set('insertDataOption', params.insertDataOption || 'INSERT_ROWS');
           const url = `${SHEETS_API_BASE}/spreadsheets/${encodeURIComponent(params.spreadsheetId)}/values/${encodeURIComponent(params.range)}:append?${qs.toString()}`;
-          return googleFetch(auth, url, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(params.requestBody || {})
-          });
+          const doAppend = () =>
+            googleFetch(auth, url, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(params.requestBody || {})
+            });
+
+          try {
+            return await doAppend();
+          } catch (err: any) {
+            const status = Number(err?.status || err?.code || err?.response?.status || 0);
+            const msg = String(err?.message || '');
+            const isGridLimitError =
+              status === 400 &&
+              /exceeds grid limits|grid limits|max rows|max columns|out of bounds/i.test(msg);
+
+            if (!isGridLimitError) {
+              throw err;
+            }
+
+            // Extract target sheet title from A1 range (e.g. "Activity!A1" or "'My Sheet'!A1")
+            const rawSheetPart = String(params.range || '').split('!')[0].trim();
+            const sheetTitle = rawSheetPart.replace(/^'+|'+$/g, '').replace(/''/g, "'");
+            if (!sheetTitle) {
+              throw err;
+            }
+
+            try {
+              const metaUrl = `${SHEETS_API_BASE}/spreadsheets/${encodeURIComponent(params.spreadsheetId)}?fields=${encodeURIComponent('sheets(properties(sheetId,title,gridProperties(rowCount,columnCount)))')}`;
+              const metaRes = await googleFetch(auth, metaUrl, { method: 'GET' });
+              const sheets: any[] = Array.isArray(metaRes.data?.sheets) ? metaRes.data.sheets : [];
+              const targetNorm = sheetTitle.toLowerCase();
+              const matched = sheets.find(
+                (s) => String(s?.properties?.title || '').trim().toLowerCase() === targetNorm
+              );
+              if (!matched || typeof matched.properties?.sheetId !== 'number') {
+                throw err;
+              }
+
+              const rowsToWrite = Array.isArray(params.requestBody?.values)
+                ? params.requestBody.values
+                : [];
+              const requiredCols = rowsToWrite.reduce(
+                (max: number, r: any) => (Array.isArray(r) ? Math.max(max, r.length) : max),
+                0
+              );
+              const currentCols = Number(matched.properties?.gridProperties?.columnCount || 0);
+              const rowsToAdd = Math.max(500, rowsToWrite.length + 100);
+
+              const batchRequests: any[] = [
+                {
+                  appendDimension: {
+                    sheetId: matched.properties.sheetId,
+                    dimension: 'ROWS',
+                    length: rowsToAdd
+                  }
+                }
+              ];
+
+              if (requiredCols > currentCols) {
+                batchRequests.push({
+                  appendDimension: {
+                    sheetId: matched.properties.sheetId,
+                    dimension: 'COLUMNS',
+                    length: requiredCols - currentCols
+                  }
+                });
+              }
+
+              const batchUrl = `${SHEETS_API_BASE}/spreadsheets/${encodeURIComponent(params.spreadsheetId)}:batchUpdate`;
+              await googleFetch(auth, batchUrl, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ requests: batchRequests })
+              });
+
+              return await doAppend();
+            } catch {
+              throw err;
+            }
+          }
         },
         async batchUpdate(params) {
           const url = `${SHEETS_API_BASE}/spreadsheets/${encodeURIComponent(params.spreadsheetId)}/values:batchUpdate`;

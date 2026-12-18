@@ -1001,6 +1001,124 @@ async function putSheetRowSafe(
   return res;
 }
 
+/**
+ * Expands a sheet's row grid count (and column grid count if needed) via appendDimension
+ * when an append call hits Google Sheets' grid limits (HTTP 400).
+ */
+async function expandSheetGridRows(
+  token: string,
+  spreadsheetId: string,
+  sheetTitle: string,
+  rowsToAdd = 500,
+  minColumns = 0
+): Promise<boolean> {
+  try {
+    const metaRes = await fetch(
+      `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}?fields=${encodeURIComponent('sheets(properties(sheetId,title,gridProperties(rowCount,columnCount)))')}`,
+      { headers: { Authorization: `Bearer ${token}` } }
+    );
+    if (!metaRes.ok) return false;
+    const meta = await metaRes.json().catch(() => null);
+    const sheets: any[] = Array.isArray(meta?.sheets) ? meta.sheets : [];
+    const targetNorm = sheetTitle.trim().toLowerCase();
+    const matched = sheets.find(
+      s => String(s?.properties?.title || '').trim().toLowerCase() === targetNorm
+    );
+    if (!matched || typeof matched.properties?.sheetId !== 'number') return false;
+
+    const currentCols = Number(matched.properties?.gridProperties?.columnCount || 0);
+    const batchRequests: any[] = [
+      {
+        appendDimension: {
+          sheetId: matched.properties.sheetId,
+          dimension: 'ROWS',
+          length: Math.max(100, rowsToAdd)
+        }
+      }
+    ];
+
+    if (minColumns > currentCols) {
+      batchRequests.push({
+        appendDimension: {
+          sheetId: matched.properties.sheetId,
+          dimension: 'COLUMNS',
+          length: minColumns - currentCols
+        }
+      });
+    }
+
+    const batchRes = await fetch(
+      `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}:batchUpdate`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({ requests: batchRequests })
+      }
+    );
+    return batchRes.ok;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Executes a Google Sheets values:append using insertDataOption=INSERT_ROWS so new rows are
+ * always inserted cleanly instead of overwriting existing rows or failing at the last grid row.
+ * If Google Sheets still returns HTTP 400 due to grid limits, automatically expands the sheet grid
+ * (+500 rows, plus any missing columns) and retries once.
+ */
+async function appendSheetRowsSafe(
+  token: string,
+  spreadsheetId: string,
+  sheetTitle: string,
+  rows: any[][],
+  valueInputOption: 'USER_ENTERED' | 'RAW' = 'USER_ENTERED'
+): Promise<Response> {
+  const formattedRange = encodeURIComponent(`${formatA1SheetRange(sheetTitle)}!A1`);
+  const url = `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${formattedRange}:append?valueInputOption=${valueInputOption}&insertDataOption=INSERT_ROWS`;
+
+  const doAppend = () =>
+    fetch(url, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({
+        values: rows
+      })
+    });
+
+  let res = await doAppend();
+  if (!res.ok && res.status === 400) {
+    let errText = '';
+    try {
+      errText = await res.clone().text();
+    } catch {}
+    const isGridLimitError = /exceeds grid limits|grid limits|max rows|max columns|out of bounds/i.test(errText);
+    if (isGridLimitError) {
+      const requiredCols = rows.reduce(
+        (max, r) => (Array.isArray(r) ? Math.max(max, r.length) : max),
+        0
+      );
+      const expanded = await expandSheetGridRows(
+        token,
+        spreadsheetId,
+        sheetTitle,
+        Math.max(500, rows.length + 100),
+        requiredCols
+      );
+      if (expanded) {
+        res = await doAppend();
+      }
+    }
+  }
+  return res;
+}
+
 const SHEETS_VERIFIED_LOCAL_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
 
 // Helper to ensure sheets exist and set headers/seeds
@@ -3014,30 +3132,12 @@ export async function createBudgetRequest(
       Timestamp: nowTimestamp
     });
 
-    let appendRes = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/Pengajuan!A1:append?valueInputOption=USER_ENTERED`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${token}`,
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify({
-        values: [rowData]
-      })
-    });
+    let appendRes = await appendSheetRowsSafe(token, spreadsheetId, 'Pengajuan', [rowData], 'USER_ENTERED');
 
     // Auto-retry once on transient network/sheet error
     if (!appendRes.ok) {
       await new Promise(resolve => setTimeout(resolve, 600));
-      appendRes = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/Pengajuan!A1:append?valueInputOption=USER_ENTERED`, {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${token}`,
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify({
-          values: [rowData]
-        })
-      });
+      appendRes = await appendSheetRowsSafe(token, spreadsheetId, 'Pengajuan', [rowData], 'USER_ENTERED');
     }
 
     if (!appendRes.ok) {
@@ -3625,30 +3725,12 @@ export async function createUsageItem(token: string, spreadsheetId: string, item
   const liveHeaders = await getLiveLaporanHeaders(token, spreadsheetId);
   const rowData = buildLaporanRowForHeaders(liveHeaders, item, nowTimestamp);
 
-  let appendRes = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/Laporan!A1:append?valueInputOption=USER_ENTERED`, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${token}`,
-      'Content-Type': 'application/json'
-    },
-    body: JSON.stringify({
-      values: [rowData]
-    })
-  });
+  let appendRes = await appendSheetRowsSafe(token, spreadsheetId, 'Laporan', [rowData], 'USER_ENTERED');
 
   // Auto-retry once on transient network error
   if (!appendRes.ok) {
     await new Promise(resolve => setTimeout(resolve, 600));
-    appendRes = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/Laporan!A1:append?valueInputOption=USER_ENTERED`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${token}`,
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify({
-        values: [rowData]
-      })
-    });
+    appendRes = await appendSheetRowsSafe(token, spreadsheetId, 'Laporan', [rowData], 'USER_ENTERED');
   }
 
   if (!appendRes.ok) {
@@ -4044,16 +4126,7 @@ export async function createUserActivity(token: string, spreadsheetId: string, a
     BackupVerified: activity.backupVerified === true ? 'TRUE' : activity.backupVerified === false ? 'FALSE' : ''
   });
 
-  const appendRes = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/Activity!A1:append?valueInputOption=USER_ENTERED`, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${token}`,
-      'Content-Type': 'application/json'
-    },
-    body: JSON.stringify({
-      values: [rowData]
-    })
-  });
+  const appendRes = await appendSheetRowsSafe(token, spreadsheetId, 'Activity', [rowData], 'USER_ENTERED');
 
   if (!appendRes.ok) {
     const txt = await appendRes.text();
@@ -4193,16 +4266,7 @@ export async function createResetDeviceLog(token: string, spreadsheetId: string,
     Keterangan: log.keterangan
   });
 
-  const appendRes = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/ResetDeviceLog!A1:append?valueInputOption=USER_ENTERED`, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${token}`,
-      'Content-Type': 'application/json'
-    },
-    body: JSON.stringify({
-      values: [rowData]
-    })
-  });
+  const appendRes = await appendSheetRowsSafe(token, spreadsheetId, 'ResetDeviceLog', [rowData], 'USER_ENTERED');
 
   if (appendRes.status === 401) {
     throw new Error('[HTTP 401] Request had invalid authentication credentials.');
@@ -4259,17 +4323,7 @@ export async function createBatchItemReviewHistories(token: string, spreadsheetI
   }));
 
   const historySheetTitle = await resolveHistorySheetTitle(token, spreadsheetId);
-  const formattedHistoryRange = encodeURIComponent(`${formatA1SheetRange(historySheetTitle)}!A1`);
-  const appendRes = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${formattedHistoryRange}:append?valueInputOption=USER_ENTERED`, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${token}`,
-      'Content-Type': 'application/json'
-    },
-    body: JSON.stringify({
-      values: rowsData
-    })
-  });
+  const appendRes = await appendSheetRowsSafe(token, spreadsheetId, historySheetTitle, rowsData, 'USER_ENTERED');
 
   if (appendRes.status === 401) {
     throw new Error('[HTTP 401] Request had invalid authentication credentials.');
@@ -4414,16 +4468,7 @@ export async function saveUserProfile(token: string, spreadsheetId: string, prof
     await putSheetRowSafe(token, spreadsheetId, 'Users', sheetRowIdx, rowData);
   } else {
     // Append
-    await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/Users!A1:append?valueInputOption=USER_ENTERED`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${token}`,
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify({
-        values: [rowData]
-      })
-    });
+    await appendSheetRowsSafe(token, spreadsheetId, 'Users', [rowData], 'USER_ENTERED');
   }
 
   // Invalidate backend Users/Role fallback caches immediately after any profile change
@@ -4888,18 +4933,12 @@ export async function syncDevicePermissionLogIfChanged(
         UserAgent: sanitizePermissionSheetCell(env.userAgent, 250)
       });
 
-      const appendRes = await fetch(
-        `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodeURIComponent(`${DEVICE_PERMISSIONS_LOG_SHEET}!A1`)}:append?valueInputOption=RAW&insertDataOption=INSERT_ROWS`,
-        {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${token}`,
-            'Content-Type': 'application/json'
-          },
-          body: JSON.stringify({
-            values: [rowData]
-          })
-        }
+      const appendRes = await appendSheetRowsSafe(
+        token,
+        spreadsheetId,
+        DEVICE_PERMISSIONS_LOG_SHEET,
+        [rowData],
+        'RAW'
       );
 
       if (!appendRes.ok) {

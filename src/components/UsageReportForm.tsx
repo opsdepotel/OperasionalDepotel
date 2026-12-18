@@ -22,6 +22,7 @@ import {
   isNonBbmTollDuplicateStatus,
 } from '../lib/nonBbmReceiptVerificationLogic';
 import { classifyUsageItemReceiptAi } from '../lib/userReceiptAiSummary';
+import { isRegularOpRequest, canUserDeleteOpUsageItem } from '../lib/opItemDeleteLogic';
 import { OfflineUsageItem } from '../lib/offlineReportStorage';
 import {
   Plus, Calendar, Coins, FileText, UploadCloud, AlertCircle, CheckCircle2,
@@ -1550,19 +1551,51 @@ export const UsageReportForm: React.FC<UsageReportFormProps> = ({
                     </div>
 
                      {/* Show delete or edit options if the item has not been approved by either Manager or Admin (isLocked) and current user is submitter */}
-                    {isSubmitter && !isLocked && [RequestStatus.PENDING_APPROVAL, RequestStatus.PENDING_TALANGAN_TRANSFER, RequestStatus.TRANSFERRED, RequestStatus.TRANSFER_BERTAHAP, RequestStatus.REPORTING, RequestStatus.REVIEW_MANAGER, RequestStatus.REVIEW_ADMIN].includes(request.status) && (
-                      <div className="flex items-center gap-1.5">
-                        {isRejected && (
-                          <>
-                            <button
-                              type="button"
-                              onClick={() => handleEditClick(item)}
-                              className="p-1.5 text-blue-600 hover:bg-blue-50 rounded-lg font-semibold flex items-center gap-1 transition-all cursor-pointer text-xs"
-                              title="Perbaiki / Ajukan Kembali"
-                            >
-                              <Edit2 className="w-3.5 h-3.5" />
-                              <span>Perbaiki</span>
-                            </button>
+                    {(() => {
+                      const isOpBiasaByUser = isUserRole && isRegularOpRequest(request);
+                      const canDeleteThisOpItem = !isOpBiasaByUser || canUserDeleteOpUsageItem(request, item);
+                      const isStatusAllowed = [
+                        RequestStatus.PENDING_APPROVAL,
+                        RequestStatus.PENDING_TALANGAN_TRANSFER,
+                        RequestStatus.TRANSFERRED,
+                        RequestStatus.TRANSFER_BERTAHAP,
+                        RequestStatus.REPORTING,
+                        RequestStatus.REVIEW_MANAGER,
+                        RequestStatus.REVIEW_ADMIN
+                      ].includes(request.status);
+
+                      if (!isSubmitter || isLocked || !isStatusAllowed) return null;
+
+                      return (
+                        <div className="flex items-center gap-1.5">
+                          {isRejected && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => handleEditClick(item)}
+                                className="p-1.5 text-blue-600 hover:bg-blue-50 rounded-lg font-semibold flex items-center gap-1 transition-all cursor-pointer text-xs"
+                                title="Perbaiki / Ajukan Kembali"
+                              >
+                                <Edit2 className="w-3.5 h-3.5" />
+                                <span>Perbaiki</span>
+                              </button>
+                              {canDeleteThisOpItem && (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setDeleteError(null);
+                                    setItemPendingDelete(item);
+                                  }}
+                                  className="p-1.5 text-rose-500 hover:text-rose-700 hover:bg-rose-50 rounded-lg transition-all cursor-pointer"
+                                  title="Hapus Item Laporan yang Perlu Revisi"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              )}
+                            </>
+                          )}
+                          {!isRejected && (isOpBiasaByUser ? canDeleteThisOpItem : !hasRejectedItems) && (
                             <button
                               type="button"
                               onClick={(e) => {
@@ -1570,29 +1603,15 @@ export const UsageReportForm: React.FC<UsageReportFormProps> = ({
                                 setDeleteError(null);
                                 setItemPendingDelete(item);
                               }}
-                              className="p-1.5 text-rose-500 hover:text-rose-700 hover:bg-rose-50 rounded-lg transition-all cursor-pointer"
-                              title="Hapus Item Laporan yang Perlu Revisi"
+                              className="p-1.5 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded-lg transition-all cursor-pointer"
+                              title="Hapus Item Laporan"
                             >
                               <Trash2 className="w-3.5 h-3.5" />
                             </button>
-                          </>
-                        )}
-                        {!isRejected && !hasRejectedItems && (
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              setDeleteError(null);
-                              setItemPendingDelete(item);
-                            }}
-                            className="p-1.5 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded-lg transition-all cursor-pointer"
-                            title="Hapus Item Laporan"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        )}
-                      </div>
-                    )}
+                          )}
+                        </div>
+                      );
+                    })()}
                   </div>
                 </div>
               );
@@ -2756,11 +2775,75 @@ export const UsageReportForm: React.FC<UsageReportFormProps> = ({
             {/* Validation & Notification */}
             {(() => {
               const isLastTalanganItem = isTalangan && currentItems.length <= 1;
+              const isBbmDurenSawitReq =
+                request.id.startsWith('BBMDS') ||
+                request.id.startsWith('BBM_DurenSawit') ||
+                request.id.startsWith('TFDS') ||
+                request.siteId === 'OPT-DUREN SAWIT' ||
+                request.siteId === 'BBM DUREN SAWIT' ||
+                (request.keterangan || '').toUpperCase().includes('DUREN SAWIT');
+              const isOptTalanganReq =
+                !isBbmDurenSawitReq &&
+                (request.id.startsWith('OPT-') ||
+                  request.tipePengajuan === 'DANA_TALANGAN' ||
+                  (request.keterangan || '').startsWith('[DANA TALANGAN]'));
+              const isLastOptTalanganByUser = isUserRole && isOptTalanganReq && currentItems.length <= 1;
+              const hasTransferOrClosed =
+                (Number(request.adminActionAmount) || 0) > 0 ||
+                [
+                  RequestStatus.PENDING_TALANGAN_TRANSFER,
+                  RequestStatus.TRANSFERRED,
+                  RequestStatus.TRANSFER_BERTAHAP,
+                  RequestStatus.CLOSED
+                ].includes(request.status);
+              const isItemRejected =
+                itemPendingDelete.statusManager === ItemStatus.REJECTED ||
+                itemPendingDelete.statusAdmin === ItemStatus.REJECTED;
+              const isItemApprovedWithoutReject =
+                (itemPendingDelete.statusManager === ItemStatus.APPROVED ||
+                  itemPendingDelete.statusAdmin === ItemStatus.APPROVED) &&
+                !isItemRejected;
+              const canUserDeleteLastOptUid =
+                isLastOptTalanganByUser && !hasTransferOrClosed && !isItemApprovedWithoutReject;
+
               const isItemNotReviewedByManager =
                 itemPendingDelete.statusManager === ItemStatus.PENDING ||
                 itemPendingDelete.statusManager === 'PENDING' ||
                 !itemPendingDelete.statusManager;
-              const isLastTalanganPendingReview = isLastTalanganItem && isItemNotReviewedByManager;
+              const isLastTalanganPendingReview =
+                !isUserRole && isLastTalanganItem && isItemNotReviewedByManager;
+
+              if (canUserDeleteLastOptUid) {
+                return (
+                  <div className="p-3.5 bg-rose-50 border border-rose-200 rounded-xl text-xs space-y-2.5 text-rose-900 animate-fade-in">
+                    <div className="flex items-start gap-2.5">
+                      <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                      <div className="space-y-1">
+                        <p className="font-bold text-rose-800">
+                          Peringatan: Menghapus Item Terakhir UID Talangan
+                        </p>
+                        <p className="text-[11px] text-rose-700 leading-relaxed">
+                          Menghapus item terakhir dari UID Talangan (<strong>{request.id}</strong>) akan <strong>menghapus total seluruh transaksi dengan UID tersebut</strong> dari sistem dan database.
+                        </p>
+                      </div>
+                    </div>
+                    <div className="p-2.5 bg-white/90 rounded-lg border border-rose-200/60 text-[11px] text-slate-700 font-medium">
+                      Apakah Anda ingin melanjutkan penghapusan total transaksi UID <strong>{request.id}</strong>, atau memilih Batal?
+                    </div>
+                  </div>
+                );
+              }
+
+              if (isLastOptTalanganByUser) {
+                return (
+                  <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl text-amber-800 text-xs flex items-start gap-2">
+                    <AlertCircle className="w-4 h-4 shrink-0 text-amber-600 mt-0.5" />
+                    <p className="leading-relaxed text-[11px]">
+                      Transaksi UID Talangan ini tidak dapat dihapus karena sudah disetujui atau telah memasuki tahap transfer Finance. Jika ingin membatalkan, silakan hubungi Manager atau Finance terkait.
+                    </p>
+                  </div>
+                );
+              }
 
               if (isLastTalanganPendingReview) {
                 return (
@@ -2794,6 +2877,29 @@ export const UsageReportForm: React.FC<UsageReportFormProps> = ({
                 );
               }
 
+              const isOpBiasaByUser = isUserRole && isRegularOpRequest(request);
+              if (isOpBiasaByUser && !canUserDeleteOpUsageItem(request, itemPendingDelete)) {
+                return (
+                  <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl text-amber-800 text-xs flex items-start gap-2">
+                    <AlertCircle className="w-4 h-4 shrink-0 text-amber-600 mt-0.5" />
+                    <p className="leading-relaxed text-[11px]">
+                      Item laporan UID OP- ini tidak dapat dihapus karena sudah mendapatkan persetujuan Review Manager atau Finance. Hanya item yang belum disetujui atau berstatus Rejected yang dapat dihapus.
+                    </p>
+                  </div>
+                );
+              }
+
+              if (isOpBiasaByUser && currentItems.length <= 1) {
+                return (
+                  <div className="p-3 bg-blue-50 border border-blue-200 rounded-xl text-blue-900 text-xs flex items-start gap-2.5">
+                    <Info className="w-4 h-4 shrink-0 text-blue-600 mt-0.5" />
+                    <p className="leading-relaxed text-[11px]">
+                      Ini adalah item laporan terakhir pada UID <strong>{request.id}</strong>. Jika dihapus, tidak ada lagi item laporan tersisa dan status UID akan otomatis kembali ke status transfer terakhir Finance (<strong>Sudah Ditransfer</strong> / <strong>Transfer Bertahap</strong>).
+                    </p>
+                  </div>
+                );
+              }
+
               return (
                 <p className="text-xs text-slate-500 leading-relaxed">
                   Apakah Anda yakin ingin menghapus item laporan ini? Tindakan ini akan menghapus rincian pengeluaran dari database dan total pengajuan akan disesuaikan otomatis.
@@ -2804,11 +2910,51 @@ export const UsageReportForm: React.FC<UsageReportFormProps> = ({
             <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
               {(() => {
                 const isLastTalanganItem = isTalangan && currentItems.length <= 1;
+                const isBbmDurenSawitReq =
+                  request.id.startsWith('BBMDS') ||
+                  request.id.startsWith('BBM_DurenSawit') ||
+                  request.id.startsWith('TFDS') ||
+                  request.siteId === 'OPT-DUREN SAWIT' ||
+                  request.siteId === 'BBM DUREN SAWIT' ||
+                  (request.keterangan || '').toUpperCase().includes('DUREN SAWIT');
+                const isOptTalanganReq =
+                  !isBbmDurenSawitReq &&
+                  (request.id.startsWith('OPT-') ||
+                    request.tipePengajuan === 'DANA_TALANGAN' ||
+                    (request.keterangan || '').startsWith('[DANA TALANGAN]'));
+                const isLastOptTalanganByUser = isUserRole && isOptTalanganReq && currentItems.length <= 1;
+                const hasTransferOrClosed =
+                  (Number(request.adminActionAmount) || 0) > 0 ||
+                  [
+                    RequestStatus.PENDING_TALANGAN_TRANSFER,
+                    RequestStatus.TRANSFERRED,
+                    RequestStatus.TRANSFER_BERTAHAP,
+                    RequestStatus.CLOSED
+                  ].includes(request.status);
+                const isItemRejected =
+                  itemPendingDelete.statusManager === ItemStatus.REJECTED ||
+                  itemPendingDelete.statusAdmin === ItemStatus.REJECTED;
+                const isItemApprovedWithoutReject =
+                  (itemPendingDelete.statusManager === ItemStatus.APPROVED ||
+                    itemPendingDelete.statusAdmin === ItemStatus.APPROVED) &&
+                  !isItemRejected;
+                const canUserDeleteLastOptUid =
+                  isLastOptTalanganByUser && !hasTransferOrClosed && !isItemApprovedWithoutReject;
+
                 const isItemNotReviewedByManager =
                   itemPendingDelete.statusManager === ItemStatus.PENDING ||
                   itemPendingDelete.statusManager === 'PENDING' ||
                   !itemPendingDelete.statusManager;
-                const isLastTalanganPendingReview = isLastTalanganItem && isItemNotReviewedByManager;
+                const isLastTalanganPendingReview =
+                  !isUserRole && isLastTalanganItem && isItemNotReviewedByManager;
+
+                const willDeleteAssociatedUid = canUserDeleteLastOptUid || isLastTalanganPendingReview;
+                const isBlockedOpByUser =
+                  isUserRole &&
+                  isRegularOpRequest(request) &&
+                  !canUserDeleteOpUsageItem(request, itemPendingDelete);
+                const isBlockedLastTalangan =
+                  (isLastTalanganItem && !willDeleteAssociatedUid) || isBlockedOpByUser;
 
                 return (
                   <>
@@ -2821,10 +2967,10 @@ export const UsageReportForm: React.FC<UsageReportFormProps> = ({
                       }}
                       className="px-4 py-2 text-xs font-semibold text-slate-600 hover:bg-slate-100 rounded-xl transition-all cursor-pointer disabled:opacity-50"
                     >
-                      {isLastTalanganItem && !isLastTalanganPendingReview ? 'Tutup' : 'Batalkan'}
+                      {isBlockedLastTalangan ? 'Tutup' : canUserDeleteLastOptUid ? 'Batal' : 'Batalkan'}
                     </button>
 
-                    {(!isLastTalanganItem || isLastTalanganPendingReview) && (
+                    {!isBlockedLastTalangan && (
                       <button
                         type="button"
                         disabled={isDeletingItem}
@@ -2832,12 +2978,14 @@ export const UsageReportForm: React.FC<UsageReportFormProps> = ({
                           setIsDeletingItem(true);
                           setDeleteError(null);
                           try {
-                            if (isLastTalanganPendingReview) {
+                            if (willDeleteAssociatedUid) {
                               await onDeleteItem(itemPendingDelete.id, true);
+                              setIsDeletingItem(false);
                               setItemPendingDelete(null);
                               onClose();
                             } else {
                               await onDeleteItem(itemPendingDelete.id, false);
+                              setIsDeletingItem(false);
                               setItemPendingDelete(null);
                             }
                           } catch (err: any) {
@@ -2850,12 +2998,18 @@ export const UsageReportForm: React.FC<UsageReportFormProps> = ({
                         {isDeletingItem ? (
                           <>
                             <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                            <span>{isLastTalanganPendingReview ? 'Menghapus Item & UID...' : 'Menghapus...'}</span>
+                            <span>{willDeleteAssociatedUid ? 'Menghapus Item & UID...' : 'Menghapus...'}</span>
                           </>
                         ) : (
                           <>
                             <Trash2 className="w-3.5 h-3.5" />
-                            <span>{isLastTalanganPendingReview ? 'Ya, Hapus Item & UID Terkait' : 'Ya, Hapus Item'}</span>
+                            <span>
+                              {canUserDeleteLastOptUid
+                                ? 'Lanjutkan'
+                                : isLastTalanganPendingReview
+                                  ? 'Ya, Hapus Item & UID Terkait'
+                                  : 'Ya, Hapus Item'}
+                            </span>
                           </>
                         )}
                       </button>

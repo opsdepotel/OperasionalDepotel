@@ -12,6 +12,10 @@ import { useUserPresenceHeartbeat, markCurrentUserOffline } from './lib/presence
 import { fetchServiceAccountToken, isServiceAccountTokenExpired, submitActivityViaServer } from './lib/serviceAccountClient';
 import firebaseConfig from '../firebase-applet-config.json';
 import {
+  canUserDeleteOpUsageItem,
+  resolveOpStatusAfterAllItemsDeleted
+} from './lib/opItemDeleteLogic';
+import {
   getOfflineTalanganRequests,
   removeOfflineTalanganRequest,
   getOfflineUsageItems,
@@ -3567,6 +3571,16 @@ export default function App() {
       adminActionTime: nowActionTime
     };
 
+    const baseTransferCatatan =
+      adminComment ||
+      (nextStatus === RequestStatus.CLOSED
+        ? 'Closing UID Talangan oleh Finance'
+        : `Transfer #${existingUrls.length} sebesar ${formatIDR(transferredAmount)}`);
+    const finalTransferCatatan =
+      !isReqTalangan && isCloseTransferChecked && !baseTransferCatatan.toUpperCase().includes('[CLOSE TRANSFER]')
+        ? `${baseTransferCatatan} [Close Transfer]`
+        : baseTransferCatatan;
+
     const historyLog: ItemReviewHistory = {
       id: `HIST-${Date.now()}-${Math.floor(1000 + Math.random() * 9000)}`,
       itemUid: activeTransferReq.id,
@@ -3576,8 +3590,13 @@ export default function App() {
       actorEmail: userProfile?.email || '',
       actorNama: userProfile?.nama || userProfile?.email || 'Finance',
       actionType: 'APPROVAL_FINANCE',
-      status: nextStatus === RequestStatus.CLOSED ? 'CLOSED' : 'TRANSFERRED',
-      catatan: adminComment || (nextStatus === RequestStatus.CLOSED ? 'Closing UID Talangan oleh Finance' : `Transfer #${existingUrls.length} sebesar ${formatIDR(transferredAmount)}`),
+      status:
+        nextStatus === RequestStatus.CLOSED
+          ? 'CLOSED'
+          : !isReqTalangan && nextStatus === RequestStatus.TRANSFER_BERTAHAP
+            ? 'TRANSFER_BERTAHAP'
+            : 'TRANSFERRED',
+      catatan: finalTransferCatatan,
       tanggalPenggunaan: activeTransferReq.tanggalPemakaian,
       nominal: transferredAmount,
       keterangan: activeTransferReq.keterangan,
@@ -4023,20 +4042,32 @@ export default function App() {
       : null;
 
     if (deleteAssociatedRequest && targetReq) {
-      // 1. Immediately update local state & cached storage
-      const remainingUsageItems = usageItems.filter(i => i.id !== itemId && i.requestId !== targetReq.id);
-      const remainingRequests = requests.filter(r => r.id !== targetReq.id);
-      setUsageItems(remainingUsageItems);
-      setRequests(remainingRequests);
-      safeSetJson('op_app_cached_usage_items', remainingUsageItems, 150);
-      safeSetJson('op_app_cached_requests', remainingRequests, 100);
+      // Guardrail khusus ROLE USER: pastikan UID OPT- belum ditransfer / ditutup dan item belum disetujui final
+      if (isUserDeleting) {
+        const hasTransferOrClosed =
+          (Number(targetReq.adminActionAmount) || 0) > 0 ||
+          [
+            RequestStatus.PENDING_TALANGAN_TRANSFER,
+            RequestStatus.TRANSFERRED,
+            RequestStatus.TRANSFER_BERTAHAP,
+            RequestStatus.CLOSED
+          ].includes(targetReq.status);
+        const isDeletedItemRejected =
+          deletedItem?.statusManager === ItemStatus.REJECTED ||
+          deletedItem?.statusAdmin === ItemStatus.REJECTED;
+        const isDeletedItemApprovedWithoutReject =
+          !!deletedItem &&
+          (deletedItem.statusManager === ItemStatus.APPROVED || deletedItem.statusAdmin === ItemStatus.APPROVED) &&
+          !isDeletedItemRejected;
 
-      if (selectedRequest?.id === targetReq.id) {
-        setSelectedRequest(null);
+        if (isBbmDurenSawitRequest(targetReq) || hasTransferOrClosed || isDeletedItemApprovedWithoutReject) {
+          throw new Error(
+            'Transaksi UID Talangan ini tidak dapat dihapus karena sudah disetujui atau telah memasuki tahap transfer Finance.'
+          );
+        }
       }
-      setActiveView('dashboard');
 
-      // 2. Perform database deletion in Google Sheets
+      // 1. Perform database deletion in Google Sheets first so failure keeps local state intact
       const currentToken = token || 'mock_demo_token';
       const currentSheetId = spreadsheetId || 'mock_sheet_id';
 
@@ -4057,6 +4088,15 @@ export default function App() {
       if (success === null) {
         throw new Error('Gagal menghapus item laporan dan UID terkait dari database.');
       }
+
+      // 2. Update local state, cached storage, and audit trail after successful deletion
+      const remainingUsageItems = usageItems.filter(i => i.id !== itemId && i.requestId !== targetReq.id);
+      const remainingRequests = requests.filter(r => r.id !== targetReq.id);
+      setUsageItems(remainingUsageItems);
+      setRequests(remainingRequests);
+      safeSetJson('op_app_cached_usage_items', remainingUsageItems, 150);
+      safeSetJson('op_app_cached_requests', remainingRequests, 100);
+
       if (deleteHistoryLog) {
         setItemReviewHistories(prev => {
           const next = [deleteHistoryLog, ...prev];
@@ -4064,30 +4104,67 @@ export default function App() {
           return next;
         });
       }
+
+      if (selectedRequest?.id === targetReq.id) {
+        setSelectedRequest(null);
+      }
+      setActiveView('dashboard');
       return;
     }
 
+    // Guardrail khusus ROLE USER pada UID OP-: hanya boleh hapus item yang belum ada approval Manager/Finance (PENDING) atau berstatus REJECTED
+    if (isUserDeleting && targetReq && isOpBiasaRequest(targetReq)) {
+      if (targetReq.status === RequestStatus.CLOSED || (deletedItem && !canUserDeleteOpUsageItem(targetReq, deletedItem))) {
+        throw new Error(
+          'Item laporan UID OP- yang sudah disetujui Manager atau Finance tidak dapat dihapus.'
+        );
+      }
+    }
+
     const updatedUsageItems = usageItems.filter(i => i.id !== itemId);
-    setUsageItems(updatedUsageItems);
 
     let updatedReq: BudgetRequest | null = null;
-    if (deletedItem) {
-      const isTalangan = targetReq && (
+    if (targetReq) {
+      const isTalangan =
         targetReq.id.startsWith('OPT-') ||
         targetReq.id.startsWith('BBMDS') ||
         targetReq.id.startsWith('BBM_DurenSawit') ||
         targetReq.tipePengajuan === 'DANA_TALANGAN' ||
-        targetReq.keterangan.startsWith('[DANA TALANGAN]')
-      );
-      if (isTalangan && targetReq) {
+        targetReq.keterangan.startsWith('[DANA TALANGAN]');
+
+      if (deletedItem && isTalangan) {
         const reqItems = updatedUsageItems.filter(i => i.requestId === targetReq.id);
         const totalNominal = reqItems.reduce((sum, item) => sum + (Number(item.nominal) || 0), 0);
         updatedReq = {
           ...targetReq,
           jumlahPengajuan: totalNominal
         };
-        setSelectedRequest(updatedReq);
-        setRequests(prev => prev.map(r => r.id === updatedReq!.id ? updatedReq! : r));
+      } else if (isUserDeleting && isOpBiasaRequest(targetReq)) {
+        const remainingOnlineItems = updatedUsageItems.filter(i => i.requestId === targetReq.id);
+        const remainingOfflineItems = offlineUsageList.filter(o => o.requestId === targetReq.id);
+        if (
+          remainingOnlineItems.length === 0 &&
+          remainingOfflineItems.length === 0 &&
+          (Number(targetReq.adminActionAmount) || 0) > 0
+        ) {
+          const isTransferBertahapByDiff = getTransferBertahap(
+            targetReq,
+            itemReviewHistories,
+            updatedUsageItems
+          );
+          const revertedStatus = resolveOpStatusAfterAllItemsDeleted(
+            targetReq,
+            itemReviewHistories,
+            isTransferBertahapByDiff
+          );
+          updatedReq = {
+            ...targetReq,
+            status: revertedStatus
+          };
+          if (deleteHistoryLog) {
+            deleteHistoryLog.catatan = `Item laporan terakhir UID OP- dihapus oleh user; status UID dikembalikan ke ${revertedStatus}`;
+          }
+        }
       }
     }
 
@@ -4107,6 +4184,8 @@ export default function App() {
       'Gagal menghapus item penggunaan.'
     );
     if (success !== null) {
+      setUsageItems(updatedUsageItems);
+      safeSetJson('op_app_cached_usage_items', updatedUsageItems, 150);
       if (deleteHistoryLog) {
         setItemReviewHistories(prev => {
           const next = [deleteHistoryLog, ...prev];
@@ -4114,8 +4193,10 @@ export default function App() {
           return next;
         });
       }
-      safeSetJson('op_app_cached_usage_items', updatedUsageItems, 150);
       if (updatedReq) {
+        if (selectedRequest?.id === updatedReq.id) {
+          setSelectedRequest(updatedReq);
+        }
         setRequests(prev => {
           const next = prev.map(r => r.id === updatedReq!.id ? updatedReq! : r);
           safeSetJson('op_app_cached_requests', next, 100);
