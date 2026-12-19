@@ -83,7 +83,7 @@ export async function requestGoogleAccessTokenClientSide(
       const client = (window as any).google.accounts.oauth2.initTokenClient({
         client_id: CLIENT_ID,
         scope: SCOPES,
-        hint: loginHint || 'depotel@vgd4.my.id',
+        hint: loginHint || 'ops.depotel@gmail.com',
         callback: async (tokenResponse: any) => {
           if (!tokenResponse) {
             reject(new Error('Tidak ada respon token dari Google.'));
@@ -102,7 +102,7 @@ export async function requestGoogleAccessTokenClientSide(
 
           // Fetch user profile from userinfo endpoint
           let userProfile: GoogleClientUser = {
-            email: loginHint || 'depotel@vgd4.my.id'
+            email: loginHint || 'ops.depotel@gmail.com'
           };
 
           try {

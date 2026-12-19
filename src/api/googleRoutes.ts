@@ -434,11 +434,12 @@ interface FolderCacheEntry {
 const folderFilesCache = new Map<string, FolderCacheEntry>();
 const CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes cache
 
-const DEFAULT_BACKUP_TARGET_FOLDER_ID = '1_XLMT5VIqctS1EyPlhHs0JzggzT39RZ2';
+const DEFAULT_BACKUP_TARGET_FOLDER_ID = '1axGyHaV09gwEEbKan5b_0FAu8J4TJT-l';
 const DEFAULT_MASTER_SPREADSHEET_ID = '1H39tuO0E_WLJUtl6ebzH4w3kd76XZa9rMLadwDuxwQs';
 const DEFAULT_SOURCE_PHOTOS_FOLDER_ID = '1RZHDhcGEdrEu1S1OJh24Za1qkxfU-1kE';
 
 let backupInFlightLock = false;
+let lastServerMirrorFolderId: string | null = null;
 let lastServerMirrorMeta: PersistedMirrorBackupMeta | null = null;
 let lastServerMirrorSheet: { id: string; name: string; webViewLink?: string; modifiedTime?: string } | null = null;
 
@@ -694,6 +695,7 @@ async function runMirrorDriveBackup(params: {
   const expectedMirrorName = getMirrorBackupSpreadsheetTitle(spreadsheetName);
 
   if (existingMirror) {
+    lastServerMirrorFolderId = targetBackupFolderId;
     lastServerMirrorSheet = {
       id: existingMirror.id,
       name: existingMirror.name,
@@ -702,6 +704,7 @@ async function runMirrorDriveBackup(params: {
     };
   }
   if (persistedMeta) {
+    lastServerMirrorFolderId = targetBackupFolderId;
     lastServerMirrorMeta = persistedMeta;
   }
 
@@ -1054,6 +1057,7 @@ async function runMirrorDriveBackup(params: {
           replacedLinks: 0,
           safetySummary: safetyGuardResult.summary
         };
+        lastServerMirrorFolderId = targetBackupFolderId;
         lastServerMirrorMeta = blockedMeta;
         await drive.files
           .update({
@@ -1245,6 +1249,7 @@ async function runMirrorDriveBackup(params: {
       replacedLinks: totalReplacedLinks,
       safetySummary: safetyGuardResult?.summary
     };
+    lastServerMirrorFolderId = targetBackupFolderId;
     lastServerMirrorMeta = finalMeta;
     lastServerMirrorSheet = {
       id: targetMirrorId,
@@ -1315,8 +1320,8 @@ googleAuthRouter.get(
       const targetBackupFolderId = String(req.query.targetBackupFolderId || DEFAULT_BACKUP_TARGET_FOLDER_ID).trim();
       const spreadsheetId = String(req.query.spreadsheetId || DEFAULT_MASTER_SPREADSHEET_ID).trim();
 
-      let mirrorSheet = lastServerMirrorSheet;
-      let lastBackup = lastServerMirrorMeta;
+      let mirrorSheet = lastServerMirrorFolderId === targetBackupFolderId ? lastServerMirrorSheet : null;
+      let lastBackup = lastServerMirrorFolderId === targetBackupFolderId ? lastServerMirrorMeta : null;
 
       const authObj = await getServerGoogleAuth();
       if (authObj && isValidGoogleDriveId(targetBackupFolderId) && isValidGoogleDriveId(spreadsheetId)) {
@@ -1342,6 +1347,7 @@ googleAuthRouter.get(
               webViewLink: resolved.webViewLink,
               modifiedTime: resolved.modifiedTime
             };
+            lastServerMirrorFolderId = targetBackupFolderId;
             lastServerMirrorSheet = mirrorSheet;
             const parsedMeta = parseMirrorMetadataFromDescription(resolved.description);
             if (parsedMeta) {

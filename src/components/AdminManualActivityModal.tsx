@@ -107,7 +107,7 @@ export const AdminManualActivityModal: React.FC<AdminManualActivityModalProps> =
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
 
-  // Strict Drive Ownership Safeguard State (depotel@vgd4.my.id)
+  // Strict Drive Ownership Safeguard State (ops.depotel@gmail.com)
   const [isCheckingTokenOwner, setIsCheckingTokenOwner] = useState<boolean>(false);
   const [driveTokenEmail, setDriveTokenEmail] = useState<string | null>(null);
   const [isDriveTokenDepotel, setIsDriveTokenDepotel] = useState<boolean | null>(null);
@@ -152,7 +152,7 @@ export const AdminManualActivityModal: React.FC<AdminManualActivityModalProps> =
     try {
       let res: { accessToken: string; user?: { email?: string } } | null = null;
       try {
-        const gisRes = await requestGoogleAccessTokenClientSide('depotel@vgd4.my.id');
+        const gisRes = await requestGoogleAccessTokenClientSide('ops.depotel@gmail.com');
         res = { accessToken: gisRes.accessToken, user: gisRes.user };
       } catch (gisErr: any) {
         const msg = String(gisErr?.message || '');
@@ -168,7 +168,7 @@ export const AdminManualActivityModal: React.FC<AdminManualActivityModalProps> =
       if (res && res.accessToken) {
         const info = await verifyTokenAccountEmail(res.accessToken);
         const email = info?.email || String(res.user?.email || '').trim().toLowerCase();
-        const isDep = email === 'depotel@vgd4.my.id';
+        const isDep = email === 'ops.depotel@gmail.com';
         setDriveTokenEmail(email || null);
         setIsDriveTokenDepotel(isDep);
         if (isDep) {
@@ -184,7 +184,7 @@ export const AdminManualActivityModal: React.FC<AdminManualActivityModalProps> =
           setErrorMsg(null);
         } else {
           setErrorMsg(
-            `Akun yang dipilih (${email || 'tidak dikenal'}) bukan 'depotel@vgd4.my.id'. Silakan pilih akun 'depotel@vgd4.my.id' agar kepemilikan foto di Google Drive sesuai.`
+            `Akun yang dipilih (${email || 'tidak dikenal'}) bukan 'ops.depotel@gmail.com'. Silakan pilih akun 'ops.depotel@gmail.com' agar kepemilikan foto di Google Drive sesuai.`
           );
         }
       }
@@ -192,7 +192,7 @@ export const AdminManualActivityModal: React.FC<AdminManualActivityModalProps> =
       const errStr = String(err?.message || err || '');
       if (!errStr.includes('dibatalkan') && !errStr.includes('ditutup') && !errStr.includes('popup-closed')) {
         setShowManualTokenBox(true);
-        setErrorMsg(`Gagal membuka login otomatis (${errStr}). Anda juga dapat menempelkan Access Token depotel@vgd4.my.id secara manual di bawah.`);
+        setErrorMsg(`Gagal membuka login otomatis (${errStr}). Anda juga dapat menempelkan Access Token ops.depotel@gmail.com secara manual di bawah.`);
       }
     } finally {
       setIsConnectingDepotel(false);
@@ -222,7 +222,7 @@ export const AdminManualActivityModal: React.FC<AdminManualActivityModalProps> =
         setIsDriveTokenDepotel(false);
         setErrorMsg(
           info?.email
-            ? `Token tersebut milik '${info.email}', bukan 'depotel@vgd4.my.id'.`
+            ? `Token tersebut milik '${info.email}', bukan 'ops.depotel@gmail.com'.`
             : 'Token tidak valid atau telah kedaluwarsa.'
         );
       }
@@ -575,13 +575,13 @@ export const AdminManualActivityModal: React.FC<AdminManualActivityModalProps> =
 
     setIsSubmitting(true);
     try {
-      // Pastikan token penyimpanan Drive benar-benar milik depotel@vgd4.my.id sebelum mengunggah
+      // Pastikan token penyimpanan Drive benar-benar milik ops.depotel@gmail.com sebelum mengunggah
       const ownerCheck = await resolveStrictDepotelToken();
       setDriveTokenEmail(ownerCheck.email);
       setIsDriveTokenDepotel(ownerCheck.isDepotel);
       if (!ownerCheck.isDepotel) {
         setErrorMsg(
-          `Pengaman Kepemilikan Drive: Sesi token saat ini terhubung ke '${ownerCheck.email || 'ops.depotel@gmail.com'}' (bukan 'depotel@vgd4.my.id'). Silakan klik tombol 'Hubungkan Sesi depotel@vgd4.my.id' di bagian atas form ini agar foto tercatat milik depotel@vgd4.my.id.`
+          `Pengaman Kepemilikan Drive: Sesi token saat ini terhubung ke '${ownerCheck.email || 'akun lain'}' (bukan 'ops.depotel@gmail.com'). Silakan klik tombol 'Hubungkan Sesi ops.depotel@gmail.com' di bagian atas form ini agar foto tercatat milik ops.depotel@gmail.com.`
         );
         setIsSubmitting(false);
         return;
@@ -683,13 +683,13 @@ export const AdminManualActivityModal: React.FC<AdminManualActivityModalProps> =
             </div>
           )}
 
-          {/* Banner Audit Trail & Pengaman Kepemilikan Drive depotel@vgd4.my.id */}
+          {/* Banner Audit Trail & Pengaman Kepemilikan Drive ops.depotel@gmail.com */}
           <div className="bg-slate-50 border border-slate-200 rounded-2xl p-3.5 space-y-2.5">
             <div className="flex items-start gap-3">
               <Info className="w-4 h-4 text-indigo-600 shrink-0 mt-0.5" />
               <div className="text-[11px] text-slate-600 leading-relaxed flex-1">
                 <strong className="text-slate-800 font-semibold block">Prinsip Audit & Pengaman Kepemilikan Drive:</strong>
-                Laporan yang diinput secara manual oleh Administrator diberi watermark khusus dan diwajibkan tersimpan di Google Drive atas nama <strong className="text-slate-800">depotel@vgd4.my.id</strong>.
+                Laporan yang diinput secara manual oleh Administrator diberi watermark khusus dan diwajibkan tersimpan di Google Drive atas nama <strong className="text-slate-800">ops.depotel@gmail.com</strong>.
               </div>
             </div>
 
@@ -702,7 +702,7 @@ export const AdminManualActivityModal: React.FC<AdminManualActivityModalProps> =
               <div className="flex items-center justify-between gap-2 text-[11px] bg-emerald-50 border border-emerald-200 text-emerald-900 rounded-xl px-3 py-2">
                 <span className="flex items-center gap-1.5 font-semibold">
                   <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
-                  <span>Owner Google Drive Terverifikasi: <strong>depotel@vgd4.my.id</strong></span>
+                  <span>Owner Google Drive Terverifikasi: <strong>ops.depotel@gmail.com</strong></span>
                 </span>
                 <span className="text-[10px] font-bold bg-emerald-100 text-emerald-800 px-2 py-0.5 rounded-full border border-emerald-300/60">
                   100% Aman
@@ -713,10 +713,10 @@ export const AdminManualActivityModal: React.FC<AdminManualActivityModalProps> =
                 <div className="flex items-start justify-between gap-2">
                   <div className="text-[11px] text-amber-900 leading-relaxed">
                     <span className="font-bold block text-amber-950">
-                      ⚠️ Token Drive Saat Ini: {driveTokenEmail || 'ops.depotel@gmail.com'} (Bukan depotel@vgd4.my.id)
+                      ⚠️ Token Drive Saat Ini: {driveTokenEmail || 'akun lain'} (Bukan ops.depotel@gmail.com)
                     </span>
                     <span>
-                      Agar file foto bukti kegiatan tercatat sebagai milik <strong>depotel@vgd4.my.id</strong> (bukan {driveTokenEmail || 'ops.depotel@gmail.com'}), hubungkan sesi <strong>depotel@vgd4.my.id</strong> terlebih dahulu:
+                      Agar file foto bukti kegiatan tercatat sebagai milik <strong>ops.depotel@gmail.com</strong>{driveTokenEmail ? ` (bukan ${driveTokenEmail})` : ''}, hubungkan sesi <strong>ops.depotel@gmail.com</strong> terlebih dahulu:
                     </span>
                   </div>
                 </div>
@@ -732,7 +732,7 @@ export const AdminManualActivityModal: React.FC<AdminManualActivityModalProps> =
                     ) : (
                       <LogIn className="w-3.5 h-3.5" />
                     )}
-                    <span>Hubungkan Sesi depotel@vgd4.my.id</span>
+                    <span>Hubungkan Sesi ops.depotel@gmail.com</span>
                   </button>
                   <button
                     type="button"
@@ -749,7 +749,7 @@ export const AdminManualActivityModal: React.FC<AdminManualActivityModalProps> =
                       type="text"
                       value={manualTokenInput}
                       onChange={(e) => setManualTokenInput(e.target.value)}
-                      placeholder="Tempel Access Token (ya29...) milik depotel@vgd4.my.id..."
+                      placeholder="Tempel Access Token (ya29...) milik ops.depotel@gmail.com..."
                       className="flex-1 px-2.5 py-1.5 text-[11px] border border-amber-300 rounded-lg bg-white text-slate-800 font-mono focus:outline-none focus:ring-1 focus:ring-indigo-500"
                     />
                     <button

@@ -1669,8 +1669,8 @@ export default function App() {
           emailLower === 'ops.depotel.gmail.com'
         ) {
           const adminProf = allProfs.find(p => p.role === Role.ADMINISTRATOR || p.userId === 'admin');
-          if (adminProf && adminProf.email !== 'depotel@vgd4.my.id') {
-            adminProf.email = 'depotel@vgd4.my.id';
+          if (adminProf && adminProf.email !== 'ops.depotel@gmail.com') {
+            adminProf.email = 'ops.depotel@gmail.com';
             adminProf.nama = 'Admin Depotel';
             try {
               saveUserProfile(accessToken, sheetId, adminProf).catch(console.error);
@@ -4428,12 +4428,12 @@ export default function App() {
         finalBuktiUrl = `https://drive.google.com/file/d/${mockId}/view`;
         finalBuktiFileId = mockId;
       } else {
-        // Pengaman Kepemilikan Drive: Wajib menggunakan token yang terverifikasi milik depotel@vgd4.my.id
+        // Pengaman Kepemilikan Drive: Wajib menggunakan token yang terverifikasi milik ops.depotel@gmail.com
         const { resolveStrictDepotelToken, uploadReceiptFileStrictDepotel } = await import('./lib/photoMigration');
         const depotelAuth = await resolveStrictDepotelToken(activeToken);
         if (!depotelAuth.isDepotel || !depotelAuth.token) {
           throw new Error(
-            `Pengaman Kepemilikan Drive: Token aktif saat ini terhubung ke '${depotelAuth.email || 'akun lain'}' (bukan 'depotel@vgd4.my.id'). Pengunggahan ditolak agar foto tidak tercatat atas nama '${depotelAuth.email || 'ops.depotel@gmail.com'}'. Silakan klik tombol 'Hubungkan Sesi depotel@vgd4.my.id' pada form ini terlebih dahulu.`
+            `Pengaman Kepemilikan Drive: Token aktif saat ini terhubung ke '${depotelAuth.email || 'akun lain'}' (bukan 'ops.depotel@gmail.com'). Pengunggahan ditolak agar foto tercatat atas nama 'ops.depotel@gmail.com'. Silakan klik tombol 'Hubungkan Sesi ops.depotel@gmail.com' pada form ini terlebih dahulu.`
           );
         }
         activeToken = depotelAuth.token;

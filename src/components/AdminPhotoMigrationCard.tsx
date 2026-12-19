@@ -136,7 +136,7 @@ export const AdminPhotoMigrationCard: React.FC<AdminPhotoMigrationCardProps> = (
       setTokenAccountEmail(null);
       return;
     }
-    const info = await verifyTokenAccountEmail(candidate);
+    const info = await verifyTokenAccountEmail(candidate, 'depotel@vgd4.my.id');
     if (info) {
       setTokenAccountEmail(info.email);
       setIsTokenDepotel(info.isDepotel);
@@ -181,7 +181,7 @@ export const AdminPhotoMigrationCard: React.FC<AdminPhotoMigrationCardProps> = (
     addLog('Memverifikasi access token manual...', 'info');
     try {
       const cleanTok = manualTokenVal.trim();
-      const info = await verifyTokenAccountEmail(cleanTok);
+      const info = await verifyTokenAccountEmail(cleanTok, 'depotel@vgd4.my.id');
       if (info) {
         activeTokenRef.current = cleanTok;
         setTokenAccountEmail(info.email);
@@ -634,7 +634,7 @@ export const AdminPhotoMigrationCard: React.FC<AdminPhotoMigrationCardProps> = (
     }
 
     addLog('Memvalidasi identitas akun Google...', 'info');
-    const tokenInfo = await verifyTokenAccountEmail(currentToken);
+    const tokenInfo = await verifyTokenAccountEmail(currentToken, 'depotel@vgd4.my.id');
     if (!tokenInfo) {
       addLog('Sesi token Google tidak valid atau kedaluwarsa. Silakan Login Akun depotel@vgd4.my.id.', 'error');
       setIsRunning(false);

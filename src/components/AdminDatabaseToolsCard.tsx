@@ -713,7 +713,7 @@ export const AdminDatabaseToolsCard: React.FC<AdminDatabaseToolsCardProps> = ({
                           setNewSheetId(e.target.value);
                           setSwitchError(null);
                         }}
-                        placeholder="Contoh: 1_XLMT5VIqctS1EyPlhHs0JzggzT39RZ2"
+                        placeholder="Contoh: 1axGyHaV09gwEEbKan5b_0FAu8J4TJT-l"
                         className="w-full text-xs font-mono p-2.5 border border-slate-300 rounded-lg focus:ring-2 focus:ring-emerald-500 focus:border-emerald-500 outline-none"
                       />
                       <span className="text-[10px] text-slate-400 mt-1 block">

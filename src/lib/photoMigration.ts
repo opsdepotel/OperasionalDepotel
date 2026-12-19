@@ -7,6 +7,7 @@
 import { fetchServiceAccountToken } from './serviceAccountClient';
 import { apiFetch } from './apiClient';
 
+export const PRIMARY_DRIVE_OWNER_EMAIL = 'ops.depotel@gmail.com';
 export const MASTER_DRIVE_FOLDER_ID = '1RZHDhcGEdrEu1S1OJh24Za1qkxfU-1kE';
 export const MASTER_ARCHIVE_FOLDER_NAME = '[ARCHIVE BACKUP] Foto Lama ops.depotel@gmail.com';
 
@@ -73,10 +74,14 @@ export interface ArchiveOrphanedResult {
  * Verifies the Google account associated with the given OAuth access token.
  * Checks Drive v3 /about?fields=user first (works for all Drive-scoped tokens even without userinfo.email scope),
  * then falls back to oauth2/v1/tokeninfo.
- * Returns the email and whether it strictly matches depotel@vgd4.my.id.
+ * Returns the email and whether it strictly matches expectedEmail (default: ops.depotel@gmail.com).
  */
-export async function verifyTokenAccountEmail(token: string): Promise<{ email: string; isDepotel: boolean } | null> {
+export async function verifyTokenAccountEmail(
+  token: string,
+  expectedEmail: string = PRIMARY_DRIVE_OWNER_EMAIL
+): Promise<{ email: string; isDepotel: boolean } | null> {
   if (!token || token === 'mock_demo_token') return null;
+  const targetEmail = expectedEmail.trim().toLowerCase();
   try {
     const driveRes = await fetch('https://www.googleapis.com/drive/v3/about?fields=user', {
       headers: { Authorization: `Bearer ${token}` }
@@ -87,7 +92,7 @@ export async function verifyTokenAccountEmail(token: string): Promise<{ email: s
       if (driveEmail) {
         return {
           email: driveEmail,
-          isDepotel: driveEmail === 'depotel@vgd4.my.id'
+          isDepotel: driveEmail === targetEmail
         };
       }
     }
@@ -103,7 +108,7 @@ export async function verifyTokenAccountEmail(token: string): Promise<{ email: s
     if (!email) return null;
     return {
       email,
-      isDepotel: email === 'depotel@vgd4.my.id'
+      isDepotel: email === targetEmail
     };
   } catch {
     return null;
@@ -111,11 +116,12 @@ export async function verifyTokenAccountEmail(token: string): Promise<{ email: s
 }
 
 /**
- * Resolves a verified OAuth access token strictly owned by depotel@vgd4.my.id.
+ * Resolves a verified OAuth access token strictly owned by expectedEmail (default: ops.depotel@gmail.com).
  * Checks browser-connected g_user_oauth_token first, then active app token, then server token.
  */
 export async function resolveStrictDepotelToken(
-  fallbackToken?: string | null
+  fallbackToken?: string | null,
+  expectedEmail: string = PRIMARY_DRIVE_OWNER_EMAIL
 ): Promise<{ token: string | null; email: string | null; isDepotel: boolean }> {
   const candidates: string[] = [];
   try {
@@ -139,7 +145,7 @@ export async function resolveStrictDepotelToken(
   let lastDetectedEmail: string | null = null;
 
   for (const cand of candidates) {
-    const info = await verifyTokenAccountEmail(cand);
+    const info = await verifyTokenAccountEmail(cand, expectedEmail);
     if (info) {
       lastDetectedEmail = info.email;
       if (info.isDepotel) {
@@ -152,7 +158,7 @@ export async function resolveStrictDepotelToken(
   try {
     const freshSa = await fetchServiceAccountToken(true);
     if (freshSa?.token && !candidates.includes(freshSa.token)) {
-      const info = await verifyTokenAccountEmail(freshSa.token);
+      const info = await verifyTokenAccountEmail(freshSa.token, expectedEmail);
       if (info) {
         lastDetectedEmail = info.email;
         if (info.isDepotel) {
@@ -166,13 +172,14 @@ export async function resolveStrictDepotelToken(
 }
 
 /**
- * Uploads a photo file directly to Google Drive strictly using a verified depotel@vgd4.my.id token.
- * Never falls back to a non-depotel server account, guaranteeing 100% depotel@vgd4.my.id ownership.
+ * Uploads a photo file directly to Google Drive strictly using a verified expectedEmail (default: ops.depotel@gmail.com) token.
+ * Never falls back to a non-matching server account, guaranteeing ownership stays on the configured account.
  */
 export async function uploadReceiptFileStrictDepotel(
   depotelToken: string,
   folderId: string,
-  file: File
+  file: File,
+  expectedEmail: string = PRIMARY_DRIVE_OWNER_EMAIL
 ): Promise<{ fileId: string; viewUrl: string }> {
   const targetFolderId = folderId || MASTER_DRIVE_FOLDER_ID;
 
@@ -181,10 +188,10 @@ export async function uploadReceiptFileStrictDepotel(
     return { fileId, viewUrl: `https://drive.google.com/file/d/${fileId}/view` };
   }
 
-  const verify = await verifyTokenAccountEmail(depotelToken);
+  const verify = await verifyTokenAccountEmail(depotelToken, expectedEmail);
   if (!verify || !verify.isDepotel) {
     throw new Error(
-      `Pengaman Kepemilikan Drive: Token aktif terhubung ke '${verify?.email || 'akun tidak dikenal'}', bukan 'depotel@vgd4.my.id'. Pengunggahan dibatalkan agar file tidak tercatat atas nama akun lain.`
+      `Pengaman Kepemilikan Drive: Token aktif terhubung ke '${verify?.email || 'akun tidak dikenal'}', bukan '${expectedEmail}'. Pengunggahan dibatalkan agar file tidak tercatat atas nama akun lain.`
     );
   }
 
@@ -220,7 +227,7 @@ export async function uploadReceiptFileStrictDepotel(
 
   if (!uploadRes.ok) {
     const errText = await uploadRes.text().catch(() => '');
-    throw new Error(`Gagal mengunggah foto ke Google Drive depotel@vgd4.my.id (HTTP ${uploadRes.status}): ${errText}`);
+    throw new Error(`Gagal mengunggah foto ke Google Drive ${expectedEmail} (HTTP ${uploadRes.status}): ${errText}`);
   }
 
   const uploadData = await uploadRes.json();

@@ -1,7 +1,7 @@
 /**
  * Google Drive Database & Photo Backup Service
  * 
- * Target Google Drive Cadangan: 1_XLMT5VIqctS1EyPlhHs0JzggzT39RZ2
+ * Target Google Drive Cadangan: 1axGyHaV09gwEEbKan5b_0FAu8J4TJT-l
  * Master Spreadsheet ID: 1H39tuO0E_WLJUtl6ebzH4w3kd76XZa9rMLadwDuxwQs
  * Master Photos Folder ID: 1RZHDhcGEdrEu1S1OJh24Za1qkxfU-1kE
  */
@@ -11,7 +11,7 @@ import { fetchServiceAccountToken } from './serviceAccountClient';
 import { isGoogleTokenExpired } from './firebase';
 import { apiFetch } from './apiClient';
 
-export const BACKUP_TARGET_FOLDER_ID = '1_XLMT5VIqctS1EyPlhHs0JzggzT39RZ2';
+export const BACKUP_TARGET_FOLDER_ID = '1axGyHaV09gwEEbKan5b_0FAu8J4TJT-l';
 export const BACKUP_HISTORY_STORAGE_KEY = 'dioms_backup_history_v1';
 
 let inFlightTokenRefresh: Promise<string | null> | null = null;
