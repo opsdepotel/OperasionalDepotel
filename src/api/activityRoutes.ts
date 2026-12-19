@@ -759,7 +759,7 @@ activityRouter.post('/', requireFirebaseAuth, async (req, res) => {
         await client.spreadsheets.values.append({
           spreadsheetId,
           range: 'Activity!A1',
-          valueInputOption: 'USER_ENTERED',
+          valueInputOption: 'RAW',
           insertDataOption: 'INSERT_ROWS',
           requestBody: {
             values: [rowData]

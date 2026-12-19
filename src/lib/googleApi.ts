@@ -962,6 +962,21 @@ async function expandSheetGridColumnsIfNeeded(
  * an explicit end-column letter that could exceed the sheet's grid column count (`HTTP 400`).
  * If the sheet grid itself has fewer columns than `rowValues.length`, automatically expands the grid once and retries.
  */
+/**
+ * Prevents Google Sheets USER_ENTERED from converting date/timestamp strings
+ * (e.g. "2026-12-20" or "20/12/2026, 02.30.02") into numeric serials (e.g. 46376)
+ * while preserving numeric columns (Nominal, Amount) as real numbers.
+ */
+function keepSheetDateAsPlainText(value: any): string {
+  const s = String(value ?? '').trim();
+  if (!s) return '';
+  if (s.startsWith("'")) return s;
+  if (/^\d{4}-\d{2}-\d{2}(\s|T|$)/.test(s) || /^\d{1,2}[\/-]\d{1,2}[\/-]\d{4}(\s|,|$)/.test(s)) {
+    return `'${s}`;
+  }
+  return s;
+}
+
 async function putSheetRowSafe(
   token: string,
   spreadsheetId: string,
@@ -3116,7 +3131,7 @@ export async function createBudgetRequest(
       UID: req.id,
       UserEmail: req.userEmail,
       ManagerEmail: req.managerEmail,
-      TanggalPemakaian: req.tanggalPemakaian,
+      TanggalPemakaian: keepSheetDateAsPlainText(req.tanggalPemakaian),
       SiteID: req.siteId,
       JumlahPengajuan: req.jumlahPengajuan,
       Keterangan: req.keterangan,
@@ -3125,11 +3140,11 @@ export async function createBudgetRequest(
       ManagerComment: req.managerComment,
       AdminActionAmount: req.adminActionAmount,
       AdminComment: req.adminComment || '',
-      CreatedAt: req.createdAt || nowTimestamp,
+      CreatedAt: keepSheetDateAsPlainText(req.createdAt || nowTimestamp),
       BuktiTransferUrl: sanitizeBuktiUrlForSheets(req.buktiTransferUrl),
       BuktiTransferFileId: req.buktiTransferFileId || '',
-      AdminActionTime: req.adminActionTime || '',
-      Timestamp: nowTimestamp
+      AdminActionTime: keepSheetDateAsPlainText(req.adminActionTime || ''),
+      Timestamp: keepSheetDateAsPlainText(nowTimestamp)
     });
 
     let appendRes = await appendSheetRowsSafe(token, spreadsheetId, 'Pengajuan', [rowData], 'USER_ENTERED');
@@ -3440,7 +3455,7 @@ export async function updateBudgetRequest(token: string, spreadsheetId: string, 
     UID: req.id,
     UserEmail: req.userEmail,
     ManagerEmail: req.managerEmail,
-    TanggalPemakaian: req.tanggalPemakaian,
+    TanggalPemakaian: keepSheetDateAsPlainText(req.tanggalPemakaian),
     SiteID: req.siteId,
     JumlahPengajuan: req.jumlahPengajuan,
     Keterangan: req.keterangan,
@@ -3449,11 +3464,11 @@ export async function updateBudgetRequest(token: string, spreadsheetId: string, 
     ManagerComment: req.managerComment,
     AdminActionAmount: req.adminActionAmount,
     AdminComment: req.adminComment || '',
-    CreatedAt: req.createdAt,
+    CreatedAt: keepSheetDateAsPlainText(req.createdAt),
     BuktiTransferUrl: sanitizeBuktiUrlForSheets(req.buktiTransferUrl),
     BuktiTransferFileId: req.buktiTransferFileId || '',
-    AdminActionTime: req.adminActionTime || '',
-    Timestamp: nowTimestamp
+    AdminActionTime: keepSheetDateAsPlainText(req.adminActionTime || ''),
+    Timestamp: keepSheetDateAsPlainText(nowTimestamp)
   });
 
   const updateRes = await putSheetRowSafe(
@@ -3653,9 +3668,9 @@ function buildLaporanRowForHeaders(
     uid: item.requestId,
     requestid: item.requestId,
     requestuid: item.requestId,
-    tanggalpenggunaan: item.tanggalPenggunaan,
-    tanggalnota: item.tanggalPenggunaan,
-    tanggal: item.tanggalPenggunaan,
+    tanggalpenggunaan: keepSheetDateAsPlainText(item.tanggalPenggunaan),
+    tanggalnota: keepSheetDateAsPlainText(item.tanggalPenggunaan),
+    tanggal: keepSheetDateAsPlainText(item.tanggalPenggunaan),
     nominal: item.nominal,
     nominalrp: item.nominal,
     jumlah: item.nominal,
@@ -3672,9 +3687,9 @@ function buildLaporanRowForHeaders(
     statusadmin: item.statusAdmin,
     admincomment: item.adminComment,
     catatanadmin: item.adminComment,
-    updatedat: item.updatedAt || nowTimestamp,
-    timestamp: nowTimestamp,
-    createdat: nowTimestamp,
+    updatedat: keepSheetDateAsPlainText(item.updatedAt || nowTimestamp),
+    timestamp: keepSheetDateAsPlainText(nowTimestamp),
+    createdat: keepSheetDateAsPlainText(nowTimestamp),
     isbbm: item.isBBM ? 'TRUE' : 'FALSE',
     pengisianbbm: item.isBBM ? 'TRUE' : 'FALSE',
     platnomorkendaraan: cleanPlatNomor,
@@ -4126,7 +4141,7 @@ export async function createUserActivity(token: string, spreadsheetId: string, a
     BackupVerified: activity.backupVerified === true ? 'TRUE' : activity.backupVerified === false ? 'FALSE' : ''
   });
 
-  const appendRes = await appendSheetRowsSafe(token, spreadsheetId, 'Activity', [rowData], 'USER_ENTERED');
+  const appendRes = await appendSheetRowsSafe(token, spreadsheetId, 'Activity', [rowData], 'RAW');
 
   if (!appendRes.ok) {
     const txt = await appendRes.text();
@@ -4235,7 +4250,8 @@ export async function updateUserActivity(token: string, spreadsheetId: string, a
     spreadsheetId,
     'Activity',
     sheetRowIdx,
-    rowData
+    rowData,
+    'RAW'
   );
 
   if (updateRes.status === 401) {
@@ -4266,7 +4282,7 @@ export async function createResetDeviceLog(token: string, spreadsheetId: string,
     Keterangan: log.keterangan
   });
 
-  const appendRes = await appendSheetRowsSafe(token, spreadsheetId, 'ResetDeviceLog', [rowData], 'USER_ENTERED');
+  const appendRes = await appendSheetRowsSafe(token, spreadsheetId, 'ResetDeviceLog', [rowData], 'RAW');
 
   if (appendRes.status === 401) {
     throw new Error('[HTTP 401] Request had invalid authentication credentials.');
@@ -4308,14 +4324,14 @@ export async function createBatchItemReviewHistories(token: string, spreadsheetI
     HistoryID: log.id,
     ItemUID: log.itemUid,
     RequestUID: log.requestUid,
-    Timestamp: log.timestamp,
+    Timestamp: keepSheetDateAsPlainText(log.timestamp),
     ActorRole: log.actorRole,
     ActorEmail: log.actorEmail,
     ActorNama: log.actorNama,
     ActionType: log.actionType,
     Status: log.status,
     Catatan: log.catatan,
-    TanggalPenggunaan: log.tanggalPenggunaan,
+    TanggalPenggunaan: keepSheetDateAsPlainText(log.tanggalPenggunaan),
     Nominal: log.nominal,
     Keterangan: log.keterangan,
     BuktiFileId: log.buktiFileId || '',
