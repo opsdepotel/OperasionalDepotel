@@ -1,9 +1,10 @@
 /**
  * Google Drive Database & Photo Backup Service
  * 
- * Target Google Drive Cadangan: 1axGyHaV09gwEEbKan5b_0FAu8J4TJT-l
- * Master Spreadsheet ID: 1H39tuO0E_WLJUtl6ebzH4w3kd76XZa9rMLadwDuxwQs
- * Master Photos Folder ID: 1RZHDhcGEdrEu1S1OJh24Za1qkxfU-1kE
+ * Target Google Drive Cadangan: 1RZHDhcGEdrEu1S1OJh24Za1qkxfU-1kE
+ * Target Spreadsheet Cadangan: 1H39tuO0E_WLJUtl6ebzH4w3kd76XZa9rMLadwDuxwQs
+ * Master Spreadsheet ID: 188ZcPoYJL3nzKMonb5e7VS9rFNe1baN5_d_WHk63O3M
+ * Master Photos Folder ID: 1axGyHaV09gwEEbKan5b_0FAu8J4TJT-l
  */
 
 import { SPREADSHEET_ID, DRIVE_FOLDER_ID } from './googleApi';
@@ -11,7 +12,7 @@ import { fetchServiceAccountToken } from './serviceAccountClient';
 import { isGoogleTokenExpired } from './firebase';
 import { apiFetch } from './apiClient';
 
-export const BACKUP_TARGET_FOLDER_ID = '1axGyHaV09gwEEbKan5b_0FAu8J4TJT-l';
+export const BACKUP_TARGET_FOLDER_ID = '1RZHDhcGEdrEu1S1OJh24Za1qkxfU-1kE';
 export const BACKUP_HISTORY_STORAGE_KEY = 'dioms_backup_history_v1';
 
 let inFlightTokenRefresh: Promise<string | null> | null = null;

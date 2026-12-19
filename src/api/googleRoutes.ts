@@ -283,7 +283,7 @@ googleAuthRouter.post('/upload-receipt', async (req, res) => {
     const bufferStream = new stream.PassThrough();
     bufferStream.end(buffer);
 
-    const targetFolderId = folderId || '1RZHDhcGEdrEu1S1OJh24Za1qkxfU-1kE';
+    const targetFolderId = folderId || '1axGyHaV09gwEEbKan5b_0FAu8J4TJT-l';
     const fileMetadata: any = {
       name: fileName || `bukti_${Date.now()}.jpg`,
     };
@@ -434,9 +434,12 @@ interface FolderCacheEntry {
 const folderFilesCache = new Map<string, FolderCacheEntry>();
 const CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes cache
 
-const DEFAULT_BACKUP_TARGET_FOLDER_ID = '1axGyHaV09gwEEbKan5b_0FAu8J4TJT-l';
-const DEFAULT_MASTER_SPREADSHEET_ID = '1H39tuO0E_WLJUtl6ebzH4w3kd76XZa9rMLadwDuxwQs';
-const DEFAULT_SOURCE_PHOTOS_FOLDER_ID = '1RZHDhcGEdrEu1S1OJh24Za1qkxfU-1kE';
+const DEFAULT_BACKUP_TARGET_FOLDER_ID = '1RZHDhcGEdrEu1S1OJh24Za1qkxfU-1kE';
+const DEFAULT_BACKUP_SPREADSHEET_ID = '1H39tuO0E_WLJUtl6ebzH4w3kd76XZa9rMLadwDuxwQs';
+const DEFAULT_MASTER_SPREADSHEET_ID = '188ZcPoYJL3nzKMonb5e7VS9rFNe1baN5_d_WHk63O3M';
+const DEFAULT_SOURCE_PHOTOS_FOLDER_ID = '1axGyHaV09gwEEbKan5b_0FAu8J4TJT-l';
+// Pinned temporarily for ongoing ownership transfer (ops.depotel@gmail.com -> tjatur.sadono@gmail.com)
+const DEFAULT_TRANSFER_OWNERSHIP_FOLDER_ID = '1axGyHaV09gwEEbKan5b_0FAu8J4TJT-l';
 
 let backupInFlightLock = false;
 let lastServerMirrorFolderId: string | null = null;
@@ -521,7 +524,7 @@ async function resolveExistingMirrorSheet(
   masterSpreadsheetName: string,
   configuredBackupSpreadsheetId?: string
 ): Promise<DriveFileBasic | null> {
-  const envConfiguredId = String(configuredBackupSpreadsheetId || process.env.BACKUP_SPREADSHEET_ID || '').trim();
+  const envConfiguredId = String(configuredBackupSpreadsheetId || process.env.BACKUP_SPREADSHEET_ID || DEFAULT_BACKUP_SPREADSHEET_ID).trim();
 
   if (envConfiguredId && isValidGoogleDriveId(envConfiguredId)) {
     try {
@@ -1537,16 +1540,18 @@ googleAuthRouter.post(
 
 /**
  * Route: /api/google/photo-migration
- * Handles scanning Google Drive photo ownership and batch migrating files to depotel@vgd4.my.id.
+ * Handles scanning Google Drive photo ownership and batch migrating files to ops.depotel@gmail.com.
+ * Uses the exact same Google Drive cadangan folder & Google Sheet cadangan mirror as Backup Data Cadangan.
  */
 googleAuthRouter.post('/photo-migration', async (req, res) => {
   try {
+    const targetOwnerEmail = 'ops.depotel@gmail.com';
     const {
       action = 'scan',
       userToken,
       batchSize = 10,
-      activeFolderId = '1RZHDhcGEdrEu1S1OJh24Za1qkxfU-1kE',
-      archiveFolderId = '1u3wyWZ9CgYwM2867-mLEBkEwLJ3z6oiY',
+      activeFolderId = DEFAULT_SOURCE_PHOTOS_FOLDER_ID,
+      archiveFolderId = DEFAULT_BACKUP_TARGET_FOLDER_ID,
       batchMappings = [],
       fileIds = []
     } = req.body || {};
@@ -1554,7 +1559,7 @@ googleAuthRouter.post('/photo-migration', async (req, res) => {
     const authObj = await getServerGoogleAuth();
     const sheets = createLightSheetsClient(authObj?.auth);
     const serviceDrive = createLightDriveClient(authObj?.auth);
-    const spreadsheetId = '1H39tuO0E_WLJUtl6ebzH4w3kd76XZa9rMLadwDuxwQs';
+    const spreadsheetId = DEFAULT_MASTER_SPREADSHEET_ID;
 
     // Helper to extract file ID from URL or ID string
     const extractId = (url?: any, fid?: any): string | null => {
@@ -1566,10 +1571,10 @@ googleAuthRouter.post('/photo-migration', async (req, res) => {
       return id && !id.startsWith('BBM_NOTA_') && !id.startsWith('MOCK_') && !id.startsWith('http') ? id : null;
     };
 
-    const fetchFourAuditRanges = async () => {
+    const fetchFourAuditRanges = async (targetSheetId: string = spreadsheetId) => {
       try {
         const batchRes = await sheets.spreadsheets.values.batchGet({
-          spreadsheetId,
+          spreadsheetId: targetSheetId,
           ranges: ['Pengajuan!N2:O', 'Laporan!F2:G', 'Activity!J2:K', 'ItemReviewHistory!N2:O']
         });
         const vr = batchRes.data.valueRanges || [];
@@ -1582,13 +1587,54 @@ googleAuthRouter.post('/photo-migration', async (req, res) => {
       } catch {
         // Fallback if any sheet tab is missing
         const [p, l, a, h] = await Promise.all([
-          sheets.spreadsheets.values.get({ spreadsheetId, range: 'Pengajuan!N2:O' }).catch(() => ({ data: { values: [] as any[][] } })),
-          sheets.spreadsheets.values.get({ spreadsheetId, range: 'Laporan!F2:G' }).catch(() => ({ data: { values: [] as any[][] } })),
-          sheets.spreadsheets.values.get({ spreadsheetId, range: 'Activity!J2:K' }).catch(() => ({ data: { values: [] as any[][] } })),
-          sheets.spreadsheets.values.get({ spreadsheetId, range: 'ItemReviewHistory!N2:O' }).catch(() => ({ data: { values: [] as any[][] } }))
+          sheets.spreadsheets.values.get({ spreadsheetId: targetSheetId, range: 'Pengajuan!N2:O' }).catch(() => ({ data: { values: [] as any[][] } })),
+          sheets.spreadsheets.values.get({ spreadsheetId: targetSheetId, range: 'Laporan!F2:G' }).catch(() => ({ data: { values: [] as any[][] } })),
+          sheets.spreadsheets.values.get({ spreadsheetId: targetSheetId, range: 'Activity!J2:K' }).catch(() => ({ data: { values: [] as any[][] } })),
+          sheets.spreadsheets.values.get({ spreadsheetId: targetSheetId, range: 'ItemReviewHistory!N2:O' }).catch(() => ({ data: { values: [] as any[][] } }))
         ]);
         return [p, l, a, h] as const;
       }
+    };
+
+    const resolveBackupTargetInfo = async () => {
+      let archiveFolderName = 'Google Drive Cadangan (Backup Data)';
+      let backupSpreadsheet: { id: string; name: string; webViewLink?: string } | null = null;
+      if (!authObj?.auth || !isValidGoogleDriveId(archiveFolderId)) {
+        return { archiveFolderName, backupSpreadsheet };
+      }
+
+      try {
+        const folderMeta = await serviceDrive.files.get({
+          fileId: archiveFolderId,
+          supportsAllDrives: true,
+          fields: 'id, name'
+        });
+        if (folderMeta?.data?.name) {
+          archiveFolderName = folderMeta.data.name;
+        }
+      } catch {}
+
+      try {
+        const masterMeta = await serviceDrive.files.get({
+          fileId: spreadsheetId,
+          supportsAllDrives: true,
+          fields: 'id, name'
+        });
+        const masterName = masterMeta?.data?.name || 'DIOMS Database';
+        const existingBackupFiles = await getFolderFilesCached(serviceDrive, archiveFolderId, false);
+        const mirrorSheet = await resolveExistingMirrorSheet(serviceDrive, existingBackupFiles, masterName);
+        if (mirrorSheet?.id) {
+          backupSpreadsheet = {
+            id: mirrorSheet.id,
+            name: mirrorSheet.name,
+            webViewLink: mirrorSheet.webViewLink || `https://docs.google.com/spreadsheets/d/${mirrorSheet.id}/edit`
+          };
+        }
+      } catch (mirrorErr: any) {
+        console.warn('[photo-migration] Could not resolve backup mirror spreadsheet:', mirrorErr?.message || mirrorErr);
+      }
+
+      return { archiveFolderName, backupSpreadsheet };
     };
 
     if (action === 'scan') {
@@ -1603,7 +1649,7 @@ googleAuthRouter.post('/photo-migration', async (req, res) => {
 
       const dbFileIds = Array.from(dbFileIdSet);
 
-      // 2. Fetch all physical files in active Drive folder NOT owned by depotel@vgd4.my.id
+      // 2. Fetch all physical files in active Drive folder NOT owned by ops.depotel@gmail.com
       const nonDepotelFiles: Array<{
         id: string;
         name?: string;
@@ -1617,7 +1663,7 @@ googleAuthRouter.post('/photo-migration', async (req, res) => {
       try {
         do {
           const listRes: any = await serviceDrive.files.list({
-            q: `'${activeFolderId}' in parents and not 'depotel@vgd4.my.id' in owners and mimeType != 'application/vnd.google-apps.folder' and mimeType != 'application/vnd.google-apps.spreadsheet' and trashed = false`,
+            q: `'${activeFolderId}' in parents and not '${targetOwnerEmail}' in owners and mimeType != 'application/vnd.google-apps.folder' and mimeType != 'application/vnd.google-apps.spreadsheet' and trashed = false`,
             fields: 'nextPageToken, files(id, name, owners, webViewLink, createdTime, size)',
             pageSize: 1000,
             pageToken,
@@ -1629,19 +1675,20 @@ googleAuthRouter.post('/photo-migration', async (req, res) => {
           pageToken = listRes.data.nextPageToken;
         } while (pageToken);
       } catch (listErr) {
-        console.warn('Could not list non-depotel files in active folder:', listErr);
+        console.warn('Could not list non-owner files in active folder:', listErr);
       }
 
-      // Filter: files still in Google Sheets that are NOT owned by depotel@vgd4.my.id (need duplication)
+      // Filter: files still in Google Sheets that are NOT owned by ops.depotel@gmail.com (need duplication)
       const nonDepotelDbFiles = nonDepotelFiles.filter(f => dbFileIdSet.has(f.id));
       const nonDepotelDbFileIds = nonDepotelDbFiles.map(f => f.id);
 
-      // Filter: files NOT in Google Sheets and NOT owned by depotel@vgd4.my.id (orphaned files, ready for backup)
+      // Filter: files NOT in Google Sheets and NOT owned by ops.depotel@gmail.com (orphaned files, ready for backup)
       const orphanedFiles = nonDepotelFiles.filter(f => !dbFileIdSet.has(f.id));
       const orphanedFileIds = orphanedFiles.map(f => f.id);
 
-      // Total files already owned by depotel@vgd4.my.id in database
+      // Total files already owned by ops.depotel@gmail.com in database
       const migratedDbFilesCount = Math.max(0, dbFileIds.length - nonDepotelDbFileIds.length);
+      const { archiveFolderName, backupSpreadsheet } = await resolveBackupTargetInfo();
 
       const orphanedList = orphanedFiles.map(f => ({
         id: f.id,
@@ -1673,7 +1720,9 @@ googleAuthRouter.post('/photo-migration', async (req, res) => {
         orphanedList,
         unmigratedDbList,
         activeFolderId,
-        archiveFolderId
+        archiveFolderId,
+        archiveFolderName,
+        backupSpreadsheet
       });
     }
 
@@ -1703,7 +1752,7 @@ googleAuthRouter.post('/photo-migration', async (req, res) => {
       (actRes.data.values || []).forEach((r: any[]) => { extractEntry(r[0], 'Activity'); extractEntry(r[1], 'Activity'); });
       (histRes.data.values || []).forEach((r: any[]) => { extractEntry(r[1], 'ItemReviewHistory'); extractEntry(r[0], 'ItemReviewHistory'); });
 
-      // 2. Query ALL files in Drive active folder that are NOT owned by depotel@vgd4.my.id
+      // 2. Query ALL files in Drive active folder that are NOT owned by ops.depotel@gmail.com
       const nonDepotelFiles: Array<{
         id: string;
         name?: string;
@@ -1717,7 +1766,7 @@ googleAuthRouter.post('/photo-migration', async (req, res) => {
       try {
         do {
           const listRes: any = await serviceDrive.files.list({
-            q: `'${activeFolderId}' in parents and not 'depotel@vgd4.my.id' in owners and mimeType != 'application/vnd.google-apps.folder' and mimeType != 'application/vnd.google-apps.spreadsheet' and trashed = false`,
+            q: `'${activeFolderId}' in parents and not '${targetOwnerEmail}' in owners and mimeType != 'application/vnd.google-apps.folder' and mimeType != 'application/vnd.google-apps.spreadsheet' and trashed = false`,
             fields: 'nextPageToken, files(id, name, owners, webViewLink, createdTime, size)',
             pageSize: 1000,
             pageToken,
@@ -1729,7 +1778,7 @@ googleAuthRouter.post('/photo-migration', async (req, res) => {
           pageToken = listRes.data.nextPageToken;
         } while (pageToken);
       } catch (listErr) {
-        console.warn('Could not list non-depotel files in active folder:', listErr);
+        console.warn('Could not list non-owner files in active folder:', listErr);
       }
 
       const nonDepotelSet = new Set(nonDepotelFiles.map(f => f.id));
@@ -1773,9 +1822,14 @@ googleAuthRouter.post('/photo-migration', async (req, res) => {
           };
         });
 
+      const { archiveFolderName, backupSpreadsheet } = await resolveBackupTargetInfo();
+
       return res.json({
         success: true,
         isFullAudit: true,
+        archiveFolderId,
+        archiveFolderName,
+        backupSpreadsheet,
         database: {
           totalCells: sheetFileEntries.length,
           totalUniqueFiles,
@@ -1902,7 +1956,7 @@ googleAuthRouter.post('/photo-migration', async (req, res) => {
         movedResults.push({ oldFileId, newFileId, moved });
       }
 
-      // Execute atomic batch update on Google Sheets
+      // Execute atomic batch update on Google Sheets (Master)
       if (sheetUpdateRequests.length > 0) {
         await sheets.spreadsheets.values.batchUpdate({
           spreadsheetId,
@@ -1913,9 +1967,75 @@ googleAuthRouter.post('/photo-migration', async (req, res) => {
         });
       }
 
+      // Also sync matching link updates to the Google Sheet Cadangan mirror (same sheet as Backup Data Cadangan)
+      let backupUpdatedCells = 0;
+      const { backupSpreadsheet } = await resolveBackupTargetInfo();
+      if (backupSpreadsheet?.id && backupSpreadsheet.id !== spreadsheetId) {
+        try {
+          const [bPengajuan, bLaporan, bAct, bHist] = await fetchFourAuditRanges(backupSpreadsheet.id);
+          const backupUpdateRequests: any[] = [];
+          for (const item of mappings) {
+            const { oldFileId, newFileId, newWebViewLink } = item;
+            if (!oldFileId || !newFileId) continue;
+
+            (bPengajuan.data.values || []).forEach((row: any[], idx: number) => {
+              const rowIdx = idx + 2;
+              if (row[0]?.includes(oldFileId) || row[1]?.trim() === oldFileId) {
+                backupUpdateRequests.push({
+                  range: `Pengajuan!N${rowIdx}:O${rowIdx}`,
+                  values: [[newWebViewLink, newFileId]]
+                });
+              }
+            });
+            (bLaporan.data.values || []).forEach((row: any[], idx: number) => {
+              const rowIdx = idx + 2;
+              if (row[0]?.includes(oldFileId) || row[1]?.trim() === oldFileId) {
+                backupUpdateRequests.push({
+                  range: `Laporan!F${rowIdx}:G${rowIdx}`,
+                  values: [[newWebViewLink, newFileId]]
+                });
+              }
+            });
+            (bAct.data.values || []).forEach((row: any[], idx: number) => {
+              const rowIdx = idx + 2;
+              if (row[0]?.includes(oldFileId) || row[1]?.trim() === oldFileId) {
+                backupUpdateRequests.push({
+                  range: `Activity!J${rowIdx}:K${rowIdx}`,
+                  values: [[newWebViewLink, newFileId]]
+                });
+              }
+            });
+            (bHist.data.values || []).forEach((row: any[], idx: number) => {
+              const rowIdx = idx + 2;
+              if (row[1]?.includes(oldFileId) || row[0]?.trim() === oldFileId) {
+                backupUpdateRequests.push({
+                  range: `ItemReviewHistory!N${rowIdx}:O${rowIdx}`,
+                  values: [[newFileId, newWebViewLink]]
+                });
+              }
+            });
+          }
+
+          if (backupUpdateRequests.length > 0) {
+            await sheets.spreadsheets.values.batchUpdate({
+              spreadsheetId: backupSpreadsheet.id,
+              requestBody: {
+                valueInputOption: 'USER_ENTERED',
+                data: backupUpdateRequests
+              }
+            });
+            backupUpdatedCells = backupUpdateRequests.length;
+          }
+        } catch (backupSyncErr: any) {
+          console.warn('[photo-migration] Could not sync link updates to backup mirror sheet:', backupSyncErr?.message || backupSyncErr);
+        }
+      }
+
       return res.json({
         success: true,
         updatedCells: sheetUpdateRequests.length,
+        backupUpdatedCells,
+        backupSpreadsheet,
         movedFiles: movedResults.filter(r => r.moved).length,
         results: movedResults
       });
@@ -1925,7 +2045,7 @@ googleAuthRouter.post('/photo-migration', async (req, res) => {
       const itemsToMove: string[] = (fileIds || []).slice(0, 50);
       let movedCount = 0;
 
-      // Prioritize userToken (depotel@vgd4.my.id, the activeFolderId owner) for authority to move/remove children
+      // Prioritize userToken (ops.depotel@gmail.com, the activeFolderId owner) for authority to move/remove children
       let driveClient = serviceDrive;
       if (userToken && userToken !== 'mock_demo_token') {
         const userAuth = new OAuth2Client();
@@ -1935,7 +2055,7 @@ googleAuthRouter.post('/photo-migration', async (req, res) => {
 
       for (const fId of itemsToMove) {
         let moved = false;
-        // Attempt 1: Move from activeFolderId to archiveFolderId
+        // Attempt 1: Move from activeFolderId to archiveFolderId (Backup Data Cadangan Drive folder)
         try {
           await driveClient.files.update({
             fileId: fId,
@@ -1947,7 +2067,7 @@ googleAuthRouter.post('/photo-migration', async (req, res) => {
           moved = true;
         } catch (mErr: any) {
           // Attempt 2: If addParents to archiveFolder fails (cross-domain restrictions on external files),
-          // remove the file from activeFolderId directly since depotel@vgd4.my.id owns activeFolderId
+          // remove the file from activeFolderId directly since ops.depotel@gmail.com owns activeFolderId
           try {
             await driveClient.files.update({
               fileId: fId,
@@ -1981,5 +2101,411 @@ googleAuthRouter.post('/photo-migration', async (req, res) => {
     });
   }
 });
+
+// =========================================================================
+// TEMPORARY: TWO-STAGE CONSUMER GMAIL OWNERSHIP TRANSFER
+// Stage 1 (Server OAuth - ops.depotel@gmail.com): propose pendingOwner
+// Stage 2 (Browser GIS - tjatur.sadono@gmail.com): accept transferOwnership
+// Zero file duplication, zero File ID changes, zero broken Sheet links.
+// =========================================================================
+
+const TRANSFER_EMAIL_REGEX = /^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$/;
+
+function isValidTransferEmail(email: string): boolean {
+  return TRANSFER_EMAIL_REGEX.test(email) && email.length <= 254;
+}
+
+function isDriveRateLimitErr(err: any): boolean {
+  const status = Number(err?.status || err?.code || err?.response?.status || 0);
+  if (status === 429) return true;
+  const msg = String(err?.message || '');
+  const reason = String(err?.response?.data?.error?.errors?.[0]?.reason || '');
+  return (
+    status === 403 &&
+    /rateLimitExceeded|userRateLimitExceeded|sharingRateLimitExceeded|quotaExceeded/i.test(
+      `${reason} ${msg}`
+    )
+  );
+}
+
+async function getLiveServerDriveAccountEmail(): Promise<{
+  email: string | null;
+  authMode: string;
+}> {
+  const tokenResult = await getServerAccessToken();
+  const authMode = String(tokenResult?.type || 'none');
+  if (!tokenResult?.token) {
+    return { email: null, authMode };
+  }
+  try {
+    const driveRes = await fetch('https://www.googleapis.com/drive/v3/about?fields=user', {
+      headers: { Authorization: `Bearer ${tokenResult.token}` },
+      signal: AbortSignal.timeout(8000)
+    });
+    if (!driveRes.ok) {
+      return { email: null, authMode };
+    }
+    const driveData = await driveRes.json();
+    const email = String(driveData?.user?.emailAddress || '').trim().toLowerCase();
+    return { email: email || null, authMode };
+  } catch {
+    return { email: null, authMode };
+  }
+}
+
+googleAuthRouter.post(
+  '/transfer-ownership/scan',
+  requireFirebaseAuth,
+  requireRole(Role.ADMINISTRATOR),
+  async (req, res) => {
+    try {
+      const folderId = String(req.body?.folderId || DEFAULT_TRANSFER_OWNERSHIP_FOLDER_ID).trim();
+      const sourceOwnerEmail = String(req.body?.sourceOwnerEmail || 'ops.depotel@gmail.com')
+        .trim()
+        .toLowerCase();
+      const targetOwnerEmail = String(req.body?.targetOwnerEmail || 'tjatur.sadono@gmail.com')
+        .trim()
+        .toLowerCase();
+      const includeSpreadsheets = req.body?.includeSpreadsheets !== false;
+
+      if (!isValidGoogleDriveId(folderId)) {
+        return res.status(400).json({
+          success: false,
+          error: 'Folder ID Google Drive tidak valid.'
+        });
+      }
+      if (!isValidTransferEmail(sourceOwnerEmail) || !isValidTransferEmail(targetOwnerEmail)) {
+        return res.status(400).json({
+          success: false,
+          error: 'Format email pemilik asal atau tujuan tidak valid.'
+        });
+      }
+      if (sourceOwnerEmail === targetOwnerEmail) {
+        return res.status(400).json({
+          success: false,
+          error: 'Email pemilik asal dan tujuan tidak boleh sama.'
+        });
+      }
+
+      const authObj = await getServerGoogleAuth();
+      if (!authObj?.auth) {
+        return res.status(503).json({
+          success: false,
+          error: 'Kredensial Google server belum terkonfigurasi.'
+        });
+      }
+
+      const [{ email: activeAccountEmail, authMode }, drive] = await Promise.all([
+        getLiveServerDriveAccountEmail(),
+        Promise.resolve(createLightDriveClient(authObj.auth))
+      ]);
+
+      let folderName = folderId;
+      try {
+        const meta = await drive.files.get({
+          fileId: folderId,
+          fields: 'id, name, mimeType',
+          supportsAllDrives: true
+        });
+        if (meta.data?.name) {
+          folderName = String(meta.data.name);
+        }
+      } catch (metaErr: any) {
+        const status = Number(metaErr?.status || metaErr?.code || 0);
+        if (status === 404 || status === 403) {
+          return res.status(400).json({
+            success: false,
+            error: `Folder Google Drive tidak dapat diakses (${folderId}). Pastikan akun ${activeAccountEmail || 'server'} memiliki akses ke folder tersebut.`
+          });
+        }
+        throw metaErr;
+      }
+
+      const sourceFiles: Array<{ id: string; name: string; mimeType: string; size?: string }> = [];
+      const targetFilesSample: Array<{ id: string; name: string; mimeType: string; size?: string }> = [];
+      const otherOwnerSample: Array<{ id: string; name: string; mimeType: string; size?: string; ownerEmail: string }> = [];
+
+      let total = 0;
+      let alreadyOwnedByTarget = 0;
+      let otherOwner = 0;
+      let pageToken: string | undefined;
+
+      do {
+        const listRes = await drive.files.list({
+          q: `'${folderId}' in parents and mimeType != 'application/vnd.google-apps.folder' and trashed = false`,
+          fields: 'nextPageToken, files(id, name, mimeType, size, owners(emailAddress))',
+          pageSize: 1000,
+          pageToken,
+          supportsAllDrives: true,
+          includeItemsFromAllDrives: true
+        });
+
+        const files: any[] = Array.isArray(listRes.data?.files) ? listRes.data.files : [];
+        for (const f of files) {
+          if (!f?.id) continue;
+          const mimeType = String(f.mimeType || 'application/octet-stream');
+          if (!includeSpreadsheets && mimeType === 'application/vnd.google-apps.spreadsheet') {
+            continue;
+          }
+
+          total++;
+          const owners: any[] = Array.isArray(f.owners) ? f.owners : [];
+          const ownerEmails = owners
+            .map((o) => String(o?.emailAddress || '').trim().toLowerCase())
+            .filter(Boolean);
+
+          const item = {
+            id: String(f.id),
+            name: String(f.name || f.id),
+            mimeType,
+            size: f.size ? String(f.size) : undefined
+          };
+
+          if (ownerEmails.includes(targetOwnerEmail)) {
+            alreadyOwnedByTarget++;
+            if (targetFilesSample.length < 30) {
+              targetFilesSample.push(item);
+            }
+          } else if (ownerEmails.includes(sourceOwnerEmail)) {
+            sourceFiles.push(item);
+          } else {
+            otherOwner++;
+            if (otherOwnerSample.length < 30) {
+              otherOwnerSample.push({
+                ...item,
+                ownerEmail: ownerEmails[0] || 'tidak diketahui'
+              });
+            }
+          }
+        }
+
+        pageToken = listRes.data?.nextPageToken || undefined;
+      } while (pageToken);
+
+      return res.json({
+        success: true,
+        folderId,
+        folderName,
+        activeAccountEmail,
+        activeAuthMode: authMode,
+        sourceOwnerEmail,
+        targetOwnerEmail,
+        counts: {
+          total,
+          ownedBySource: sourceFiles.length,
+          alreadyOwnedByTarget,
+          otherOwner
+        },
+        sourceFiles,
+        targetFilesSample,
+        otherOwnerSample
+      });
+    } catch (err: any) {
+      console.error('Error in /api/google/transfer-ownership/scan:', err);
+      return res.status(500).json({
+        success: false,
+        error: err?.message || 'Gagal memindai folder Google Drive untuk transfer kepemilikan.'
+      });
+    }
+  }
+);
+
+googleAuthRouter.post(
+  '/transfer-ownership/propose-batch',
+  requireFirebaseAuth,
+  requireRole(Role.ADMINISTRATOR),
+  async (req, res) => {
+    try {
+      const rawFileIds: unknown = req.body?.fileIds;
+      const sourceOwnerEmail = String(req.body?.sourceOwnerEmail || 'ops.depotel@gmail.com')
+        .trim()
+        .toLowerCase();
+      const targetOwnerEmail = String(req.body?.targetOwnerEmail || 'tjatur.sadono@gmail.com')
+        .trim()
+        .toLowerCase();
+
+      if (!isValidTransferEmail(sourceOwnerEmail) || !isValidTransferEmail(targetOwnerEmail)) {
+        return res.status(400).json({
+          success: false,
+          error: 'Format email pemilik asal atau tujuan tidak valid.'
+        });
+      }
+      if (sourceOwnerEmail === targetOwnerEmail) {
+        return res.status(400).json({
+          success: false,
+          error: 'Email pemilik asal dan tujuan tidak boleh sama.'
+        });
+      }
+
+      const uniqueValidIds = Array.from(
+        new Set(
+          (Array.isArray(rawFileIds) ? rawFileIds : [])
+            .map((id) => String(id || '').trim())
+            .filter((id) => isValidGoogleDriveId(id))
+        )
+      ).slice(0, 25);
+
+      if (uniqueValidIds.length === 0) {
+        return res.status(400).json({
+          success: false,
+          error: 'Tidak ada File ID valid yang dikirim untuk diajukan transfer.'
+        });
+      }
+
+      const authObj = await getServerGoogleAuth();
+      if (!authObj?.auth) {
+        return res.status(503).json({
+          success: false,
+          error: 'Kredensial Google server belum terkonfigurasi.'
+        });
+      }
+
+      const { email: activeAccountEmail } = await getLiveServerDriveAccountEmail();
+      if (!activeAccountEmail || activeAccountEmail !== sourceOwnerEmail) {
+        return res.status(400).json({
+          success: false,
+          error: `Akun Google server saat ini (${activeAccountEmail || 'tidak terdeteksi'}) bukan ${sourceOwnerEmail}. Pastikan konfigurasi OAuth server sudah terhubung ke ${sourceOwnerEmail} (cek /api/google/status).`
+        });
+      }
+
+      const drive = createLightDriveClient(authObj.auth);
+
+      type ProposeStatus =
+        | 'PROPOSED'
+        | 'ALREADY_PENDING'
+        | 'ALREADY_OWNER'
+        | 'SKIPPED_NOT_OWNER'
+        | 'RATE_LIMITED'
+        | 'FAILED';
+
+      const results: Array<{ fileId: string; status: ProposeStatus; message?: string }> = [];
+      let proposed = 0;
+      let alreadyPending = 0;
+      let alreadyOwner = 0;
+      let skipped = 0;
+      let failed = 0;
+      let rateLimited = false;
+      let cursor = 0;
+
+      const workerCount = Math.min(3, uniqueValidIds.length);
+      const workers = Array.from({ length: workerCount }, async () => {
+        while (cursor < uniqueValidIds.length && !rateLimited) {
+          const idx = cursor++;
+          const fileId = uniqueValidIds[idx];
+
+          try {
+            const listRes = await drive.permissions.list({
+              fileId,
+              supportsAllDrives: true,
+              fields: 'permissions(id,emailAddress,role,pendingOwner)'
+            });
+
+            const perms: any[] = Array.isArray(listRes.data?.permissions)
+              ? listRes.data.permissions
+              : [];
+
+            const targetPerm = perms.find(
+              (p) => String(p?.emailAddress || '').trim().toLowerCase() === targetOwnerEmail
+            );
+
+            if (targetPerm && String(targetPerm.role || '').toLowerCase() === 'owner') {
+              alreadyOwner++;
+              results.push({ fileId, status: 'ALREADY_OWNER' });
+              continue;
+            }
+
+            if (targetPerm && targetPerm.pendingOwner === true) {
+              alreadyPending++;
+              results.push({ fileId, status: 'ALREADY_PENDING' });
+              continue;
+            }
+
+            if (targetPerm?.id) {
+              await drive.permissions.update({
+                fileId,
+                permissionId: String(targetPerm.id),
+                supportsAllDrives: true,
+                fields: 'id,role,pendingOwner',
+                requestBody: {
+                  role: 'writer',
+                  pendingOwner: true
+                }
+              });
+            } else {
+              await drive.permissions.create({
+                fileId,
+                supportsAllDrives: true,
+                sendNotificationEmail: false,
+                fields: 'id,role,pendingOwner',
+                requestBody: {
+                  role: 'writer',
+                  type: 'user',
+                  emailAddress: targetOwnerEmail,
+                  pendingOwner: true
+                }
+              });
+            }
+
+            proposed++;
+            results.push({ fileId, status: 'PROPOSED' });
+          } catch (err: any) {
+            if (isDriveRateLimitErr(err)) {
+              rateLimited = true;
+              results.push({
+                fileId,
+                status: 'RATE_LIMITED',
+                message: 'Batas kecepatan Google Drive tercapai sementara.'
+              });
+              continue;
+            }
+
+            const status = Number(err?.status || err?.code || err?.response?.status || 0);
+            const msg = String(err?.message || 'Gagal mengajukan transfer.');
+
+            if (
+              (status === 403 || status === 404) &&
+              /owner|insufficient|permission|not found|cannot transfer|consent/i.test(msg)
+            ) {
+              skipped++;
+              results.push({
+                fileId,
+                status: 'SKIPPED_NOT_OWNER',
+                message: msg.slice(0, 160)
+              });
+            } else {
+              failed++;
+              results.push({
+                fileId,
+                status: 'FAILED',
+                message: msg.slice(0, 160)
+              });
+            }
+          }
+        }
+      });
+
+      await Promise.all(workers);
+
+      return res.json({
+        success: true,
+        activeAccountEmail,
+        processed: results.length,
+        proposed,
+        alreadyPending,
+        alreadyOwner,
+        skipped,
+        failed,
+        rateLimited,
+        results
+      });
+    } catch (err: any) {
+      console.error('Error in /api/google/transfer-ownership/propose-batch:', err);
+      return res.status(500).json({
+        success: false,
+        error: err?.message || 'Gagal memproses batch pengajuan transfer kepemilikan.'
+      });
+    }
+  }
+);
 
 

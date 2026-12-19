@@ -59,8 +59,8 @@ export interface ServerAppConfig {
 }
 
 const DEFAULT_CONFIG: ServerAppConfig = {
-  spreadsheetId: '1H39tuO0E_WLJUtl6ebzH4w3kd76XZa9rMLadwDuxwQs',
-  driveFolderId: '1RZHDhcGEdrEu1S1OJh24Za1qkxfU-1kE',
+  spreadsheetId: '188ZcPoYJL3nzKMonb5e7VS9rFNe1baN5_d_WHk63O3M',
+  driveFolderId: '1axGyHaV09gwEEbKan5b_0FAu8J4TJT-l',
   updatedAt: new Date().toISOString(),
   updatedBy: 'SYSTEM_DEFAULT'
 };

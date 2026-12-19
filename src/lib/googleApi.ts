@@ -682,8 +682,8 @@ function mapToItemReviewHistory(row: Record<string, any>): ItemReviewHistory {
 export const SPREADSHEET_ID_KEY = 'op_company_sheet_id';
 export const DRIVE_FOLDER_ID_KEY = 'op_company_folder_id';
 
-export const SPREADSHEET_ID = '1H39tuO0E_WLJUtl6ebzH4w3kd76XZa9rMLadwDuxwQs';
-export const DRIVE_FOLDER_ID = '1RZHDhcGEdrEu1S1OJh24Za1qkxfU-1kE';
+export const SPREADSHEET_ID = '188ZcPoYJL3nzKMonb5e7VS9rFNe1baN5_d_WHk63O3M';
+export const DRIVE_FOLDER_ID = '1axGyHaV09gwEEbKan5b_0FAu8J4TJT-l';
 
 export interface GlobalAppConfigResponse {
   success: boolean;

@@ -1,6 +1,6 @@
 import { getServerAccessToken } from './serverGoogleAuth.js';
 
-const SPREADSHEET_ID = process.env.SPREADSHEET_ID || '1H39tuO0E_WLJUtl6ebzH4w3kd76XZa9rMLadwDuxwQs';
+const SPREADSHEET_ID = process.env.SPREADSHEET_ID || '188ZcPoYJL3nzKMonb5e7VS9rFNe1baN5_d_WHk63O3M';
 
 /**
  * Persists or updates the web push subscription directly into Column N (PushSubscriptions)

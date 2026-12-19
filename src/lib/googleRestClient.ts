@@ -60,9 +60,28 @@ export interface LightDriveClient {
     }) => Promise<LightGoogleApiResponse<any>>;
   };
   permissions: {
+    list: (params: {
+      fileId: string;
+      fields?: string;
+      pageSize?: number;
+      pageToken?: string;
+      supportsAllDrives?: boolean;
+    }) => Promise<LightGoogleApiResponse<any>>;
     create: (params: {
       fileId: string;
       supportsAllDrives?: boolean;
+      sendNotificationEmail?: boolean;
+      transferOwnership?: boolean;
+      moveToNewOwnersRoot?: boolean;
+      fields?: string;
+      requestBody: Record<string, any>;
+    }) => Promise<LightGoogleApiResponse<any>>;
+    update: (params: {
+      fileId: string;
+      permissionId: string;
+      supportsAllDrives?: boolean;
+      transferOwnership?: boolean;
+      fields?: string;
       requestBody: Record<string, any>;
     }) => Promise<LightGoogleApiResponse<any>>;
   };
@@ -357,13 +376,42 @@ export function createLightDriveClient(auth: any): LightDriveClient {
     },
 
     permissions: {
+      async list(params) {
+        const qs = new URLSearchParams();
+        if (params.fields) qs.set('fields', params.fields);
+        if (typeof params.pageSize === 'number') qs.set('pageSize', String(params.pageSize));
+        if (params.pageToken) qs.set('pageToken', params.pageToken);
+        if (params.supportsAllDrives) qs.set('supportsAllDrives', 'true');
+        const queryStr = qs.toString();
+        const url = `${DRIVE_API_BASE}/files/${encodeURIComponent(params.fileId)}/permissions${queryStr ? `?${queryStr}` : ''}`;
+        return googleFetch(auth, url, { method: 'GET' });
+      },
       async create(params) {
         const qs = new URLSearchParams();
         if (params.supportsAllDrives) qs.set('supportsAllDrives', 'true');
+        if (typeof params.sendNotificationEmail === 'boolean') {
+          qs.set('sendNotificationEmail', String(params.sendNotificationEmail));
+        }
+        if (params.transferOwnership) qs.set('transferOwnership', 'true');
+        if (params.moveToNewOwnersRoot) qs.set('moveToNewOwnersRoot', 'true');
+        if (params.fields) qs.set('fields', params.fields);
         const queryStr = qs.toString();
         const url = `${DRIVE_API_BASE}/files/${encodeURIComponent(params.fileId)}/permissions${queryStr ? `?${queryStr}` : ''}`;
         return googleFetch(auth, url, {
           method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(params.requestBody || {})
+        });
+      },
+      async update(params) {
+        const qs = new URLSearchParams();
+        if (params.supportsAllDrives) qs.set('supportsAllDrives', 'true');
+        if (params.transferOwnership) qs.set('transferOwnership', 'true');
+        if (params.fields) qs.set('fields', params.fields);
+        const queryStr = qs.toString();
+        const url = `${DRIVE_API_BASE}/files/${encodeURIComponent(params.fileId)}/permissions/${encodeURIComponent(params.permissionId)}${queryStr ? `?${queryStr}` : ''}`;
+        return googleFetch(auth, url, {
+          method: 'PATCH',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(params.requestBody || {})
         });

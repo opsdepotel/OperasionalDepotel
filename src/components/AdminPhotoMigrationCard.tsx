@@ -41,6 +41,7 @@ import {
   UnmigratedDbPhotoItem,
   MASTER_DRIVE_FOLDER_ID,
   MASTER_ARCHIVE_FOLDER_NAME,
+  BACKUP_TARGET_FOLDER_ID,
   verifyTokenAccountEmail
 } from '../lib/photoMigration';
 import { googleSignIn } from '../lib/firebase';
@@ -55,14 +56,14 @@ const STORAGE_KEY_MIGRATION_PROGRESS = 'op_app_photo_migration_progress_v2';
 
 export const AdminPhotoMigrationCard: React.FC<AdminPhotoMigrationCardProps> = ({
   token,
-  adminEmail = 'depotel@vgd4.my.id'
+  adminEmail = 'ops.depotel@gmail.com'
 }) => {
   const [isModalOpen, setIsModalOpen] = useState(false);
   useBackHandler(isModalOpen, () => {
     if (!isRunning && !isArchivingOrphans) setIsModalOpen(false);
   }, 'adminPhotoMigrationModal');
 
-  // Archive folder state (owned by depotel@vgd4.my.id)
+  // Shared Backup Data Cadangan folder state (1RZHDhcGEdrEu1S1OJh24Za1qkxfU-1kE)
   const [depotelArchiveFolder, setDepotelArchiveFolder] = useState<{ id: string; name: string; webViewLink: string } | null>(null);
 
   // Scan state
@@ -70,7 +71,7 @@ export const AdminPhotoMigrationCard: React.FC<AdminPhotoMigrationCardProps> = (
   const [scanResult, setScanResult] = useState<MigrationScanResult | null>(null);
   const [scanError, setScanError] = useState<string | null>(null);
 
-  // Ensure archive folder under depotel@vgd4.my.id when token is available
+  // Resolve shared Backup Data Cadangan folder metadata when token is available
   useEffect(() => {
     if (token && token !== 'mock_demo_token') {
       ensureDepotelArchiveFolder(token)
@@ -78,7 +79,7 @@ export const AdminPhotoMigrationCard: React.FC<AdminPhotoMigrationCardProps> = (
           setDepotelArchiveFolder(folder);
         })
         .catch((err) => {
-          console.warn('Could not auto-ensure depotel archive folder:', err);
+          console.warn('Could not load backup folder metadata:', err);
         });
     }
   }, [token]);
@@ -136,7 +137,7 @@ export const AdminPhotoMigrationCard: React.FC<AdminPhotoMigrationCardProps> = (
       setTokenAccountEmail(null);
       return;
     }
-    const info = await verifyTokenAccountEmail(candidate, 'depotel@vgd4.my.id');
+    const info = await verifyTokenAccountEmail(candidate, 'ops.depotel@gmail.com');
     if (info) {
       setTokenAccountEmail(info.email);
       setIsTokenDepotel(info.isDepotel);
@@ -181,7 +182,7 @@ export const AdminPhotoMigrationCard: React.FC<AdminPhotoMigrationCardProps> = (
     addLog('Memverifikasi access token manual...', 'info');
     try {
       const cleanTok = manualTokenVal.trim();
-      const info = await verifyTokenAccountEmail(cleanTok, 'depotel@vgd4.my.id');
+      const info = await verifyTokenAccountEmail(cleanTok, 'ops.depotel@gmail.com');
       if (info) {
         activeTokenRef.current = cleanTok;
         setTokenAccountEmail(info.email);
@@ -199,7 +200,7 @@ export const AdminPhotoMigrationCard: React.FC<AdminPhotoMigrationCardProps> = (
           addLog(`Token valid! Akun sah terverifikasi: ${info.email}. Siap menduplikasi foto.`, 'success');
           setShowManualTokenInput(false);
         } else {
-          addLog(`Peringatan: Token terhubung ke '${info.email}', bukan 'depotel@vgd4.my.id'.`, 'warn');
+          addLog(`Peringatan: Token terhubung ke '${info.email}', bukan 'ops.depotel@gmail.com'.`, 'warn');
         }
       } else {
         addLog('Token tidak valid atau tidak memiliki izin Google Drive/Sheets.', 'error');
@@ -219,7 +220,7 @@ export const AdminPhotoMigrationCard: React.FC<AdminPhotoMigrationCardProps> = (
       // Step A: In AI Studio & browser SPAs, use client-side GIS token client directly.
       // GIS does NOT use a backend client secret, completely avoiding invalid_client errors.
       try {
-        const gisRes = await requestGoogleAccessTokenClientSide('depotel@vgd4.my.id');
+        const gisRes = await requestGoogleAccessTokenClientSide('ops.depotel@gmail.com');
         res = {
           accessToken: gisRes.accessToken,
           user: gisRes.user
@@ -237,12 +238,12 @@ export const AdminPhotoMigrationCard: React.FC<AdminPhotoMigrationCardProps> = (
         activeTokenRef.current = res.accessToken;
         const email = String(res.user?.email || '').trim().toLowerCase();
         setTokenAccountEmail(email);
-        const isDep = email === 'depotel@vgd4.my.id';
+        const isDep = email === 'ops.depotel@gmail.com';
         setIsTokenDepotel(isDep);
         if (isDep) {
           addLog(`Berhasil terhubung ke akun sah: ${email}! Siap menduplikasi foto.`, 'success');
         } else {
-          addLog(`Peringatan: Akun yang dipilih (${email}) bukan 'depotel@vgd4.my.id'.`, 'warn');
+          addLog(`Peringatan: Akun yang dipilih (${email}) bukan 'ops.depotel@gmail.com'.`, 'warn');
         }
       }
     } catch (err: any) {
@@ -422,7 +423,7 @@ export const AdminPhotoMigrationCard: React.FC<AdminPhotoMigrationCardProps> = (
       : orphanedQueue.map((id) => ({
           id,
           name: `foto_${id}.jpg`,
-          ownerEmail: 'Bukan depotel@vgd4.my.id',
+          ownerEmail: 'Bukan ops.depotel@gmail.com',
           webViewLink: `https://drive.google.com/file/d/${id}/view`
         }));
 
@@ -434,7 +435,7 @@ export const AdminPhotoMigrationCard: React.FC<AdminPhotoMigrationCardProps> = (
       : remainingDbQueue.map((id) => ({
           id,
           name: `foto_${id}.jpg`,
-          ownerEmail: 'Bukan depotel@vgd4.my.id',
+          ownerEmail: 'Bukan ops.depotel@gmail.com',
           webViewLink: `https://drive.google.com/file/d/${id}/view`,
           sheets: ['Database']
         }));
@@ -543,13 +544,13 @@ export const AdminPhotoMigrationCard: React.FC<AdminPhotoMigrationCardProps> = (
 
       addLog(`Pemindaian kepemilikan Google Drive & Sheets selesai:`, 'success');
       addLog(`• Total foto terdaftar di database: ${res.totalDbFiles.toLocaleString()} file`, 'info');
-      addLog(`• Foto sudah berpemilik depotel@vgd4.my.id: ${alreadyDone.toLocaleString()} file (${Math.round((alreadyDone / (res.totalDbFiles || 1)) * 100)}%)`, 'success');
+      addLog(`• Foto sudah berpemilik ops.depotel@gmail.com: ${alreadyDone.toLocaleString()} file (${Math.round((alreadyDone / (res.totalDbFiles || 1)) * 100)}%)`, 'success');
       if (res.dbFileIds.length > 0) {
-        addLog(`• Foto di database belum milik depotel (antrean duplikasi): ${res.dbFileIds.length.toLocaleString()} file`, 'warn');
+        addLog(`• Foto di database belum milik ops.depotel@gmail.com (antrean duplikasi): ${res.dbFileIds.length.toLocaleString()} file`, 'warn');
       } else {
-        addLog(`• Seluruh link foto di database (100%) sudah sah milik depotel@vgd4.my.id!`, 'success');
+        addLog(`• Seluruh link foto di database (100%) sudah sah milik ops.depotel@gmail.com!`, 'success');
       }
-      addLog(`• Foto yatim lama di Drive (bukan milik depotel & siap backup): ${(res.orphanedFileIds || []).length.toLocaleString()} file`, 'warn');
+      addLog(`• Foto yatim lama di Drive (bukan milik ops.depotel@gmail.com & siap backup): ${(res.orphanedFileIds || []).length.toLocaleString()} file`, 'warn');
 
       saveProgress(
         res.totalDbFiles,
@@ -579,11 +580,11 @@ export const AdminPhotoMigrationCard: React.FC<AdminPhotoMigrationCardProps> = (
       setAuditResult(res);
       syncCountersFromAudit(res);
       const db = res.database;
-      addLog(`Hasil Verifikasi Total Database: ${db.percentage}% file unik (${db.verifiedFilesCount.toLocaleString()} dari ${db.totalUniqueFiles.toLocaleString()}) sudah sah merujuk ke file kepemilikan depotel@vgd4.my.id!`, 'success');
+      addLog(`Hasil Verifikasi Total Database: ${db.percentage}% file unik (${db.verifiedFilesCount.toLocaleString()} dari ${db.totalUniqueFiles.toLocaleString()}) sudah sah merujuk ke file kepemilikan ops.depotel@gmail.com!`, 'success');
       if (db.unmigratedFilesCount > 0) {
         addLog(`• Sisa belum beralih: ${db.unmigratedFilesCount} file unik (${db.sheetBreakdown.Pengajuan.unmigrated} di Pengajuan, ${db.sheetBreakdown.Laporan.unmigrated} di Laporan, ${db.sheetBreakdown.Activity.unmigrated} di Activity, ${db.sheetBreakdown.ItemReviewHistory.unmigrated} di Review).`, 'warn');
       } else {
-        addLog(`• SEMUA link di Google Sheets (100%) sudah terverifikasi merujuk ke file milik depotel@vgd4.my.id!`, 'success');
+        addLog(`• SEMUA link di Google Sheets (100%) sudah terverifikasi merujuk ke file milik ops.depotel@gmail.com!`, 'success');
       }
     } catch (err: any) {
       addLog(`Gagal verifikasi kepemilikan: ${err.message}`, 'error');
@@ -592,7 +593,7 @@ export const AdminPhotoMigrationCard: React.FC<AdminPhotoMigrationCardProps> = (
     }
   };
 
-  // 2. Client-Side Batch Migration (Guarantees depotel@vgd4.my.id Ownership)
+  // 2. Client-Side Batch Migration (Guarantees ops.depotel@gmail.com Ownership)
   const startMigration = async (overrideQueue?: string[]) => {
     if (!token || token === 'mock_demo_token') {
       addLog('Sesi token Google login tidak tersedia. Silakan muat ulang halaman.', 'error');
@@ -623,26 +624,26 @@ export const AdminPhotoMigrationCard: React.FC<AdminPhotoMigrationCardProps> = (
     setIsRunning(true);
     setIsPaused(false);
     shouldContinueRef.current = true;
-    addLog(`Memeriksa token & memulai duplikasi ${queueToRun.length} file (Akun: depotel@vgd4.my.id)...`, 'info');
+    addLog(`Memeriksa token & memulai duplikasi ${queueToRun.length} file (Akun: ops.depotel@gmail.com)...`, 'info');
 
-    // Validate that the active token is strictly verified as depotel@vgd4.my.id
+    // Validate that the active token is strictly verified as ops.depotel@gmail.com
     const currentToken = activeTokenRef.current || localStorage.getItem('g_user_oauth_token') || localStorage.getItem('g_access_token') || '';
     if (!currentToken) {
-      addLog('Token akses Google Drive tidak tersedia. Silakan klik Login Akun depotel@vgd4.my.id.', 'error');
+      addLog('Token akses Google Drive tidak tersedia. Silakan klik Login Akun ops.depotel@gmail.com.', 'error');
       setIsRunning(false);
       return;
     }
 
     addLog('Memvalidasi identitas akun Google...', 'info');
-    const tokenInfo = await verifyTokenAccountEmail(currentToken, 'depotel@vgd4.my.id');
+    const tokenInfo = await verifyTokenAccountEmail(currentToken, 'ops.depotel@gmail.com');
     if (!tokenInfo) {
-      addLog('Sesi token Google tidak valid atau kedaluwarsa. Silakan Login Akun depotel@vgd4.my.id.', 'error');
+      addLog('Sesi token Google tidak valid atau kedaluwarsa. Silakan Login Akun ops.depotel@gmail.com.', 'error');
       setIsRunning(false);
       return;
     }
 
     if (!tokenInfo.isDepotel) {
-      addLog(`PENCEGAHAN KEPEMILIKAN: Token saat ini terikat ke '${tokenInfo.email}', BUKAN 'depotel@vgd4.my.id'. Duplikasi ditolak agar file tidak dimiliki akun lain. Silakan klik tombol 'Hubungkan depotel@vgd4.my.id'.`, 'error');
+      addLog(`PENCEGAHAN KEPEMILIKAN: Token saat ini terikat ke '${tokenInfo.email}', BUKAN 'ops.depotel@gmail.com'. Duplikasi ditolak agar file tidak dimiliki akun lain. Silakan klik tombol 'Hubungkan ops.depotel@gmail.com'.`, 'error');
       setIsRunning(false);
       return;
     }
@@ -669,7 +670,7 @@ export const AdminPhotoMigrationCard: React.FC<AdminPhotoMigrationCardProps> = (
 
       const batchMappings: Array<{ oldFileId: string; newFileId: string; newWebViewLink: string; fileName: string }> = [];
 
-      // Step A: Duplicate directly in user's browser using depotel@vgd4.my.id token
+      // Step A: Duplicate directly in user's browser using ops.depotel@gmail.com token
       for (const fId of currentBatchIds) {
         if (!shouldContinueRef.current) break;
         try {
@@ -691,7 +692,7 @@ export const AdminPhotoMigrationCard: React.FC<AdminPhotoMigrationCardProps> = (
               fileName: copyResult.fileName
             });
             currentMigrated++;
-            addLog(`[OK] Foto disalin: ${copyResult.newFileId} (Owner: depotel@vgd4.my.id)`, 'success');
+            addLog(`[OK] Foto disalin: ${copyResult.newFileId} (Owner: ops.depotel@gmail.com)`, 'success');
           } else {
             currentFailed++;
             addLog(`[GAGAL COPY] File ${fId}: ${copyResult.error || 'Error'}`, 'warn');
@@ -702,11 +703,11 @@ export const AdminPhotoMigrationCard: React.FC<AdminPhotoMigrationCardProps> = (
         }
       }
 
-      // Step B: Atomically commit batch to Google Sheets & move old files to archive folder
+      // Step B: Atomically commit batch to Google Sheets (master + cadangan mirror) & move old files to Backup Data Cadangan folder
       if (batchMappings.length > 0) {
         try {
-          addLog(`Memperbarui tautan database Google Sheets & memindahkan foto lama ke backup...`, 'info');
-          const targetArchiveId = depotelArchiveFolder?.id || '1u3wyWZ9CgYwM2867-mLEBkEwLJ3z6oiY';
+          addLog(`Memperbarui tautan database Google Sheets (utama & cadangan) & memindahkan foto lama ke backup...`, 'info');
+          const targetArchiveId = depotelArchiveFolder?.id || BACKUP_TARGET_FOLDER_ID;
           const commitRes = await commitMigratedBatchToDatabase({
             batchMappings,
             archiveFolderId: targetArchiveId
@@ -714,7 +715,8 @@ export const AdminPhotoMigrationCard: React.FC<AdminPhotoMigrationCardProps> = (
 
           if (commitRes.success) {
             currentCells += commitRes.updatedCells || 0;
-            addLog(`Berhasil: ${commitRes.updatedCells} sel database diperbarui & ${commitRes.movedFiles} file lama dipindah ke backup.`, 'success');
+            const backupInfo = commitRes.backupUpdatedCells ? ` (+${commitRes.backupUpdatedCells} sel di Sheet Cadangan)` : '';
+            addLog(`Berhasil: ${commitRes.updatedCells} sel database diperbarui${backupInfo} & ${commitRes.movedFiles} file lama dipindah ke backup.`, 'success');
           } else {
             addLog(`Peringatan commit: ${commitRes.error || 'Terjadi kendala update database'}`, 'warn');
           }
@@ -752,7 +754,7 @@ export const AdminPhotoMigrationCard: React.FC<AdminPhotoMigrationCardProps> = (
 
     setIsRunning(false);
     if (currentQueue.length === 0) {
-      addLog('Selesai! Seluruh foto aktif di database berhasil diduplikasi menjadi milik depotel@vgd4.my.id.', 'success');
+      addLog('Selesai! Seluruh foto aktif di database berhasil diduplikasi menjadi milik ops.depotel@gmail.com.', 'success');
       // Auto-refresh verification audit & sync summary counters
       verifyOwnershipAudit()
         .then(res => {
@@ -799,7 +801,7 @@ export const AdminPhotoMigrationCard: React.FC<AdminPhotoMigrationCardProps> = (
           } catch {}
         }
         if (!targetArchiveId) {
-          targetArchiveId = '1u3wyWZ9CgYwM2867-mLEBkEwLJ3z6oiY';
+          targetArchiveId = BACKUP_TARGET_FOLDER_ID;
         }
 
         const res = await archiveOrphanedPhotos({
@@ -869,7 +871,9 @@ export const AdminPhotoMigrationCard: React.FC<AdminPhotoMigrationCardProps> = (
   };
 
   const progressPercent = totalDbFiles > 0 ? Math.min(100, Math.round((processedDbFiles / totalDbFiles) * 100)) : 0;
-  const isTargetAccount = (adminEmail || '').toLowerCase().includes('depotel@vgd4.my.id');
+  const isTargetAccount = (adminEmail || '').toLowerCase().includes('ops.depotel@gmail.com');
+
+  const resolvedBackupSheet = auditResult?.backupSpreadsheet || scanResult?.backupSpreadsheet || null;
 
   return (
     <>
@@ -887,7 +891,7 @@ export const AdminPhotoMigrationCard: React.FC<AdminPhotoMigrationCardProps> = (
                 </h3>
               </div>
               <p className="text-xs text-slate-500 mt-0.5">
-                Duplikasi foto ke <strong className="text-slate-800">depotel@vgd4.my.id</strong> (folder aktif), perbarui database, & arsipkan foto lama/yatim ke backup.
+                Duplikasi foto ke <strong className="text-slate-800">ops.depotel@gmail.com</strong> (folder aktif), perbarui database (utama & cadangan), & arsipkan foto lama/yatim ke Backup Data Cadangan.
               </p>
             </div>
           </div>
@@ -947,7 +951,7 @@ export const AdminPhotoMigrationCard: React.FC<AdminPhotoMigrationCardProps> = (
                     Panel Migrasi Kepemilikan Foto Google Drive
                   </h3>
                   <p className="text-[11px] text-slate-500">
-                    Eksekusi duplikasi langsung di browser (Owner: <strong>depotel@vgd4.my.id</strong>)
+                    Eksekusi duplikasi langsung di browser (Owner: <strong>ops.depotel@gmail.com</strong>)
                   </p>
                 </div>
               </div>
@@ -975,7 +979,7 @@ export const AdminPhotoMigrationCard: React.FC<AdminPhotoMigrationCardProps> = (
                     {MASTER_DRIVE_FOLDER_ID}
                   </p>
                   <p className="text-[10px] text-emerald-700">
-                    Foto hasil migrasi (Milik <strong>depotel@vgd4.my.id</strong>) tetap berada di folder aktif ini.
+                    Foto hasil migrasi (Milik <strong>ops.depotel@gmail.com</strong>) tetap berada di folder aktif ini.
                   </p>
                 </div>
 
@@ -983,28 +987,43 @@ export const AdminPhotoMigrationCard: React.FC<AdminPhotoMigrationCardProps> = (
                   <span className="text-[10px] font-bold text-amber-800 uppercase tracking-wider flex items-center justify-between gap-1.5">
                     <span className="flex items-center gap-1.5">
                       <FolderArchive className="w-3.5 h-3.5 text-amber-600" />
-                      <span>Folder Backup (Arsip):</span>
+                      <span>Google Drive Cadangan (Backup):</span>
                     </span>
                     <a
-                      href={depotelArchiveFolder?.webViewLink || `https://drive.google.com/drive/folders/${depotelArchiveFolder?.id || '1u3wyWZ9CgYwM2867-mLEBkEwLJ3z6oiY'}`}
+                      href={depotelArchiveFolder?.webViewLink || `https://drive.google.com/drive/folders/${depotelArchiveFolder?.id || BACKUP_TARGET_FOLDER_ID}`}
                       target="_blank"
                       rel="noopener noreferrer"
                       className="inline-flex items-center gap-1 text-[10px] font-bold text-amber-800 hover:text-amber-950 underline cursor-pointer"
-                      title="Buka langsung di Google Drive depotel@vgd4.my.id"
+                      title="Buka langsung Google Drive Cadangan"
                     >
                       <span>Buka Folder</span>
                       <ExternalLink className="w-3 h-3" />
                     </a>
                   </span>
-                  <p className="font-medium text-[11px] text-amber-950 truncate" title={MASTER_ARCHIVE_FOLDER_NAME}>
-                    {MASTER_ARCHIVE_FOLDER_NAME}
+                  <p className="font-mono text-[11px] font-semibold text-amber-950 truncate" title={depotelArchiveFolder?.name || MASTER_ARCHIVE_FOLDER_NAME}>
+                    {depotelArchiveFolder?.id || BACKUP_TARGET_FOLDER_ID}
                   </p>
-                  <p className="text-[10px] text-amber-700 flex items-center justify-between">
-                    <span>Menampung foto lama ops.depotel@gmail.com & foto yatim.</span>
-                    <span className="font-bold text-emerald-700 bg-emerald-100/80 px-1.5 py-0.5 rounded text-[9px]">
-                      Milik: depotel@vgd4.my.id
-                    </span>
-                  </p>
+                  <div className="text-[10px] text-amber-700 space-y-0.5">
+                    <p className="flex items-center justify-between gap-1">
+                      <span>Sama dengan Backup Data Cadangan.</span>
+                      <span className="font-bold text-emerald-700 bg-emerald-100/80 px-1.5 py-0.5 rounded text-[9px] shrink-0">
+                        ops.depotel@gmail.com
+                      </span>
+                    </p>
+                    {resolvedBackupSheet && (
+                      <p className="truncate">
+                        Sheet Cadangan:{' '}
+                        <a
+                          href={resolvedBackupSheet.webViewLink || `https://docs.google.com/spreadsheets/d/${resolvedBackupSheet.id}/edit`}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="font-semibold underline text-amber-900 hover:text-amber-950"
+                        >
+                          {resolvedBackupSheet.name}
+                        </a>
+                      </p>
+                    )}
+                  </div>
                 </div>
               </div>
 
@@ -1079,7 +1098,7 @@ export const AdminPhotoMigrationCard: React.FC<AdminPhotoMigrationCardProps> = (
                             {auditResult.database.percentage}%
                           </strong>
                           <span className="text-slate-700 font-semibold text-xs">
-                            milik depotel@vgd4.my.id
+                            milik ops.depotel@gmail.com
                           </span>
                         </div>
                         <p className="text-[10px] text-slate-600 leading-relaxed font-medium">
@@ -1213,7 +1232,7 @@ export const AdminPhotoMigrationCard: React.FC<AdminPhotoMigrationCardProps> = (
                                 ) : (
                                   <LogIn className="w-3.5 h-3.5" />
                                 )}
-                                <span>Hubungkan Sesi depotel@vgd4.my.id</span>
+                                <span>Hubungkan Sesi ops.depotel@gmail.com</span>
                               </button>
                             )}
 
@@ -1271,7 +1290,7 @@ export const AdminPhotoMigrationCard: React.FC<AdminPhotoMigrationCardProps> = (
                       <span>2. Migrasi Foto Aktif Database</span>
                     </h4>
                     <p className="text-[10px] text-slate-500">
-                      Disalin langsung dari browser Anda agar Google Drive menandai <strong>Owner: depotel@vgd4.my.id</strong>
+                      Disalin langsung dari browser Anda agar Google Drive menandai <strong>Owner: ops.depotel@gmail.com</strong>
                     </p>
                   </div>
 
@@ -1301,7 +1320,7 @@ export const AdminPhotoMigrationCard: React.FC<AdminPhotoMigrationCardProps> = (
                           ) : (
                             <LogIn className="w-3.5 h-3.5" />
                           )}
-                          <span>Login depotel@vgd4.my.id</span>
+                          <span>Login ops.depotel@gmail.com</span>
                         </button>
                         <button
                           type="button"
@@ -1515,8 +1534,8 @@ export const AdminPhotoMigrationCard: React.FC<AdminPhotoMigrationCardProps> = (
                   </h3>
                   <p className="text-xs text-slate-500 mt-0.5">
                     {detailModalTab === 'orphaned'
-                      ? 'File foto di folder aktif Drive yang BUKAN milik depotel dan TIDAK ADA di Google Sheets (siap dipindahkan ke backup).'
-                      : 'File foto yang masih aktif dirujuk di baris Google Sheets namun kepemilikannya di Drive belum milik depotel@vgd4.my.id.'}
+                      ? 'File foto di folder aktif Drive yang BUKAN milik ops.depotel@gmail.com dan TIDAK ADA di Google Sheets (siap dipindahkan ke backup).'
+                      : 'File foto yang masih aktif dirujuk di baris Google Sheets namun kepemilikannya di Drive belum milik ops.depotel@gmail.com.'}
                   </p>
                 </div>
               </div>

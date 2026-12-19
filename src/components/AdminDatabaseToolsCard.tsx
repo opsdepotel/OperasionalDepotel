@@ -22,9 +22,12 @@ import {
   Clock,
   ShieldAlert,
   Image as ImageIcon,
-  Link2
+  Link2,
+  UserCheck
 } from 'lucide-react';
 import { AdminBackupCard } from './AdminBackupCard';
+import { AdminTransferOwnershipModal } from './AdminTransferOwnershipModal';
+import { TRANSFER_DEFAULT_FOLDER_ID } from '../lib/driveOwnershipTransfer';
 import {
   getBackupHistory,
   formatBackupTimestamp,
@@ -60,6 +63,7 @@ export const AdminDatabaseToolsCard: React.FC<AdminDatabaseToolsCardProps> = ({
   const [isBackupModalOpen, setIsBackupModalOpen] = useState(false);
   const [isSwitchModalOpen, setIsSwitchModalOpen] = useState(false);
   const [isStatusInfoModalOpen, setIsStatusInfoModalOpen] = useState(false);
+  const [isTransferModalOpen, setIsTransferModalOpen] = useState(false);
 
   // Server Config State
   const [serverConfig, setServerConfig] = useState<GlobalAppConfigResponse | null>(null);
@@ -244,6 +248,16 @@ export const AdminDatabaseToolsCard: React.FC<AdminDatabaseToolsCardProps> = ({
           >
             <HardDriveDownload className="w-3.5 h-3.5" />
             <span>Backup Database</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setIsTransferModalOpen(true)}
+            className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-full text-xs font-bold transition-all cursor-pointer border border-indigo-300/80 bg-indigo-50 text-indigo-800 hover:bg-indigo-600 hover:text-white hover:border-indigo-600 shadow-2xs"
+            id="badge-tools-db-transfer-ownership"
+          >
+            <UserCheck className="w-3.5 h-3.5" />
+            <span>Transfer Kepemilikan</span>
           </button>
 
           <button
@@ -713,7 +727,7 @@ export const AdminDatabaseToolsCard: React.FC<AdminDatabaseToolsCardProps> = ({
                           setNewSheetId(e.target.value);
                           setSwitchError(null);
                         }}
-                        placeholder="Contoh: 1axGyHaV09gwEEbKan5b_0FAu8J4TJT-l"
+                        placeholder="Contoh: 188ZcPoYJL3nzKMonb5e7VS9rFNe1baN5_d_WHk63O3M"
                         className="w-full text-xs font-mono p-2.5 border border-slate-300 rounded-lg focus:ring-2 focus:ring-emerald-500 focus:border-emerald-500 outline-none"
                       />
                       <span className="text-[10px] text-slate-400 mt-1 block">
@@ -732,7 +746,7 @@ export const AdminDatabaseToolsCard: React.FC<AdminDatabaseToolsCardProps> = ({
                           setNewFolderId(e.target.value);
                           setSwitchError(null);
                         }}
-                        placeholder="Contoh: 1RZHDhcGEdrEu1S1OJh24Za1qkxfU-1kE"
+                        placeholder="Contoh: 1axGyHaV09gwEEbKan5b_0FAu8J4TJT-l"
                         className="w-full text-xs font-mono p-2.5 border border-slate-300 rounded-lg focus:ring-2 focus:ring-emerald-500 focus:border-emerald-500 outline-none"
                       />
                       <span className="text-[10px] text-slate-400 mt-1 block">
@@ -1000,6 +1014,12 @@ export const AdminDatabaseToolsCard: React.FC<AdminDatabaseToolsCardProps> = ({
           </div>,
           document.body
         )}
+
+      <AdminTransferOwnershipModal
+        isOpen={isTransferModalOpen}
+        onClose={() => setIsTransferModalOpen(false)}
+        defaultFolderId={TRANSFER_DEFAULT_FOLDER_ID}
+      />
     </div>
   );
 };

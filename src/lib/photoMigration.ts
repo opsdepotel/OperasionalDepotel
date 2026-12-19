@@ -1,15 +1,18 @@
 /**
  * Photo Ownership Migration Client Service
- * Executes file copies directly in the browser using the active Google account (depotel@vgd4.my.id),
- * updates database cells atomically on the server, and moves old & orphaned files into the archive folder.
+ * Executes file copies directly in the browser using the active Google account (ops.depotel@gmail.com),
+ * updates database cells atomically on the server (including Google Sheet Cadangan mirror),
+ * and moves old & orphaned files into the Backup Data Cadangan Drive folder.
  */
 
 import { fetchServiceAccountToken } from './serviceAccountClient';
 import { apiFetch } from './apiClient';
+import { BACKUP_TARGET_FOLDER_ID } from './driveBackup';
 
+export { BACKUP_TARGET_FOLDER_ID };
 export const PRIMARY_DRIVE_OWNER_EMAIL = 'ops.depotel@gmail.com';
-export const MASTER_DRIVE_FOLDER_ID = '1RZHDhcGEdrEu1S1OJh24Za1qkxfU-1kE';
-export const MASTER_ARCHIVE_FOLDER_NAME = '[ARCHIVE BACKUP] Foto Lama ops.depotel@gmail.com';
+export const MASTER_DRIVE_FOLDER_ID = '1axGyHaV09gwEEbKan5b_0FAu8J4TJT-l';
+export const MASTER_ARCHIVE_FOLDER_NAME = 'Google Drive Cadangan (Backup Data)';
 
 export interface OrphanedPhotoItem {
   id: string;
@@ -43,6 +46,8 @@ export interface MigrationScanResult {
   unmigratedDbList?: UnmigratedDbPhotoItem[];
   activeFolderId: string;
   archiveFolderId?: string;
+  archiveFolderName?: string;
+  backupSpreadsheet?: { id: string; name: string; webViewLink?: string } | null;
   error?: string;
 }
 
@@ -58,6 +63,8 @@ export interface DirectCopyResult {
 export interface CommitBatchResult {
   success: boolean;
   updatedCells: number;
+  backupUpdatedCells?: number;
+  backupSpreadsheet?: { id: string; name: string; webViewLink?: string } | null;
   movedFiles: number;
   results: Array<{ oldFileId: string; status: string }>;
   error?: string;
@@ -260,99 +267,43 @@ export async function uploadReceiptFileStrictDepotel(
 }
 
 /**
- * Ensures the archive backup folder exists under depotel@vgd4.my.id's Google Drive.
- * If not already existing under depotel@vgd4.my.id, creates it directly with token of depotel@vgd4.my.id.
+ * Resolves the shared Backup Data Cadangan Drive folder (BACKUP_TARGET_FOLDER_ID).
+ * Never creates a separate legacy archive folder so photo migration always uses the exact same backup Drive.
  */
 export async function ensureDepotelArchiveFolder(token: string): Promise<{ id: string; name: string; webViewLink: string }> {
-  const folderName = MASTER_ARCHIVE_FOLDER_NAME;
-  let activeToken = token;
+  const folderId = BACKUP_TARGET_FOLDER_ID;
+  const fallback = {
+    id: folderId,
+    name: MASTER_ARCHIVE_FOLDER_NAME,
+    webViewLink: `https://drive.google.com/drive/folders/${folderId}`
+  };
 
-  // 1. Check if depotel@vgd4.my.id already has this folder in My Drive
+  if (!token || token === 'mock_demo_token') {
+    return fallback;
+  }
+
   try {
-    let listRes = await fetch(
-      `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(
-        `mimeType = 'application/vnd.google-apps.folder' and name = '${folderName}' and 'me' in owners and trashed = false`
-      )}&fields=files(id,name,webViewLink,owners)&supportsAllDrives=true`,
+    const metaRes = await fetch(
+      `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(folderId)}?supportsAllDrives=true&fields=id,name,webViewLink`,
       {
-        headers: { Authorization: `Bearer ${activeToken}` }
+        headers: { Authorization: `Bearer ${token}` }
       }
     );
-
-    if (listRes.ok) {
-      const data = await listRes.json();
-      if (data.files && data.files.length > 0) {
+    if (metaRes.ok) {
+      const data = await metaRes.json();
+      if (data?.id) {
         return {
-          id: data.files[0].id,
-          name: data.files[0].name,
-          webViewLink: data.files[0].webViewLink || `https://drive.google.com/drive/folders/${data.files[0].id}`
+          id: data.id,
+          name: data.name || MASTER_ARCHIVE_FOLDER_NAME,
+          webViewLink: data.webViewLink || fallback.webViewLink
         };
       }
     }
-  } catch (checkErr) {
-    console.warn('Could not query existing depotel archive folder:', checkErr);
+  } catch (metaErr) {
+    console.warn('Could not read Backup Data Cadangan folder metadata:', metaErr);
   }
 
-  // 2. Create the folder directly in depotel@vgd4.my.id's Google Drive
-  let createRes = await fetch('https://www.googleapis.com/drive/v3/files?supportsAllDrives=true&fields=id,name,webViewLink', {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${activeToken}`,
-      'Content-Type': 'application/json'
-    },
-    body: JSON.stringify({
-      name: folderName,
-      mimeType: 'application/vnd.google-apps.folder'
-    })
-  });
-
-  if (!createRes.ok) {
-    const errText = await createRes.text().catch(() => '');
-    throw new Error(`Gagal membuat folder backup di depotel@vgd4.my.id (${createRes.status}): ${errText}`);
-  }
-
-  const newFolder = await createRes.json();
-  const folderId = newFolder.id;
-
-  // 3. Grant writer permissions to ops.depotel@gmail.com and service account so old files can be moved into it
-  try {
-    await fetch(`https://www.googleapis.com/drive/v3/files/${folderId}/permissions?supportsAllDrives=true`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${activeToken}`,
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify({
-        role: 'writer',
-        type: 'user',
-        emailAddress: 'ops.depotel@gmail.com'
-      })
-    });
-  } catch (permErr) {
-    console.warn('Could not share folder with ops.depotel@gmail.com:', permErr);
-  }
-
-  try {
-    await fetch(`https://www.googleapis.com/drive/v3/files/${folderId}/permissions?supportsAllDrives=true`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${activeToken}`,
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify({
-        role: 'writer',
-        type: 'user',
-        emailAddress: 'operasional-service-account@gen-lang-client-0520605273.iam.gserviceaccount.com'
-      })
-    });
-  } catch (saPermErr) {
-    console.warn('Could not share folder with service account:', saPermErr);
-  }
-
-  return {
-    id: folderId,
-    name: folderName,
-    webViewLink: newFolder.webViewLink || `https://drive.google.com/drive/folders/${folderId}`
-  };
+  return fallback;
 }
 
 /**
@@ -382,7 +333,7 @@ export async function scanPhotoMigration(userToken?: string | null): Promise<Mig
  * Direct multipart upload fallback:
  * Downloads the source image binary via the server (which has access as file owner),
  * and uploads it directly to Google Drive using the active user's OAuth token.
- * This guarantees depotel@vgd4.my.id becomes the 100% genuine Owner of the file,
+ * This guarantees ops.depotel@gmail.com becomes the 100% genuine Owner of the file,
  * completely overcoming any cross-domain, orphaned, or drive.file permission boundaries.
  */
 async function uploadFileBinaryDirectly(
@@ -462,7 +413,7 @@ async function uploadFileBinaryDirectly(
 
 /**
  * 2. Copies a single file directly from the browser using the active user's Google token.
- * This guarantees Google Drive marks depotel@vgd4.my.id as the true 100% Owner.
+ * This guarantees Google Drive marks ops.depotel@gmail.com as the true 100% Owner.
  * Automatically handles 401 Unauthorized token expiry with seamless auto-renew.
  */
 export async function copyDriveFileInBrowser(
@@ -492,7 +443,7 @@ export async function copyDriveFileInBrowser(
     let copyRes = await performCopy(activeToken);
 
     if (copyRes.status === 401) {
-      throw new Error('Sesi otorisasi Google depotel@vgd4.my.id telah kedaluwarsa (HTTP 401). Silakan klik Login depotel@vgd4.my.id untuk melanjutkan.');
+      throw new Error('Sesi otorisasi Google ops.depotel@gmail.com telah kedaluwarsa (HTTP 401). Silakan klik Login ops.depotel@gmail.com untuk melanjutkan.');
     }
 
     // If direct copy failed (e.g. 404 due to cross-account/scope limits), use direct binary upload fallback!
@@ -619,6 +570,9 @@ export async function archiveOrphanedPhotos({
 export interface OwnershipAuditResult {
   success: boolean;
   isFullAudit: boolean;
+  archiveFolderId?: string;
+  archiveFolderName?: string;
+  backupSpreadsheet?: { id: string; name: string; webViewLink?: string } | null;
   database: {
     totalCells: number;
     totalUniqueFiles: number;

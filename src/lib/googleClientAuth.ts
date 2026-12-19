@@ -63,6 +63,7 @@ export interface GoogleClientUser {
 export interface GoogleClientAuthResult {
   accessToken: string;
   user: GoogleClientUser;
+  expiresIn?: number;
 }
 
 /**
@@ -70,8 +71,10 @@ export interface GoogleClientAuthResult {
  * Does NOT require a Client Secret, avoiding Firebase auth/invalid-credential errors.
  */
 export async function requestGoogleAccessTokenClientSide(
-  loginHint?: string
+  loginHint?: string,
+  options?: { persistSession?: boolean }
 ): Promise<GoogleClientAuthResult> {
+  const persistSession = options?.persistSession !== false;
   await loadGoogleGsiScript();
 
   if (!(window as any).google?.accounts?.oauth2) {
@@ -122,28 +125,32 @@ export async function requestGoogleAccessTokenClientSide(
             console.warn('Could not fetch userinfo, using fallback email:', fetchErr);
           }
 
-          // Cache in memory and dispatch update event
-          try {
-            localStorage.setItem('g_user_oauth_token', accessToken);
-            localStorage.setItem(
-              'g_google_user',
-              JSON.stringify({
-                uid: userProfile.sub || 'gis_user',
-                email: userProfile.email,
-                displayName: userProfile.name || userProfile.email,
-                photoURL: userProfile.picture || ''
-              })
-            );
-            window.dispatchEvent(
-              new CustomEvent('google_user_token_updated', {
-                detail: { token: accessToken, email: userProfile.email }
-              })
-            );
-          } catch {}
+          // Cache in memory and dispatch update event (unless caller opted out, e.g. temporary target account login)
+          if (persistSession) {
+            try {
+              localStorage.setItem('g_user_oauth_token', accessToken);
+              localStorage.setItem(
+                'g_google_user',
+                JSON.stringify({
+                  uid: userProfile.sub || 'gis_user',
+                  email: userProfile.email,
+                  displayName: userProfile.name || userProfile.email,
+                  photoURL: userProfile.picture || ''
+                })
+              );
+              window.dispatchEvent(
+                new CustomEvent('google_user_token_updated', {
+                  detail: { token: accessToken, email: userProfile.email }
+                })
+              );
+            } catch {}
+          }
 
+          const parsedExpiresIn = Number(tokenResponse.expires_in);
           resolve({
             accessToken,
-            user: userProfile
+            user: userProfile,
+            expiresIn: Number.isFinite(parsedExpiresIn) && parsedExpiresIn > 0 ? parsedExpiresIn : 3600
           });
         },
         error_callback: (err: any) => {
