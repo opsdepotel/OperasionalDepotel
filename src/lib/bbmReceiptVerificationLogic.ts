@@ -9,6 +9,7 @@ export interface ExtractedBbmReceiptData {
   isReceiptReadable: boolean;
   confidence: number; // 0 - 100
   nominalNota: number | null; // integer Rupiah on receipt
+  tanggalNotaRaw?: string; // verbatim printed date text from receipt (e.g. '08/12/2026', '08 Des 2026')
   tanggalNota: string; // YYYY-MM-DD or ''
   waktuNota?: string; // HH:MM (24-hour) or ''
   platNomorNota: string; // sanitized uppercase alphanumeric e.g. 'B1234XYZ' or ''
@@ -109,48 +110,104 @@ function isValidYmd(year: number, month: number, day: number): boolean {
 }
 
 /**
- * Normalizes common SPBU receipt date formats into YYYY-MM-DD.
- * Handles: YYYY-MM-DD, YYYY/MM/DD, DD/MM/YYYY, DD-MM-YYYY, DD/MM/YY, DD Mon YYYY, etc.
+ * Checks whether two YYYY-MM-DD dates have the exact same year with swapped day and month
+ * (e.g. "2026-08-12" vs "2026-12-08"). Used strictly to trigger a safer Stage 2 re-read when
+ * raw printed date text is missing—never to silently auto-approve a mismatch.
+ */
+export function isTransposedMonthDay(ymdA?: string | null, ymdB?: string | null): boolean {
+  const a = normalizeReceiptDateToYmd(ymdA);
+  const b = normalizeReceiptDateToYmd(ymdB);
+  if (!a || !b || a === b) return false;
+  const ma = a.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  const mb = b.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!ma || !mb) return false;
+  if (ma[1] !== mb[1]) return false;
+  const monthA = parseInt(ma[2], 10);
+  const dayA = parseInt(ma[3], 10);
+  const monthB = parseInt(mb[2], 10);
+  const dayB = parseInt(mb[3], 10);
+  return monthA <= 12 && dayA <= 12 && monthA !== dayA && monthA === dayB && dayA === monthB;
+}
+
+/**
+ * Normalizes common Indonesian SPBU/operational receipt date formats into YYYY-MM-DD.
+ * Strictly applies Indonesian DD-MM-YYYY / DD/MM/YYYY / DD.MM.YYYY / DD/MM/YY convention
+ * (hari dulu, bulan di tengah, tahun di belakang — NEVER US MM/DD/YYYY).
+ * Also accepts ISO 4-digit-year-first (YYYY-MM-DD / YYYY/MM/DD / YYYY.MM.DD) and text months
+ * (e.g. "08 Des 2026", "08/Des/2026", "08 Des '26", "Des 08, 2026").
+ * Tolerates optional leading labels/weekdays (e.g. "Tgl: 08/12/2026 14:32 WIB").
  */
 export function normalizeReceiptDateToYmd(raw?: string | null): string {
-  const str = String(raw || '').trim();
-  if (!str) return '';
+  const original = String(raw || '').trim();
+  if (!original) return '';
 
-  // 1. YYYY-MM-DD or YYYY/MM/DD (optionally followed by time)
-  const isoMatch = str.match(/^(\d{4})[\/\-](\d{1,2})[\/\-](\d{1,2})(?:\b|T|\s|$)/);
-  if (isoMatch) {
-    const y = parseInt(isoMatch[1], 10);
-    const m = parseInt(isoMatch[2], 10);
-    const d = parseInt(isoMatch[3], 10);
-    if (isValidYmd(y, m, d)) {
-      return `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
-    }
-  }
+  // Remove common leading labels & Indonesian/English weekday prefixes without altering numeric order
+  const cleaned = original
+    .replace(/^(?:(?:tgl|tanggal|date|waktu|hari)\s*[:=\-.]?\s*)+/i, '')
+    .replace(/^(?:senin|selasa|rabu|kamis|jumat|jum'at|sabtu|minggu|mon(?:day)?|tue(?:sday)?|wed(?:nesday)?|thu(?:rsday)?|fri(?:day)?|sat(?:urday)?|sun(?:day)?)[,.\s]+/i, '')
+    .trim();
 
-  // 2. DD/MM/YYYY or DD-MM-YYYY or DD.MM.YYYY (or 2-digit year DD/MM/YY)
-  const dmyMatch = str.match(/^(\d{1,2})[\/\-\.](\d{1,2})[\/\-\.](\d{2,4})(?:\b|\s|$)/);
-  if (dmyMatch) {
-    const d = parseInt(dmyMatch[1], 10);
-    const m = parseInt(dmyMatch[2], 10);
-    let y = parseInt(dmyMatch[3], 10);
-    if (y < 100) y += 2000;
-    if (isValidYmd(y, m, d)) {
-      return `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
-    }
-  }
+  const candidates = cleaned && cleaned !== original ? [cleaned, original] : [original];
 
-  // 3. DD Mon YYYY or DD Month YY (Indonesian / English)
-  const textMatch = str.match(/^(\d{1,2})[\s\-]+([A-Za-z]+)[\s\-,]+(\d{2,4})(?:\b|\s|$)/);
-  if (textMatch) {
-    const d = parseInt(textMatch[1], 10);
-    const monKey = textMatch[2].toLowerCase();
-    const monStr = MONTH_MAP[monKey] || MONTH_MAP[monKey.slice(0, 3)];
-    let y = parseInt(textMatch[3], 10);
-    if (y < 100) y += 2000;
-    if (monStr) {
-      const m = parseInt(monStr, 10);
+  for (const str of candidates) {
+    // 1. YYYY-MM-DD or YYYY/MM/DD or YYYY.MM.DD (4-digit year first — unambiguously ISO)
+    const isoMatch = str.match(/(?:^|[\s,:(])(\d{4})\s*[\/\-.]\s*(\d{1,2})\s*[\/\-.]\s*(\d{1,2})(?=$|[\sT,;)W]|$)/i);
+    if (isoMatch) {
+      const y = parseInt(isoMatch[1], 10);
+      const m = parseInt(isoMatch[2], 10);
+      const d = parseInt(isoMatch[3], 10);
       if (isValidYmd(y, m, d)) {
-        return `${y}-${monStr}-${String(d).padStart(2, '0')}`;
+        return `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+      }
+    }
+
+    // 2. DD/MM/YYYY, DD-MM-YYYY, DD.MM.YYYY, DD/MM/YY (strictly Indonesian: day first, month second)
+    // Rejects SPBU codes like "34.134.08" because month=134 fails isValidYmd.
+    const dmyRegex = /(?:^|[\s,:(])(\d{1,2})\s*[\/\-.]\s*(\d{1,2})\s*[\/\-.]\s*'?(\d{2,4})(?=$|[\s,;)W]|(?:\d{2}:\d{2}))/gi;
+    let dmyMatch: RegExpExecArray | null;
+    while ((dmyMatch = dmyRegex.exec(str)) !== null) {
+      const d = parseInt(dmyMatch[1], 10);
+      const m = parseInt(dmyMatch[2], 10);
+      const yearStr = dmyMatch[3];
+      if (yearStr.length !== 2 && yearStr.length !== 4) continue;
+      let y = parseInt(yearStr, 10);
+      if (yearStr.length === 2) y += 2000;
+      if (isValidYmd(y, m, d)) {
+        return `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+      }
+    }
+
+    // 3. DD Mon YYYY / DD-Mon-YY / DD/Mon/YYYY / DD Mon '26 (Indonesian / English month name)
+    const textDmyMatch = str.match(/(?:^|[\s,:(])(\d{1,2})[\s\-\/.]+([A-Za-z]{3,9})[\s\-\/.,']+(\d{2,4})(?=$|[\s,;)])/i);
+    if (textDmyMatch) {
+      const d = parseInt(textDmyMatch[1], 10);
+      const monKey = textDmyMatch[2].toLowerCase();
+      const monStr = MONTH_MAP[monKey] || MONTH_MAP[monKey.slice(0, 3)];
+      const yearStr = textDmyMatch[3];
+      if (monStr && (yearStr.length === 2 || yearStr.length === 4)) {
+        let y = parseInt(yearStr, 10);
+        if (yearStr.length === 2) y += 2000;
+        const m = parseInt(monStr, 10);
+        if (isValidYmd(y, m, d)) {
+          return `${y}-${monStr}-${String(d).padStart(2, '0')}`;
+        }
+      }
+    }
+
+    // 4. Text-month-first format (unambiguous because month is a word, e.g. "Dec 08, 2026" or "Desember 8 2026")
+    const textMdyMatch = str.match(/(?:^|[\s,:(])([A-Za-z]{3,9})[\s\-\/.]+(\d{1,2})[\s\-,']+(\d{2,4})(?=$|[\s,;)])/i);
+    if (textMdyMatch) {
+      const monKey = textMdyMatch[1].toLowerCase();
+      const monStr = MONTH_MAP[monKey] || MONTH_MAP[monKey.slice(0, 3)];
+      const d = parseInt(textMdyMatch[2], 10);
+      const yearStr = textMdyMatch[3];
+      if (monStr && (yearStr.length === 2 || yearStr.length === 4)) {
+        let y = parseInt(yearStr, 10);
+        if (yearStr.length === 2) y += 2000;
+        const m = parseInt(monStr, 10);
+        if (isValidYmd(y, m, d)) {
+          return `${y}-${monStr}-${String(d).padStart(2, '0')}`;
+        }
       }
     }
   }
@@ -806,11 +863,18 @@ export function sanitizeExtractedReceiptData(raw: any): ExtractedBbmReceiptData 
     ? Math.max(0, Math.min(100, Math.round(normalizedConf)))
     : 0;
 
+  const tanggalNotaRaw = String(raw?.tanggalNotaRaw || '').trim().slice(0, 60);
+  // Deterministic Indonesian DD-MM-YYYY priority: always parse verbatim raw date first
+  // so LLM MM/DD/YYYY flips (e.g. "08/12/2026" -> "2026-08-12") can never corrupt tanggalNota.
+  const tanggalNota =
+    normalizeReceiptDateToYmd(tanggalNotaRaw) || normalizeReceiptDateToYmd(raw?.tanggalNota);
+
   return {
     isReceiptReadable: Boolean(raw?.isReceiptReadable),
     confidence,
     nominalNota: parseReceiptNominal(raw?.nominalNota),
-    tanggalNota: normalizeReceiptDateToYmd(raw?.tanggalNota),
+    ...(tanggalNotaRaw ? { tanggalNotaRaw } : {}),
+    tanggalNota,
     waktuNota: normalizeReceiptTimeToHm(raw?.waktuNota),
     platNomorNota: normalizePlatForBbmCheck(raw?.platNomorNota),
     jenisBbm: String(raw?.jenisBbm || '').trim(),
@@ -845,7 +909,9 @@ export function evaluateBbmReceiptVerification(
   const platInput = normalizePlatForBbmCheck(input.platNomorInput);
 
   const nominalNota = extracted.nominalNota;
-  const tanggalNota = normalizeReceiptDateToYmd(extracted.tanggalNota);
+  const tanggalNota =
+    normalizeReceiptDateToYmd(extracted.tanggalNotaRaw) ||
+    normalizeReceiptDateToYmd(extracted.tanggalNota);
   const platNota = normalizePlatForBbmCheck(extracted.platNomorNota);
   const noTransaksiNota = sanitizeNoTransaksiBbm(extracted.noTransaksiNota);
 

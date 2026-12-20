@@ -100,7 +100,7 @@ import { AppLoginForm } from './components/AppLoginForm';
 import { PwaInstallBanner } from './components/PwaInstallBanner';
 import { SharedReceiptRecord, getLatestSharedReceipt, deleteSharedReceipt, clearAllSharedReceipts } from './lib/sharedReceiptStorage';
 import type { ManualActivitySubmitData } from './components/AdminManualActivityModal';
-import { checkUserMurniSubmissionStatus } from './lib/uidMonitoringUtils';
+import { checkUserMurniSubmissionStatus, checkUserMurniTransferGuard } from './lib/uidMonitoringUtils';
 import { checkAllDevicePermissions, DevicePermissionsStatus } from './lib/devicePermissions';
 import { subscribeToPushNotifications, triggerPushNotification, parsePushSubscriptions } from './lib/pushNotifications';
 
@@ -3207,6 +3207,17 @@ export default function App() {
 
     // Anti race-condition guard: verify latest status directly from Google Sheets before writing
     const liveReq = await verifyLiveBudgetRequestForReview(reviewBudgetReq, isFinance);
+
+    // Opsi 3 (Hilir): Cegah persetujuan pengajuan baru jika User Murni sudah punya >= 1 UID lain yang ditransfer & belum dilaporkan
+    const requesterProfile = profiles.find(
+      p => (p.email || '').trim().toLowerCase() === (liveReq.userEmail || '').trim().toLowerCase()
+    );
+    const approvalGuard = checkUserMurniTransferGuard(requesterProfile, liveReq, requests, usageItems);
+    if (approvalGuard.isBlocked) {
+      setError(approvalGuard.reason);
+      throw new Error(approvalGuard.reason);
+    }
+
     const isApprovedFull = approvedAmount === liveReq.jumlahPengajuan;
 
     const updated: BudgetRequest = isFinance ? {
@@ -3417,6 +3428,18 @@ export default function App() {
       (activeTransferReq.keterangan || '').startsWith('[DANA TALANGAN]');
     const isPendingTalanganTransfer = activeTransferReq.status === RequestStatus.PENDING_TALANGAN_TRANSFER;
     const prevTransferred = activeTransferReq.adminActionAmount || 0;
+
+    // Opsi 3 (Hilir): Cegah transfer pengajuan baru jika User Murni sudah punya >= 1 UID lain yang ditransfer & belum dilaporkan
+    // (Melunasi TRANSFER_BERTAHAP pada UID yang sama tetap diperbolehkan karena target ID dikecualikan)
+    if (transferredAmount > 0) {
+      const requesterProfile = profiles.find(
+        p => (p.email || '').trim().toLowerCase() === (activeTransferReq.userEmail || '').trim().toLowerCase()
+      );
+      const transferGuard = checkUserMurniTransferGuard(requesterProfile, activeTransferReq, requests, usageItems);
+      if (transferGuard.isBlocked) {
+        blockTransferWithSync(transferGuard.reason);
+      }
+    }
 
     // Opsi 2: Hitung targetTotal secara akurat (tidak menjumlahkan log TRANSFERRED/CLOSED sebelumnya)
     const approvedUsageAmount = usageItems
@@ -6418,11 +6441,22 @@ export default function App() {
                       {(() => {
                         const currentUserMurniStatus = activeRole === Role.USER 
                           ? checkUserMurniSubmissionStatus(userProfile, requests, usageItems)
-                          : { isBlocked: false, count: 0, unreportedUids: [] };
+                          : {
+                              isBlocked: false,
+                              isBlockedByCount: false,
+                              isBlockedByQueue: false,
+                              count: 0,
+                              queuedCount: 0,
+                              blockingCount: 0,
+                              unreportedUids: [] as BudgetRequest[],
+                              queuedUids: [] as BudgetRequest[],
+                              blockingUids: [] as BudgetRequest[],
+                              blockReasonShort: ''
+                            };
 
                         return (activeRole === Role.USER || ((activeRole === Role.MANAGER || activeRole === Role.FINANCE) && dashboardTab === 'SUBMISSION')) && statusFilter !== RequestStatus.APPROVED && statusFilter !== 'REPORTING' && statusFilter !== RequestStatus.CLOSED && statusFilter !== 'CLOSED' && statusFilter !== 'TRANSFERRED' && statusFilter !== RequestStatus.TRANSFERRED && (
                           <div className="space-y-2 pt-1">
-                            {/* Peringatan Pembatasan UID Belum Dilaporkan (Role USER Murni) */}
+                            {/* Peringatan Pembatasan Pengajuan (Role USER Murni: UID Belum Lapor & Antrean Aktif OP-/OPT-) */}
                             {currentUserMurniStatus.isBlocked && (
                               <div className="bg-rose-50 border border-rose-300 rounded-2xl p-3 text-xs text-rose-900 space-y-1.5 shadow-2xs animate-slide-up">
                                 <div className="flex items-start gap-2">
@@ -6433,11 +6467,25 @@ export default function App() {
                                         Pengajuan Baru Dibatasi
                                       </span>
                                       <span className="bg-rose-200 text-rose-800 text-[10px] font-extrabold px-1.5 py-0.5 rounded font-mono">
-                                        {currentUserMurniStatus.count} UID Belum Lapor
+                                        {currentUserMurniStatus.isBlockedByCount
+                                          ? `${currentUserMurniStatus.count} UID Belum Lapor`
+                                          : `${currentUserMurniStatus.queuedCount} Pengajuan Aktif`}
                                       </span>
                                     </div>
                                     <p className="text-[11px] text-rose-800 mt-0.5 leading-relaxed">
-                                      Anda memiliki <strong>{currentUserMurniStatus.count} UID</strong> yang sudah ditransfer dan belum dilaporkan sama sekali. Sesuai aturan sistem, pengajuan baru diblokir sampai laporan nota diselesaikan.
+                                      {currentUserMurniStatus.isBlockedByCount && currentUserMurniStatus.isBlockedByQueue ? (
+                                        <>
+                                          Anda memiliki <strong>{currentUserMurniStatus.count} UID</strong> sudah ditransfer yang belum dilaporkan dan <strong>{currentUserMurniStatus.queuedCount} pengajuan aktif</strong> (OP-/OPT-) yang sedang diproses. Sesuai aturan sistem, pengajuan baru diblokir sampai seluruh laporan nota diselesaikan.
+                                        </>
+                                      ) : currentUserMurniStatus.isBlockedByCount ? (
+                                        <>
+                                          Anda memiliki <strong>{currentUserMurniStatus.count} UID</strong> yang sudah ditransfer dan belum dilaporkan sama sekali. Sesuai aturan sistem, pengajuan baru (OP- maupun OPT-) diblokir sampai laporan nota diselesaikan.
+                                        </>
+                                      ) : (
+                                        <>
+                                          Anda masih memiliki <strong>{currentUserMurniStatus.queuedCount} pengajuan aktif</strong> (OP-/OPT-) yang sedang menunggu persetujuan atau transfer. Sesuai aturan sistem, pengajuan baru diblokir sampai pengajuan tersebut selesai diproses dan dilaporkan.
+                                        </>
+                                      )}
                                     </p>
                                   </div>
                                 </div>
@@ -6452,8 +6500,8 @@ export default function App() {
                                   } else if (currentUserMurniStatus.isBlocked) {
                                     setUserMurniBlockedModalInfo({
                                       isOpen: true,
-                                      count: currentUserMurniStatus.count,
-                                      uids: currentUserMurniStatus.unreportedUids.map(u => u.id)
+                                      count: currentUserMurniStatus.blockingCount,
+                                      uids: currentUserMurniStatus.blockingUids.map(u => u.id)
                                     });
                                   } else {
                                     setEditingRequest(null);
@@ -6477,8 +6525,8 @@ export default function App() {
                                   } else if (currentUserMurniStatus.isBlocked) {
                                     setUserMurniBlockedModalInfo({
                                       isOpen: true,
-                                      count: currentUserMurniStatus.count,
-                                      uids: currentUserMurniStatus.unreportedUids.map(u => u.id)
+                                      count: currentUserMurniStatus.blockingCount,
+                                      uids: currentUserMurniStatus.blockingUids.map(u => u.id)
                                     });
                                   } else {
                                     setEditingRequest(null);
@@ -7985,6 +8033,8 @@ export default function App() {
             profiles={profiles}
             sites={sites}
             histories={itemReviewHistories}
+            allRequests={requests}
+            usageItems={usageItems}
             role={activeRole}
             onApprove={handleReviewBudget}
             onReject={handleRejectBudget}
@@ -8122,6 +8172,7 @@ export default function App() {
             onReject={handleRejectTransfer}
             histories={itemReviewHistories}
             usageItems={usageItems}
+            allRequests={requests}
             onPreviewDocument={setPreviewDocument}
             onClose={async () => {
               setTransferReq(null);
@@ -8287,7 +8338,7 @@ export default function App() {
       )}
 
       {/* Device Permissions Modal (Notifikasi, Lokasi/GPS, Kamera) */}
-      {/* Modal Peringatan Pemblokiran User Murni (> 1 UID Belum Dilaporkan) */}
+      {/* Modal Peringatan Pemblokiran User Murni (>= 1 UID Belum Dilaporkan) */}
       {userMurniBlockedModalInfo.isOpen && (
         <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4 animate-fade-in">
           <div className="bg-white rounded-3xl max-w-md w-full p-6 shadow-2xl border border-slate-200 text-center space-y-4 animate-scale-up">
@@ -8299,13 +8350,13 @@ export default function App() {
                 Pengajuan Tidak Dapat Diproses
               </h3>
               <p className="text-xs text-slate-500 mt-1 leading-relaxed">
-                Anda memiliki <strong>{userMurniBlockedModalInfo.count} UID</strong> yang sudah ditransfer oleh Finance namun belum Anda laporkan sama sekali (0 nota).
+                Anda masih memiliki <strong>{userMurniBlockedModalInfo.count} UID</strong> yang belum selesai dilaporkan atau sedang dalam proses persetujuan/transfer (termasuk Dana Talangan OPT-).
               </p>
             </div>
 
             <div className="bg-rose-50 border border-rose-200 rounded-2xl p-3.5 text-left space-y-1.5">
               <span className="text-[10px] font-bold text-rose-700 uppercase tracking-wider block">
-                Daftar UID Belum Dilaporkan:
+                Daftar UID Yang Membatasi:
               </span>
               <div className="flex flex-wrap gap-1.5">
                 {userMurniBlockedModalInfo.uids.map(uid => (
@@ -8317,7 +8368,7 @@ export default function App() {
             </div>
 
             <p className="text-[11px] text-slate-500 leading-relaxed font-medium">
-              Sesuai aturan sistem, User Murni hanya dapat membuat pengajuan baru jika memiliki maksimal 1 UID belum dilaporkan (tidak lebih dari 1 UID; pada UID ke-2 otomatis diblokir). Harap buka menu laporan dan unggah nota pemakaian untuk UID di atas terlebih dahulu.
+              Sesuai aturan sistem, User Murni hanya diperbolehkan memiliki 1 pengajuan aktif dan tidak dapat membuat pengajuan baru (OP- maupun OPT-) jika memiliki minimal 1 UID (&ge; 1 UID) yang belum dilaporkan atau sedang menunggu persetujuan/transfer. Harap selesaikan proses dan unggah nota pemakaian untuk UID di atas terlebih dahulu.
             </p>
 
             <button

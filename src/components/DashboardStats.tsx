@@ -2275,7 +2275,7 @@ export const DashboardStats: React.FC<DashboardStatsProps> = ({
                 </div>
                 <h4 className="font-display font-bold text-xs text-slate-800 mt-1">Daftar UID Belum Dilaporkan User Murni</h4>
                 <p className="text-[10px] text-slate-400 mt-0.5">
-                  Pengawasan UID yang sudah ditransfer dan pemblokiran pengajuan (&gt; 1 UID).
+                  Pengawasan UID yang sudah ditransfer dan pemblokiran pengajuan (&ge; 1 UID).
                 </p>
               </div>
               <div className="w-10 h-10 rounded-xl bg-rose-50 text-rose-600 flex items-center justify-center shrink-0">

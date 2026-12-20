@@ -7,9 +7,12 @@
  * Total amount is ALWAYS summed deterministically in TypeScript (`totalNota`) rather than trusting LLM math.
  */
 
+import { normalizeReceiptDateToYmd } from './bbmReceiptVerificationLogic.js';
+
 export interface NonBbmReceiptSubItem {
   jenis: string;
   tanggal: string;
+  tanggalRaw?: string;
   nominal: number;
   isHandwritten: boolean;
   catatan: string;
@@ -110,28 +113,11 @@ export function parseNonBbmNominal(raw: any): number {
 }
 
 function normalizeTollDateToCompactYmd(raw?: string): string {
-  const s = String(raw || '').trim();
-  if (!s) return '';
-  const ymd = s.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})/);
-  if (ymd) {
-    const y = Number(ymd[1]);
-    const m = Number(ymd[2]);
-    const d = Number(ymd[3]);
-    if (y >= 2020 && y <= 2099 && m >= 1 && m <= 12 && d >= 1 && d <= 31) {
-      return `${y}${String(m).padStart(2, '0')}${String(d).padStart(2, '0')}`;
-    }
-  }
-  const dmy = s.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{2,4})/);
-  if (dmy) {
-    const d = Number(dmy[1]);
-    const m = Number(dmy[2]);
-    let y = Number(dmy[3]);
-    if (y < 100) y += 2000;
-    if (y >= 2020 && y <= 2099 && m >= 1 && m <= 12 && d >= 1 && d <= 31) {
-      return `${y}${String(m).padStart(2, '0')}${String(d).padStart(2, '0')}`;
-    }
-  }
-  return '';
+  const ymd = normalizeReceiptDateToYmd(raw);
+  if (!ymd) return '';
+  const year = Number(ymd.slice(0, 4));
+  if (year < 2020 || year > 2099) return '';
+  return ymd.replace(/-/g, '');
 }
 
 function normalizeTollTimeTokens(raw?: string): { timeToken: string; hhmm: string } {
@@ -282,7 +268,12 @@ export function sanitizeExtractedNonBbmReceiptData(raw: any): ExtractedNonBbmRec
       const obj = entry && typeof entry === 'object' ? entry : {};
       const nominal = parseNonBbmNominal(obj.nominal);
       const jenis = String(obj.jenis || '').trim().slice(0, 80) || 'Bon / Nota';
-      const tanggal = String(obj.tanggal || '').trim().slice(0, 20);
+      const tanggalRaw = String(obj.tanggalRaw || '').trim().slice(0, 40);
+      // Deterministic Indonesian DD-MM-YYYY priority: parse verbatim tanggalRaw before LLM-converted tanggal
+      const tanggal =
+        normalizeReceiptDateToYmd(tanggalRaw) ||
+        normalizeReceiptDateToYmd(obj.tanggal) ||
+        String(obj.tanggal || '').trim().slice(0, 20);
       const isHandwritten = Boolean(obj.isHandwritten);
       const catatan = String(obj.catatan || '').trim().slice(0, 120);
       const isToll =
@@ -296,6 +287,7 @@ export function sanitizeExtractedNonBbmReceiptData(raw: any): ExtractedNonBbmRec
       const subItem: NonBbmReceiptSubItem = {
         jenis,
         tanggal,
+        ...(tanggalRaw ? { tanggalRaw } : {}),
         nominal,
         isHandwritten,
         catatan,

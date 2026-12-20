@@ -406,7 +406,7 @@ export const AdminDashboardCards: React.FC<AdminDashboardCardsProps> = ({
               </span>
             </div>
             <p className="text-[11px] text-slate-500 font-medium mt-1">
-              Daftar status UID yang sudah ditransfer dan belum dilaporkan sama sekali (&gt; 1 UID diblokir).
+              Daftar status UID yang sudah ditransfer dan belum dilaporkan sama sekali (&ge; 1 UID diblokir).
             </p>
           </div>
         </div>

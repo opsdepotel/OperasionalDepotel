@@ -31,6 +31,7 @@ import {
   areBbmTransactionsDuplicate,
   buildBbmTransactionSignature,
   evaluateBbmReceiptVerification,
+  isTransposedMonthDay,
   normalizeNoTransaksiForComparison,
   parseReceiptNominal,
   sanitizeExtractedReceiptData,
@@ -1191,9 +1192,13 @@ const BBM_RECEIPT_EXTRACTION_SCHEMA = {
       type: Type.NUMBER,
       description: 'Total nominal rupiah yang dibayarkan untuk pembelian BBM pada struk (angka bulat tanpa titik/koma, misal 150000). Ambil Total/Jumlah Bayar/Total Harga, BUKAN harga per liter dan BUKAN uang kembalian. Isi 0 jika tidak terbaca.',
     },
+    tanggalNotaRaw: {
+      type: Type.STRING,
+      description: 'Salin teks tanggal APA ADANYA persis seperti tercetak pada struk TANPA mengubah urutan angka atau format (misal "08/12/2026", "08-12-26", "08 Des 2026", "2026-12-08"). Jangan menukar hari dan bulan. Kosongkan ("") jika tidak terbaca.',
+    },
     tanggalNota: {
       type: Type.STRING,
-      description: 'Tanggal transaksi pembelian BBM pada struk dalam format YYYY-MM-DD (misal 2026-04-15). Perhatikan format tanggal Indonesia DD/MM/YYYY atau DD-MM-YY pada struk SPBU. Kosongkan ("") jika tidak terbaca.',
+      description: 'Konversi tanggal transaksi BBM pada struk ke format YYYY-MM-DD mengikuti format Indonesia DD/MM/YYYY, DD-MM-YYYY, DD.MM.YYYY, atau DD/MM/YY (hari di depan, bulan di tengah, tahun di belakang — BUKAN format US MM/DD/YYYY). Contoh: "08/12/2026" = 8 Desember 2026 -> "2026-12-08" (BUKAN "2026-08-12"). Kosongkan ("") jika tidak terbaca.',
     },
     waktuNota: {
       type: Type.STRING,
@@ -1232,6 +1237,7 @@ const BBM_RECEIPT_EXTRACTION_SCHEMA = {
     'isReceiptReadable',
     'confidence',
     'nominalNota',
+    'tanggalNotaRaw',
     'tanggalNota',
     'platNomorNota',
     'jenisBbm',
@@ -2204,7 +2210,9 @@ Tugas Anda adalah membaca teks apa adanya secara objektif dan akurat dari foto s
 
 Pedoman penting pembacaan struk SPBU Indonesia:
 1. **nominalNota**: Ambil angka TOTAL BAYAR / TOTAL HARGA / JUMLAH pembayaran BBM (angka bulat Rupiah tanpa pemisah ribuan). Jangan tertukar dengan Harga/Liter, Volume (Liter), Uang Tunai yang diberikan (Cash), atau Kembalian (Change).
-2. **tanggalNota**: Konversi tanggal transaksi pada struk ke format YYYY-MM-DD. Struk SPBU di Indonesia umumnya memakai format DD/MM/YYYY, DD-MM-YYYY, atau DD/MM/YY (hari dulu, lalu bulan). Jangan tertukar dengan jam atau nomor struk.
+2. **tanggalNotaRaw & tanggalNota**:
+   - Pertama, isi **tanggalNotaRaw** dengan menyalin teks tanggal **PERSIS APA ADANYA** seperti tercetak di struk (contoh: "08/12/2026", "08-12-26", "08 Des 2026", "2026-12-08"). DILARANG menukar posisi angka atau memformat ulang pada field ini.
+   - Kedua, isi **tanggalNota** dalam format YYYY-MM-DD. Struk di Indonesia **SELALU** menggunakan format **DD/MM/YYYY**, **DD-MM-YYYY**, **DD.MM.YYYY**, atau **DD/MM/YY** (hari di depan, bulan di tengah, tahun di belakang — tidak lazim bulan di pinggir kiri / format US MM/DD/YYYY). Contoh wajib: **"08/12/2026"** artinya **8 Desember 2026** → **"2026-12-08"**, BUKAN 12 Agustus 2026 ("2026-08-12"). Hanya anggap tahun di depan jika tertulis 4 digit tahun (misal "2026-12-08" atau "2026/12/08"). Jangan tertukar dengan jam atau nomor struk.
 3. **waktuNota**: Baca jam/waktu transaksi pada struk dalam format 24 jam HH:MM (misal "14:32" atau "08:05"). Jangan tertukar dengan nomor shift, nomor pompa, atau tanggal. Kosongkan "" jika tidak tercetak/tidak terbaca.
 4. **jenisBbm**: Baca nama produk BBM secara persis seperti tertulis pada struk (misal "Pertalite", "Pertamina Dex", "Dexlite", "Bio Solar", "Solar", "Pertamax", "Pertamax Turbo", "Shell Super", dll.). Bedakan dengan sangat teliti antara **Pertamina Dex** (termasuk singkatan P.DEX / PERTADEX) dengan **Dexlite** maupun **Pertalite**.
 5. **platNomorNota**: Baca Nomor Polisi / Plat Nomor kendaraan HANYA JIKA benar-benar tercetak pada struk (umumnya tercetak pada struk BBM Pertalite mobil / MyPertamina, misal "No. Plat: B 1234 XYZ" atau "Nopol: D1234ABC"). Hapus spasi dan simbol. JIKA TIDAK ADA plat nomor tercetak pada struk (misalnya struk sepeda motor atau Pertamax tanpa plat), WAJIB kosongkan "". Jangan pernah mengarang plat nomor dan jangan mengambil nomor SPBU (misal 34.134.xx), nomor pompa/nozzle, nomor shift, atau nomor transaksi sebagai plat nomor.
@@ -2350,11 +2358,17 @@ Pedoman penting pembacaan struk SPBU Indonesia:
       // Stage 2 (Conditional Escalation): Escalate to gemini-3-flash-preview (only if not in cooldown)
       // whenever Stage 1 returns unreadable receipt, missing nominal/date/transaction ID, or low confidence.
       const canEscalate = FALLBACK_MODELS.some((m) => !isGeminiModelInCooldown(m));
+      const hasSuspiciousTransposedDateWithoutRaw =
+        !finalExtracted.tanggalNotaRaw &&
+        Boolean(finalExtracted.tanggalNota) &&
+        Boolean(cleanedTanggalInput) &&
+        isTransposedMonthDay(finalExtracted.tanggalNota, cleanedTanggalInput);
       const shouldEscalate =
         !finalExtracted.isReceiptReadable ||
         finalExtracted.nominalNota === null ||
         finalExtracted.nominalNota <= 0 ||
         !finalExtracted.tanggalNota ||
+        hasSuspiciousTransposedDateWithoutRaw ||
         finalExtracted.confidence < 75 ||
         (!finalExtracted.isNonStandardHandwritten && !finalExtracted.noTransaksiNota) ||
         (finalExtracted.isNonStandardHandwritten && finalExtracted.confidence < 85);
@@ -2379,6 +2393,7 @@ Pedoman penting pembacaan struk SPBU Indonesia:
                 fbExt.nominalNota !== null && fbExt.nominalNota > 0
                   ? fbExt.nominalNota
                   : finalExtracted.nominalNota,
+              tanggalNotaRaw: fbExt.tanggalNotaRaw || finalExtracted.tanggalNotaRaw,
               tanggalNota: fbExt.tanggalNota || finalExtracted.tanggalNota,
               waktuNota: fbExt.waktuNota || finalExtracted.waktuNota,
               platNomorNota: fbExt.platNomorNota || finalExtracted.platNomorNota,
@@ -2545,9 +2560,15 @@ const NON_BBM_RECEIPT_EXTRACTION_SCHEMA = {
             description:
               'Jenis/nama singkat bon, misal "Struk Tol Ramp TMII 1", "Struk Tol Ramp PG Timur", "Kuitansi Tulis Tangan Tol Bambu Apus", "Struk Parkir", "Nota Toko Bangunan".',
           },
+          tanggalRaw: {
+            type: Type.STRING,
+            description:
+              'Salin teks tanggal APA ADANYA persis seperti tercetak/tertulis pada bon TANPA mengubah urutan angka atau format (misal "08/12/2026", "08-12-26", "08 Des 2026"). Kosongkan "" jika tidak terbaca.',
+          },
           tanggal: {
             type: Type.STRING,
-            description: 'Tanggal transaksi bon dalam format YYYY-MM-DD jika terbaca, atau string kosong "" jika tidak terbaca.',
+            description:
+              'Tanggal transaksi bon dalam format YYYY-MM-DD mengikuti format Indonesia DD/MM/YYYY, DD-MM-YYYY, atau DD Bulan YYYY (BUKAN format US MM/DD/YYYY). Contoh: "08/12/2026" = 8 Desember 2026 -> "2026-12-08" (BUKAN "2026-08-12"). Kosongkan "" jika tidak terbaca.',
           },
           nominal: {
             type: Type.NUMBER,
@@ -2589,7 +2610,7 @@ const NON_BBM_RECEIPT_EXTRACTION_SCHEMA = {
               'Nomor resi/transaksi/gardu/shift atau 4-8 digit akhir nomor kartu e-Toll yang tercetak pada struk tol (misal "8841", "04-1209"). Kosongkan ("") jika tidak terbaca.',
           },
         },
-        required: ['jenis', 'tanggal', 'nominal', 'isHandwritten', 'catatan'],
+        required: ['jenis', 'tanggalRaw', 'tanggal', 'nominal', 'isHandwritten', 'catatan'],
       },
     },
     summary: {
@@ -2733,7 +2754,9 @@ Pedoman wajib agar pembacaan 100% akurat:
    - Baca angka pada kolom \`Rp ...\` (meski dicoret garis pengaman seperti \`// 17.000 //\`) DAN wajib cocokkan dengan teks **terbilang** (misal \`"Tujuh belas ribu rupiah"\` = \`17000\`).
    - Jika angka agak sulit dibaca namun tulisan terbilang terbaca jelas, prioritaskan nilai yang sesuai dengan terbilang.
    - Tandai \`isHandwritten: true\`.
-4. **Tanggal**: Konversi tanggal pada tiap bon ke format \`YYYY-MM-DD\` (format Indonesia biasanya DD/MM/YYYY atau DD Bulan YYYY). Jika tidak terbaca, isi \`""\`.
+4. **Tanggal (\`tanggalRaw\` & \`tanggal\`)**:
+   - Pertama, isi \`tanggalRaw\` dengan menyalin teks tanggal **PERSIS APA ADANYA** seperti tertera pada bon (contoh: \`"08/12/2026"\`, \`"08-12-26"\`, \`"08 Des 2026"\`). Jangan mengubah urutan angka.
+   - Kedua, konversi \`tanggal\` ke format \`YYYY-MM-DD\`. Penulisan tanggal di Indonesia **SELALU** \`DD/MM/YYYY\`, \`DD-MM-YYYY\`, \`DD.MM.YYYY\`, \`DD/MM/YY\`, atau \`DD Bulan YYYY\` (hari di depan, bulan di tengah — tidak lazim bulan di pinggir kiri / format US \`MM/DD/YYYY\`). Contoh: \`"08/12/2026"\` = **8 Desember 2026** → \`"2026-12-08"\`, **BUKAN** \`"2026-08-12"\`. Hanya anggap tahun di depan jika tertulis 4 digit tahun (\`YYYY-MM-DD\`). Jika tidak terbaca, isi \`""\`.
 5. **Nominal**: Isi angka bulat Rupiah (contoh: \`7500\`, \`5500\`, \`17000\`). Jika lembar bon benar-benar tidak terbaca nominalnya, jangan mengarang angka.
 6. **Confidence**: Berikan skor kejujuran 0–100 (turunkan di bawah 70 jika buram, terpotong, atau angka ragu).
 7. **Nota Terpotong / Tidak Sengaja Masuk Frame (\`isPartialEdge\`)**:

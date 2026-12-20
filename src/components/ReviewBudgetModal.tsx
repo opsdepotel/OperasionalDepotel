@@ -4,8 +4,9 @@
  */
 
 import React, { useState } from 'react';
-import { BudgetRequest, RequestStatus, SiteInfo, ItemReviewHistory, ItemStatus, UserProfile, Role } from '../types';
+import { BudgetRequest, RequestStatus, SiteInfo, ItemReviewHistory, ItemStatus, UserProfile, Role, UsageReportItem } from '../types';
 import { parseNumericValue } from '../lib/googleApi';
+import { checkUserMurniTransferGuard } from '../lib/uidMonitoringUtils';
 import { ItemHistoryModal } from './ItemHistoryModal';
 import { FormProgressOverlay } from './FormProgressOverlay';
 import { Shield, Check, X, AlertCircle, Coins, MessageSquare, MapPin, ExternalLink, History } from 'lucide-react';
@@ -16,6 +17,8 @@ interface ReviewBudgetModalProps {
   profiles?: UserProfile[];
   sites?: SiteInfo[];
   histories?: ItemReviewHistory[];
+  allRequests?: BudgetRequest[];
+  usageItems?: UsageReportItem[];
   role?: Role;
   onApprove: (approvedAmount: number, comment: string) => Promise<void>;
   onReject: (reason: string) => Promise<void>;
@@ -28,6 +31,8 @@ export const ReviewBudgetModal: React.FC<ReviewBudgetModalProps> = ({
   profiles = [],
   sites = [],
   histories = [],
+  allRequests = [],
+  usageItems = [],
   role,
   onApprove,
   onReject,
@@ -35,6 +40,10 @@ export const ReviewBudgetModal: React.FC<ReviewBudgetModalProps> = ({
 }) => {
   const requesterProfile = profiles.find(p => p.email.toLowerCase() === request.userEmail.toLowerCase());
   const isRequesterManagerOrFinance = requesterProfile?.role === Role.MANAGER || requesterProfile?.role === Role.FINANCE;
+  const userMurniApprovalGuard = React.useMemo(
+    () => checkUserMurniTransferGuard(requesterProfile, request, allRequests, usageItems),
+    [requesterProfile, request, allRequests, usageItems]
+  );
   const supervisorTitle = isRequesterManagerOrFinance ? 'Direktur' : 'Manager';
   const reviewerRoleTitle = role === Role.FINANCE ? 'Finance' : role === Role.DIREKTUR ? 'Direktur' : supervisorTitle;
   const displayReviewerRole = reviewerRoleTitle;
@@ -386,12 +395,25 @@ export const ReviewBudgetModal: React.FC<ReviewBudgetModalProps> = ({
         </div>
       )}
 
+      {userMurniApprovalGuard.isBlocked && (
+        <div className="bg-rose-50 border-2 border-rose-300 text-rose-900 rounded-xl p-3 text-xs flex items-start gap-2">
+          <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+          <div className="space-y-1">
+            <span className="font-bold text-rose-950 block">Persetujuan Dibatasi — Aturan User Murni</span>
+            <p className="text-[11px] leading-relaxed text-rose-800">
+              {userMurniApprovalGuard.reason} Silakan pilih <strong>Revisi Pengajuan</strong> atau minta pemohon melapor terlebih dahulu.
+            </p>
+          </div>
+        </div>
+      )}
+
       {/* Decision Selection */}
       {!action && (
         <div className="grid grid-cols-2 gap-3">
           <button
             onClick={() => setAction('APPROVE')}
-            className="py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs rounded-xl flex items-center justify-center gap-2 transition-all cursor-pointer shadow-sm shadow-emerald-50"
+            disabled={userMurniApprovalGuard.isBlocked}
+            className="py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs rounded-xl flex items-center justify-center gap-2 transition-all cursor-pointer shadow-sm shadow-emerald-50 disabled:bg-slate-300 disabled:cursor-not-allowed disabled:shadow-none"
           >
             <Check className="w-4 h-4" />
             <span>Setujui Pengajuan</span>

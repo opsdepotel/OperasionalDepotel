@@ -7,6 +7,7 @@ import React, { useState, useRef, useEffect } from 'react';
 import { BudgetRequest, RequestStatus, ItemReviewHistory, ItemStatus, UserProfile, Role, UsageReportItem } from '../types';
 import { parseNumericValue } from '../lib/googleApi';
 import { getFinanceApprovedAmount, getTransferBertahap } from '../App';
+import { checkUserMurniTransferGuard } from '../lib/uidMonitoringUtils';
 import { ItemHistoryModal } from './ItemHistoryModal';
 import { FormProgressOverlay } from './FormProgressOverlay';
 import { 
@@ -34,6 +35,7 @@ interface TransferModalProps {
   onReject?: (reason: string) => Promise<void>;
   histories?: ItemReviewHistory[];
   usageItems?: UsageReportItem[];
+  allRequests?: BudgetRequest[];
   onPreviewDocument?: (doc: { url: string; fileId?: string; title?: string }) => void;
   onClose: () => void;
   googleToken: string;
@@ -53,6 +55,7 @@ export const TransferModal: React.FC<TransferModalProps> = ({
   onReject,
   histories = [],
   usageItems = [],
+  allRequests = [],
   onPreviewDocument,
   onClose,
   googleToken,
@@ -68,6 +71,10 @@ export const TransferModal: React.FC<TransferModalProps> = ({
 
   const isTalangan = request.id.startsWith('OPT-') || request.id.startsWith('BBMDS') || request.id.startsWith('BBM_DurenSawit') || request.tipePengajuan === 'DANA_TALANGAN' || request.keterangan.startsWith('[DANA TALANGAN]');
   const isFinalTalanganTransfer = isTalangan && request.status === RequestStatus.PENDING_TALANGAN_TRANSFER;
+  const userMurniTransferGuard = React.useMemo(
+    () => checkUserMurniTransferGuard(requesterProfile, request, allRequests, usageItems),
+    [requesterProfile, request, allRequests, usageItems]
+  );
 
   // Active Mode: 'TRANSFER' or 'REVISE'
   const [activeMode, setActiveMode] = useState<'TRANSFER' | 'REVISE'>('TRANSFER');
@@ -221,6 +228,11 @@ export const TransferModal: React.FC<TransferModalProps> = ({
     // Mode TRANSFER
     const amt = parseNumericValue(transferredAmount);
     const projectedTotal = previousTransferredAmount + amt;
+
+    if (amt > 0 && userMurniTransferGuard.isBlocked) {
+      setError(userMurniTransferGuard.reason);
+      return;
+    }
 
     if (remainingAmount > 0 && amt <= 0 && previousTransferredAmount < targetTotal) {
       setError('Nominal transfer harus lebih besar dari Rp 0.');
@@ -948,10 +960,30 @@ export const TransferModal: React.FC<TransferModalProps> = ({
                       </div>
                     )}
 
+                    {userMurniTransferGuard.isBlocked && parseNumericValue(transferredAmount) > 0 && (
+                      <div className="p-3 bg-rose-50 border-2 border-rose-300 rounded-xl text-xs text-rose-900 space-y-1.5">
+                        <div className="flex items-start gap-2">
+                          <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                          <div className="space-y-1">
+                            <span className="font-bold text-rose-950 block">
+                              Transfer Diblokir — Aturan User Murni
+                            </span>
+                            <p className="text-[11px] leading-relaxed text-rose-800">
+                              {userMurniTransferGuard.reason} Gunakan tab <strong>Revisi / Tolak</strong> jika perlu mengembalikan pengajuan ini.
+                            </p>
+                          </div>
+                        </div>
+                      </div>
+                    )}
+
                     {/* Submit Button */}
                     <button
                       type="submit"
-                      disabled={isSubmitting || (targetTotal > 0 && previousTransferredAmount + parseNumericValue(transferredAmount) > targetTotal)}
+                      disabled={
+                        isSubmitting ||
+                        (userMurniTransferGuard.isBlocked && parseNumericValue(transferredAmount) > 0) ||
+                        (targetTotal > 0 && previousTransferredAmount + parseNumericValue(transferredAmount) > targetTotal)
+                      }
                       className={`w-full py-2.5 font-bold text-xs rounded-xl flex items-center justify-center gap-2 shadow-md transition-all cursor-pointer ${
                         targetTotal > 0 && (previousTransferredAmount + parseNumericValue(transferredAmount) >= targetTotal || isCloseTransferChecked)
                           ? 'bg-emerald-600 hover:bg-emerald-700 text-white shadow-emerald-100'

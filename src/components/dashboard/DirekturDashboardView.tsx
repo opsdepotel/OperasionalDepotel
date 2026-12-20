@@ -437,7 +437,7 @@ export const DirekturDashboardView: React.FC<DirekturDashboardViewProps> = ({
                 <span className="text-xs text-slate-500 font-medium">UID Belum Dilaporkan</span>
               </div>
               <p className="text-[10px] text-rose-600 font-medium mt-0.5">
-                {userMurniMonitoringStats.blockedCount} User Murni memiliki &gt; 1 UID belum dilaporkan (pengajuan diblokir)
+                {userMurniMonitoringStats.blockedCount} User Murni memiliki &ge; 1 UID belum dilaporkan (pengajuan diblokir)
               </p>
             </div>
             <div className="w-12 h-12 rounded-xl bg-purple-100 text-purple-700 flex items-center justify-center shrink-0 shadow-sm">

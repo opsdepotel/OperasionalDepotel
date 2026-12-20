@@ -483,7 +483,7 @@ export const FinanceDashboardView: React.FC<FinanceDashboardViewProps> = ({
                     <span className="text-xs text-slate-400 font-normal">UID Belum Lapor</span>
                   </span>
                   <p className="text-[11px] font-bold text-rose-600 mt-0.5">
-                    {userMurniMonitoringStats.blockedCount} User Murni memiliki &gt; 1 UID belum dilaporkan
+                    {userMurniMonitoringStats.blockedCount} User Murni memiliki &ge; 1 UID belum dilaporkan
                   </p>
                 </div>
                 <div className="w-11 h-11 rounded-2xl bg-indigo-50 text-indigo-600 flex items-center justify-center shrink-0 shadow-sm group-hover:scale-105 transition-transform">
