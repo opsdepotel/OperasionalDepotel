@@ -396,12 +396,12 @@ export const ReviewBudgetModal: React.FC<ReviewBudgetModalProps> = ({
       )}
 
       {userMurniApprovalGuard.isBlocked && (
-        <div className="bg-rose-50 border-2 border-rose-300 text-rose-900 rounded-xl p-3 text-xs flex items-start gap-2">
-          <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+        <div className="bg-amber-50 border border-amber-300 text-amber-900 rounded-xl p-3 text-xs flex items-start gap-2">
+          <AlertCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
           <div className="space-y-1">
-            <span className="font-bold text-rose-950 block">Persetujuan Dibatasi — Aturan User Murni</span>
-            <p className="text-[11px] leading-relaxed text-rose-800">
-              {userMurniApprovalGuard.reason} Silakan pilih <strong>Revisi Pengajuan</strong> atau minta pemohon melapor terlebih dahulu.
+            <span className="font-bold text-amber-950 block">Catatan — Pemohon Masih Memiliki UID Belum Dilaporkan</span>
+            <p className="text-[11px] leading-relaxed text-amber-800">
+              {userMurniApprovalGuard.reason} Persetujuan tetap dapat dilakukan, namun <strong>transfer oleh Finance akan diblokir</strong> sampai laporan nota UID tersebut diselesaikan.
             </p>
           </div>
         </div>
@@ -412,8 +412,7 @@ export const ReviewBudgetModal: React.FC<ReviewBudgetModalProps> = ({
         <div className="grid grid-cols-2 gap-3">
           <button
             onClick={() => setAction('APPROVE')}
-            disabled={userMurniApprovalGuard.isBlocked}
-            className="py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs rounded-xl flex items-center justify-center gap-2 transition-all cursor-pointer shadow-sm shadow-emerald-50 disabled:bg-slate-300 disabled:cursor-not-allowed disabled:shadow-none"
+            className="py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs rounded-xl flex items-center justify-center gap-2 transition-all cursor-pointer shadow-sm shadow-emerald-50"
           >
             <Check className="w-4 h-4" />
             <span>Setujui Pengajuan</span>

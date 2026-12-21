@@ -247,24 +247,12 @@ export function checkUserMurniSubmissionStatus(
   const unreportedUids = getUnreportedTransferredRequests(userProfile.email, requests, usageItems);
   const queuedUids = getQueuedActiveRequestsForUserMurni(userProfile.email, requests, usageItems);
   const evaluation = evaluateUserMurniBlocking(unreportedUids);
-  const isBlockedByQueue = queuedUids.length > 0;
-  const isBlocked = evaluation.isBlocked || isBlockedByQueue;
+  // Aturan terbaru: User Murni tetap boleh mengajukan OP- atau OPT- selama belum memiliki
+  // UID berstatus TRANSFERRED (non-BBM) yang belum dilaporkan. Antrean belum ditransfer tidak memblokir.
+  const isBlockedByQueue = false;
+  const isBlocked = evaluation.isBlocked;
 
-  const seenIds = new Set<string>();
-  const blockingUids: BudgetRequest[] = [];
-  for (const r of [...unreportedUids, ...queuedUids]) {
-    const key = (r.id || '').trim().toUpperCase();
-    if (key && !seenIds.has(key)) {
-      seenIds.add(key);
-      blockingUids.push(r);
-    }
-  }
-
-  const blockReasonShort = evaluation.isBlockedByCount
-    ? '≥ 1 UID Belum Lapor'
-    : isBlockedByQueue
-      ? '≥ 1 Pengajuan Aktif'
-      : '';
+  const blockReasonShort = evaluation.isBlockedByCount ? '≥ 1 UID Belum Lapor' : '';
 
   return {
     ...evaluation,
@@ -274,8 +262,8 @@ export function checkUserMurniSubmissionStatus(
     unreportedUids,
     queuedUids,
     queuedCount: queuedUids.length,
-    blockingUids,
-    blockingCount: blockingUids.length
+    blockingUids: unreportedUids,
+    blockingCount: unreportedUids.length
   };
 }
 

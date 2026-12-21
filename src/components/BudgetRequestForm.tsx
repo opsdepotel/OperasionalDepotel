@@ -283,17 +283,11 @@ export const BudgetRequestForm: React.FC<BudgetRequestFormProps> = ({
       finalAmount = initialRequest ? parseNumericValue(jumlahPengajuan) : talanganAmount;
     }
 
-    // Enforcement: User Murni Pembatasan (UID Belum Dilaporkan >= 1 atau Pengajuan Aktif >= 1, termasuk OPT-)
+    // Enforcement: User Murni Pembatasan (hanya jika memiliki >= 1 UID berstatus TRANSFERRED belum dilaporkan)
     if (userMurniStatus.isBlocked && !initialRequest) {
-      if (userMurniStatus.isBlockedByCount) {
-        setError(
-          `Pengajuan Dibatasi: Anda memiliki ${userMurniStatus.count} UID sudah ditransfer yang belum dilaporkan. Sesuai aturan sistem, User Murni tidak dapat membuat Pengajuan Operasional maupun Dana Talangan baru jika memiliki minimal 1 UID (≥ 1 UID) belum dilaporkan.`
-        );
-      } else {
-        setError(
-          `Pengajuan Dibatasi: Anda masih memiliki ${userMurniStatus.queuedCount} pengajuan aktif (${userMurniStatus.queuedUids.map(u => u.id).join(', ')}) yang sedang menunggu persetujuan/transfer. Selesaikan pengajuan tersebut terlebih dahulu sebelum membuat Pengajuan Operasional maupun Dana Talangan baru.`
-        );
-      }
+      setError(
+        `Pengajuan Dibatasi: Anda memiliki ${userMurniStatus.count} UID berstatus TRANSFERRED yang belum dilaporkan. Sesuai aturan sistem, User Murni tidak dapat membuat Pengajuan Operasional maupun Dana Talangan baru jika memiliki minimal 1 UID (≥ 1 UID) sudah ditransfer yang belum dilaporkan.`
+      );
       return;
     }
 
@@ -438,36 +432,27 @@ export const BudgetRequestForm: React.FC<BudgetRequestFormProps> = ({
           </div>
         )}
 
-        {/* Banner Peringatan Pembatasan User Murni (>= 1 UID Belum Dilaporkan atau >= 1 Pengajuan Aktif) */}
+        {/* Banner Peringatan Pembatasan User Murni (>= 1 UID TRANSFERRED Belum Dilaporkan) */}
         {userMurniStatus.isBlocked && !initialRequest && (
           <div className="bg-rose-50 border-2 border-rose-300 text-rose-900 rounded-2xl p-4 text-xs space-y-2 shadow-xs animate-slide-up">
             <div className="flex items-start gap-2.5">
               <AlertTriangle className="w-5 h-5 text-rose-600 shrink-0 mt-0.5" />
               <div>
                 <h4 className="font-bold text-rose-950 font-display">
-                  Pengajuan Dibatasi ({userMurniStatus.blockReasonShort || `${userMurniStatus.blockingCount} UID Aktif`})
+                  Pengajuan Dibatasi ({userMurniStatus.blockReasonShort || `${userMurniStatus.count} UID Belum Lapor`})
                 </h4>
                 <p className="text-[11px] text-rose-800 mt-1 leading-relaxed">
-                  {userMurniStatus.isBlockedByCount ? (
-                    <>
-                      Anda memiliki <strong>{userMurniStatus.count} UID</strong> yang sudah ditransfer oleh Finance dengan total{' '}
-                      <strong>
-                        {new Intl.NumberFormat('id-ID', { style: 'currency', currency: 'IDR', minimumFractionDigits: 0 }).format(userMurniStatus.totalTransferredAmount)}
-                      </strong>{' '}
-                      namun belum dilaporkan sama sekali.
-                    </>
-                  ) : (
-                    <>
-                      Anda masih memiliki <strong>{userMurniStatus.queuedCount} pengajuan aktif</strong> yang sedang menunggu persetujuan / transfer.
-                    </>
-                  )}{' '}
-                  Sesuai aturan sistem, User Murni tidak dapat membuat Pengajuan Operasional maupun Dana Talangan (OPT-) baru sebelum pengajuan tersebut diselesaikan/dilaporkan.
+                  Anda memiliki <strong>{userMurniStatus.count} UID</strong> berstatus <strong>TRANSFERRED</strong> dengan total{' '}
+                  <strong>
+                    {new Intl.NumberFormat('id-ID', { style: 'currency', currency: 'IDR', minimumFractionDigits: 0 }).format(userMurniStatus.totalTransferredAmount)}
+                  </strong>{' '}
+                  namun belum dilaporkan sama sekali. Sesuai aturan sistem, User Murni tidak dapat membuat Pengajuan Operasional maupun Dana Talangan (OPT-) baru sebelum laporan nota untuk UID tersebut diselesaikan.
                 </p>
               </div>
             </div>
             <div className="pt-2 border-t border-rose-200 flex flex-wrap gap-1.5 items-center">
-              <span className="text-[10px] font-bold text-rose-700">UID Perlu Diselesaikan:</span>
-              {userMurniStatus.blockingUids.map(u => (
+              <span className="text-[10px] font-bold text-rose-700">UID Belum Dilaporkan:</span>
+              {userMurniStatus.unreportedUids.map(u => (
                 <span key={u.id} className="bg-white text-rose-800 px-2 py-0.5 rounded font-mono font-bold text-[10px] border border-rose-300">
                   {u.id}
                 </span>

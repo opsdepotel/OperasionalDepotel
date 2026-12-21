@@ -3207,17 +3207,6 @@ export default function App() {
 
     // Anti race-condition guard: verify latest status directly from Google Sheets before writing
     const liveReq = await verifyLiveBudgetRequestForReview(reviewBudgetReq, isFinance);
-
-    // Opsi 3 (Hilir): Cegah persetujuan pengajuan baru jika User Murni sudah punya >= 1 UID lain yang ditransfer & belum dilaporkan
-    const requesterProfile = profiles.find(
-      p => (p.email || '').trim().toLowerCase() === (liveReq.userEmail || '').trim().toLowerCase()
-    );
-    const approvalGuard = checkUserMurniTransferGuard(requesterProfile, liveReq, requests, usageItems);
-    if (approvalGuard.isBlocked) {
-      setError(approvalGuard.reason);
-      throw new Error(approvalGuard.reason);
-    }
-
     const isApprovedFull = approvedAmount === liveReq.jumlahPengajuan;
 
     const updated: BudgetRequest = isFinance ? {
@@ -6456,7 +6445,7 @@ export default function App() {
 
                         return (activeRole === Role.USER || ((activeRole === Role.MANAGER || activeRole === Role.FINANCE) && dashboardTab === 'SUBMISSION')) && statusFilter !== RequestStatus.APPROVED && statusFilter !== 'REPORTING' && statusFilter !== RequestStatus.CLOSED && statusFilter !== 'CLOSED' && statusFilter !== 'TRANSFERRED' && statusFilter !== RequestStatus.TRANSFERRED && (
                           <div className="space-y-2 pt-1">
-                            {/* Peringatan Pembatasan Pengajuan (Role USER Murni: UID Belum Lapor & Antrean Aktif OP-/OPT-) */}
+                            {/* Peringatan Pembatasan Pengajuan (Role USER Murni: hanya >= 1 UID TRANSFERRED belum dilaporkan) */}
                             {currentUserMurniStatus.isBlocked && (
                               <div className="bg-rose-50 border border-rose-300 rounded-2xl p-3 text-xs text-rose-900 space-y-1.5 shadow-2xs animate-slide-up">
                                 <div className="flex items-start gap-2">
@@ -6467,25 +6456,11 @@ export default function App() {
                                         Pengajuan Baru Dibatasi
                                       </span>
                                       <span className="bg-rose-200 text-rose-800 text-[10px] font-extrabold px-1.5 py-0.5 rounded font-mono">
-                                        {currentUserMurniStatus.isBlockedByCount
-                                          ? `${currentUserMurniStatus.count} UID Belum Lapor`
-                                          : `${currentUserMurniStatus.queuedCount} Pengajuan Aktif`}
+                                        {currentUserMurniStatus.count} UID Belum Lapor
                                       </span>
                                     </div>
                                     <p className="text-[11px] text-rose-800 mt-0.5 leading-relaxed">
-                                      {currentUserMurniStatus.isBlockedByCount && currentUserMurniStatus.isBlockedByQueue ? (
-                                        <>
-                                          Anda memiliki <strong>{currentUserMurniStatus.count} UID</strong> sudah ditransfer yang belum dilaporkan dan <strong>{currentUserMurniStatus.queuedCount} pengajuan aktif</strong> (OP-/OPT-) yang sedang diproses. Sesuai aturan sistem, pengajuan baru diblokir sampai seluruh laporan nota diselesaikan.
-                                        </>
-                                      ) : currentUserMurniStatus.isBlockedByCount ? (
-                                        <>
-                                          Anda memiliki <strong>{currentUserMurniStatus.count} UID</strong> yang sudah ditransfer dan belum dilaporkan sama sekali. Sesuai aturan sistem, pengajuan baru (OP- maupun OPT-) diblokir sampai laporan nota diselesaikan.
-                                        </>
-                                      ) : (
-                                        <>
-                                          Anda masih memiliki <strong>{currentUserMurniStatus.queuedCount} pengajuan aktif</strong> (OP-/OPT-) yang sedang menunggu persetujuan atau transfer. Sesuai aturan sistem, pengajuan baru diblokir sampai pengajuan tersebut selesai diproses dan dilaporkan.
-                                        </>
-                                      )}
+                                      Anda memiliki <strong>{currentUserMurniStatus.count} UID</strong> berstatus <strong>TRANSFERRED</strong> yang belum dilaporkan sama sekali. Sesuai aturan sistem, pengajuan baru (OP- maupun OPT-) diblokir sampai laporan nota diselesaikan.
                                     </p>
                                   </div>
                                 </div>
@@ -8350,13 +8325,13 @@ export default function App() {
                 Pengajuan Tidak Dapat Diproses
               </h3>
               <p className="text-xs text-slate-500 mt-1 leading-relaxed">
-                Anda masih memiliki <strong>{userMurniBlockedModalInfo.count} UID</strong> yang belum selesai dilaporkan atau sedang dalam proses persetujuan/transfer (termasuk Dana Talangan OPT-).
+                Anda masih memiliki <strong>{userMurniBlockedModalInfo.count} UID</strong> berstatus <strong>TRANSFERRED</strong> yang belum Anda laporkan sama sekali (0 nota).
               </p>
             </div>
 
             <div className="bg-rose-50 border border-rose-200 rounded-2xl p-3.5 text-left space-y-1.5">
               <span className="text-[10px] font-bold text-rose-700 uppercase tracking-wider block">
-                Daftar UID Yang Membatasi:
+                Daftar UID Belum Dilaporkan:
               </span>
               <div className="flex flex-wrap gap-1.5">
                 {userMurniBlockedModalInfo.uids.map(uid => (
@@ -8368,7 +8343,7 @@ export default function App() {
             </div>
 
             <p className="text-[11px] text-slate-500 leading-relaxed font-medium">
-              Sesuai aturan sistem, User Murni hanya diperbolehkan memiliki 1 pengajuan aktif dan tidak dapat membuat pengajuan baru (OP- maupun OPT-) jika memiliki minimal 1 UID (&ge; 1 UID) yang belum dilaporkan atau sedang menunggu persetujuan/transfer. Harap selesaikan proses dan unggah nota pemakaian untuk UID di atas terlebih dahulu.
+              Sesuai aturan sistem, User Murni tidak dapat membuat pengajuan baru (OP- maupun OPT-) jika memiliki minimal 1 UID (&ge; 1 UID) berstatus TRANSFERRED yang belum dilaporkan. Harap unggah nota pemakaian untuk UID di atas terlebih dahulu.
             </p>
 
             <button
