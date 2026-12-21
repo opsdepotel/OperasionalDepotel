@@ -1080,19 +1080,75 @@ async function expandSheetGridRows(
 }
 
 /**
- * Executes a Google Sheets values:append using insertDataOption=INSERT_ROWS so new rows are
- * always inserted cleanly instead of overwriting existing rows or failing at the last grid row.
- * If Google Sheets still returns HTTP 400 due to grid limits, automatically expands the sheet grid
- * (+500 rows, plus any missing columns) and retries once.
+ * Reads Column A of a sheet once to determine:
+ * - lastNonEmptyRow (1-indexed, minimum 1 for header) so appends ALWAYS anchor below the
+ *   last real row rather than splitting the table at a blank gap left by :clear / manual deletes.
+ * - matchingRowById (optional lookup for idempotent retries & uniqueness checks).
+ */
+async function readSheetColAForSafeWrite(
+  token: string,
+  spreadsheetId: string,
+  sheetTitle: string
+): Promise<{ lastNonEmptyRow: number; colARows: any[][]; rowByIdUpper: Map<string, number> }> {
+  const formattedSheet = formatA1SheetRange(sheetTitle);
+  const res = await fetch(
+    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodeURIComponent(`${formattedSheet}!A:A`)}`,
+    { cache: 'no-store', headers: { Authorization: `Bearer ${token}` } }
+  );
+  if (res.status === 401) {
+    throw new Error('[HTTP 401] Request had invalid authentication credentials.');
+  }
+  if (!res.ok) {
+    throw new Error(`Gagal membaca kolom ID sheet ${sheetTitle}.`);
+  }
+  const data = await res.json();
+  const colARows: any[][] = Array.isArray(data?.values) ? data.values : [];
+  let lastNonEmptyRow = 1;
+  const rowByIdUpper = new Map<string, number>();
+  for (let i = 0; i < colARows.length; i++) {
+    const cell = String(colARows[i]?.[0] ?? '').trim();
+    if (cell) {
+      lastNonEmptyRow = i + 1;
+      if (i >= 1) {
+        const key = cell.toUpperCase();
+        if (!rowByIdUpper.has(key)) {
+          rowByIdUpper.set(key, i); // 0-indexed
+        }
+      }
+    }
+  }
+  return { lastNonEmptyRow, colARows, rowByIdUpper };
+}
+
+/**
+ * Executes a Google Sheets values:append strictly AFTER the last non-empty row in Column A
+ * using insertDataOption=INSERT_ROWS so new rows are always inserted cleanly at the bottom
+ * instead of overwriting existing rows or splitting the table at blank gaps.
+ * If Google Sheets returns HTTP 400 due to grid limits, expands the grid (+500 rows) and retries once.
  */
 async function appendSheetRowsSafe(
   token: string,
   spreadsheetId: string,
   sheetTitle: string,
   rows: any[][],
-  valueInputOption: 'USER_ENTERED' | 'RAW' = 'USER_ENTERED'
+  valueInputOption: 'USER_ENTERED' | 'RAW' = 'USER_ENTERED',
+  options?: { knownAnchorRow?: number }
 ): Promise<Response> {
-  const formattedRange = encodeURIComponent(`${formatA1SheetRange(sheetTitle)}!A1`);
+  const formattedSheet = formatA1SheetRange(sheetTitle);
+  let anchorRow =
+    options?.knownAnchorRow && options.knownAnchorRow >= 1 ? Math.floor(options.knownAnchorRow) : 0;
+
+  if (anchorRow < 1) {
+    try {
+      const colInfo = await readSheetColAForSafeWrite(token, spreadsheetId, sheetTitle);
+      anchorRow = colInfo.lastNonEmptyRow;
+    } catch {
+      // Fallback to A1 only if pre-read fails (still uses INSERT_ROWS, never OVERWRITE)
+      anchorRow = 1;
+    }
+  }
+
+  const formattedRange = encodeURIComponent(`${formattedSheet}!A${anchorRow}`);
   const url = `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${formattedRange}:append?valueInputOption=${valueInputOption}&insertDataOption=INSERT_ROWS`;
 
   const doAppend = () =>
@@ -3148,25 +3204,46 @@ export async function createBudgetRequest(
     });
 
     let appendRes = await appendSheetRowsSafe(token, spreadsheetId, 'Pengajuan', [rowData], 'USER_ENTERED');
+    let recoveredRowIdx = -1;
 
-    // Auto-retry once on transient network/sheet error
+    // Idempotent auto-retry: before retrying on error, check Col A so timeout/5xx never creates a duplicate row
     if (!appendRes.ok) {
       await new Promise(resolve => setTimeout(resolve, 600));
-      appendRes = await appendSheetRowsSafe(token, spreadsheetId, 'Pengajuan', [rowData], 'USER_ENTERED');
+      try {
+        const colInfo = await readSheetColAForSafeWrite(token, spreadsheetId, 'Pengajuan');
+        const existingIdx = colInfo.rowByIdUpper.get(req.id.toUpperCase());
+        if (typeof existingIdx === 'number' && existingIdx >= 1) {
+          recoveredRowIdx = existingIdx;
+        } else {
+          appendRes = await appendSheetRowsSafe(token, spreadsheetId, 'Pengajuan', [rowData], 'USER_ENTERED', {
+            knownAnchorRow: colInfo.lastNonEmptyRow
+          });
+        }
+      } catch {
+        appendRes = await appendSheetRowsSafe(token, spreadsheetId, 'Pengajuan', [rowData], 'USER_ENTERED');
+      }
     }
 
-    if (!appendRes.ok) {
+    if (recoveredRowIdx === -1 && !appendRes.ok) {
       const txt = await appendRes.text();
       throw new Error(`Gagal menyimpan pengajuan: ${txt}`);
     }
 
-    try {
-      const appendJson = await appendRes.json().catch(() => null);
-      const appendedRowIdx = parseStartRowIndexFromUpdatedRange(appendJson?.updates?.updatedRange);
-      if (appendedRowIdx >= 1) {
-        setCachedSheetRowIndex(spreadsheetId, 'Pengajuan', req.id, appendedRowIdx);
+    if (recoveredRowIdx >= 1) {
+      setCachedSheetRowIndex(spreadsheetId, 'Pengajuan', req.id, recoveredRowIdx);
+    } else {
+      try {
+        const appendJson = await appendRes.json().catch(() => null);
+        const appendedRowIdx = parseStartRowIndexFromUpdatedRange(appendJson?.updates?.updatedRange);
+        if (appendedRowIdx >= 1) {
+          shiftOrRecordCachedRowOnInsert(spreadsheetId, 'Pengajuan', req.id, appendedRowIdx, 1);
+        } else {
+          clearSheetRowIndexCache(spreadsheetId, 'Pengajuan');
+        }
+      } catch {
+        clearSheetRowIndexCache(spreadsheetId, 'Pengajuan');
       }
-    } catch {}
+    }
 
     patchClientHistoriesOnRequestChange('upsert', req.id, req.status);
     notifyServerHistoryCachePatched({
@@ -3282,6 +3359,44 @@ function setCachedSheetRowIndex(
   }
 }
 
+/**
+ * Shifts any cached row indices >= insertedRowIdx down by +rowCount after an INSERT_ROWS append,
+ * keeping cached row numbers accurate even if a row was inserted above existing entries.
+ */
+function shiftOrRecordCachedRowOnInsert(
+  spreadsheetId: string,
+  sheetName: string,
+  targetValue: string,
+  insertedRowIdx: number,
+  rowCount: number
+): void {
+  if (!spreadsheetId || !sheetName || !Number.isFinite(insertedRowIdx) || insertedRowIdx < 1) {
+    clearSheetRowIndexCache(spreadsheetId, sheetName);
+    return;
+  }
+  const key = getSheetRowIndexCacheKey(spreadsheetId, sheetName);
+  const entry = sheetRowIndexCache.get(key);
+  const now = Date.now();
+  const idUpper = String(targetValue || '').trim().toUpperCase();
+  if (entry && now - entry.seededAt < SHEET_ROW_INDEX_TTL_MS) {
+    if (rowCount > 0 && (!idUpper || !entry.rowsById.has(idUpper))) {
+      for (const [k, idx] of entry.rowsById.entries()) {
+        if (idx >= insertedRowIdx) {
+          entry.rowsById.set(k, idx + rowCount);
+        }
+      }
+    }
+    if (idUpper) {
+      entry.rowsById.set(idUpper, insertedRowIdx);
+    }
+    entry.seededAt = now;
+  } else if (idUpper) {
+    const rowsById = new Map<string, number>();
+    rowsById.set(idUpper, insertedRowIdx);
+    sheetRowIndexCache.set(key, { rowsById, seededAt: now });
+  }
+}
+
 function deleteCachedSheetRowIndex(
   spreadsheetId: string,
   sheetName: string,
@@ -3343,20 +3458,11 @@ function findRowIndexByHeaderAndValue(
     }
   }
 
-  // 2. Fallback: Search column 0
+  // 2. Fallback: Search column 0 only (NEVER scan unrelated text columns like Keterangan/Catatan)
   for (let i = 1; i < rows.length; i++) {
-    const cellVal = String(rows[i][0] || '').trim().toLowerCase();
+    const cellVal = String(rows[i]?.[0] || '').trim().toLowerCase();
     if (cellVal === normalizedTarget) {
       return i;
-    }
-  }
-
-  // 3. Fallback: Search all cells across all rows
-  for (let i = 1; i < rows.length; i++) {
-    for (let j = 0; j < rows[i].length; j++) {
-      if (String(rows[i][j] || '').trim().toLowerCase() === normalizedTarget) {
-        return i;
-      }
     }
   }
 
@@ -3421,6 +3527,73 @@ async function findRowIndexFast(
   return findRowIndexByHeaderAndValue(rows, primaryHeader, targetValue, fallbackHeaders);
 }
 
+/**
+ * Verify-Before-Write Guard: reads Column A of the candidate row directly from Google Sheets
+ * and confirms it matches expectedId. Prevents stale caches or external row shifts from ever
+ * overwriting the wrong row.
+ */
+async function verifySheetRowIdMatches(
+  token: string,
+  spreadsheetId: string,
+  sheetName: string,
+  rowIdx0Based: number,
+  expectedId: string
+): Promise<boolean> {
+  if (rowIdx0Based < 1 || !expectedId) return false;
+  const formattedSheet = formatA1SheetRange(sheetName);
+  const sheetRowNum = rowIdx0Based + 1;
+  const res = await fetch(
+    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodeURIComponent(`${formattedSheet}!A${sheetRowNum}`)}`,
+    { cache: 'no-store', headers: { Authorization: `Bearer ${token}` } }
+  );
+  if (res.status === 401) {
+    throw new Error('[HTTP 401] Request had invalid authentication credentials.');
+  }
+  if (!res.ok) return false;
+  const data = await res.json();
+  const liveCell = String(data?.values?.[0]?.[0] ?? '').trim().toUpperCase();
+  return liveCell === expectedId.trim().toUpperCase();
+}
+
+/**
+ * Resolves a verified 0-based row index for destructive/mutating operations (update or delete).
+ * If the cached index fails live Column A verification, clears cache and performs a fresh
+ * live scan so a shifted row can never be overwritten.
+ */
+async function resolveVerifiedRowIndexForWrite(
+  token: string,
+  spreadsheetId: string,
+  sheetName: string,
+  primaryHeader: string,
+  targetValue: string,
+  fallbackHeaders: string[],
+  readErrorMessage: string
+): Promise<number> {
+  const cachedIdx = getCachedSheetRowIndex(spreadsheetId, sheetName, targetValue);
+  if (cachedIdx !== -1) {
+    const matches = await verifySheetRowIdMatches(token, spreadsheetId, sheetName, cachedIdx, targetValue);
+    if (matches) {
+      return cachedIdx;
+    }
+    console.warn(
+      `[resolveVerifiedRowIndexForWrite] Stale cached row ${cachedIdx + 1} for ${sheetName} ID ${targetValue}; re-scanning live sheet.`
+    );
+    clearSheetRowIndexCache(spreadsheetId, sheetName);
+  }
+
+  const liveIdx = await findRowIndexFast(
+    token,
+    spreadsheetId,
+    sheetName,
+    primaryHeader,
+    targetValue,
+    fallbackHeaders,
+    readErrorMessage,
+    { skipCache: true }
+  );
+  return liveIdx;
+}
+
 // Update Budget Request
 export async function updateBudgetRequest(token: string, spreadsheetId: string, req: BudgetRequest): Promise<void> {
   if (token === 'mock_demo_token') {
@@ -3433,7 +3606,7 @@ export async function updateBudgetRequest(token: string, spreadsheetId: string, 
     return;
   }
 
-  const rowIdx = await findRowIndexFast(
+  const rowIdx = await resolveVerifiedRowIndexForWrite(
     token,
     spreadsheetId,
     'Pengajuan',
@@ -3737,31 +3910,77 @@ export async function createUsageItem(token: string, spreadsheetId: string, item
   const nowTimestamp = item.timestamp ? formatTimestamp(item.timestamp) : formatTimestamp(new Date());
   item.timestamp = nowTimestamp;
 
+  // Check live Column A once for: (1) ItemUID collision safety and (2) exact bottom row anchor
+  let anchorRow = 1;
+  try {
+    const colInfo = await readSheetColAForSafeWrite(token, spreadsheetId, 'Laporan');
+    anchorRow = colInfo.lastNonEmptyRow;
+    let finalId = String(item.id || '').trim();
+    if (!finalId || colInfo.rowByIdUpper.has(finalId.toUpperCase())) {
+      let candidate = `ITEM-${Date.now()}-${Math.floor(100000 + Math.random() * 900000)}`;
+      let attempts = 0;
+      while (colInfo.rowByIdUpper.has(candidate.toUpperCase()) && attempts < 20) {
+        candidate = `ITEM-${Date.now()}-${Math.floor(100000 + Math.random() * 900000)}`;
+        attempts++;
+      }
+      finalId = candidate;
+      item.id = finalId;
+    }
+  } catch {
+    // Keep anchorRow=1 fallback; appendSheetRowsSafe still uses INSERT_ROWS
+    if (!item.id) {
+      item.id = `ITEM-${Date.now()}-${Math.floor(100000 + Math.random() * 900000)}`;
+    }
+  }
+
   const liveHeaders = await getLiveLaporanHeaders(token, spreadsheetId);
   const rowData = buildLaporanRowForHeaders(liveHeaders, item, nowTimestamp);
 
-  let appendRes = await appendSheetRowsSafe(token, spreadsheetId, 'Laporan', [rowData], 'USER_ENTERED');
+  let appendRes = await appendSheetRowsSafe(token, spreadsheetId, 'Laporan', [rowData], 'USER_ENTERED', {
+    knownAnchorRow: anchorRow
+  });
+  let recoveredRowIdx = -1;
 
-  // Auto-retry once on transient network error
+  // Idempotent auto-retry: verify Col A before retrying so timeout/5xx never appends a duplicate ItemUID
   if (!appendRes.ok) {
     await new Promise(resolve => setTimeout(resolve, 600));
-    appendRes = await appendSheetRowsSafe(token, spreadsheetId, 'Laporan', [rowData], 'USER_ENTERED');
+    try {
+      const colInfo = await readSheetColAForSafeWrite(token, spreadsheetId, 'Laporan');
+      const existingIdx = colInfo.rowByIdUpper.get(item.id.toUpperCase());
+      if (typeof existingIdx === 'number' && existingIdx >= 1) {
+        recoveredRowIdx = existingIdx;
+      } else {
+        appendRes = await appendSheetRowsSafe(token, spreadsheetId, 'Laporan', [rowData], 'USER_ENTERED', {
+          knownAnchorRow: colInfo.lastNonEmptyRow
+        });
+      }
+    } catch {
+      appendRes = await appendSheetRowsSafe(token, spreadsheetId, 'Laporan', [rowData], 'USER_ENTERED');
+    }
   }
 
-  if (!appendRes.ok) {
+  if (recoveredRowIdx === -1 && !appendRes.ok) {
     throw new Error('Gagal menyimpan item laporan.');
   }
 
   let updatedRangeStr = '';
-  let appendedRowIdx = -1;
-  try {
-    const appendJson = await appendRes.json().catch(() => null);
-    updatedRangeStr = String(appendJson?.updates?.updatedRange || '');
-    appendedRowIdx = parseStartRowIndexFromUpdatedRange(updatedRangeStr);
-    if (appendedRowIdx >= 1) {
-      setCachedSheetRowIndex(spreadsheetId, 'Laporan', item.id, appendedRowIdx);
+  let appendedRowIdx = recoveredRowIdx;
+  if (recoveredRowIdx >= 1) {
+    setCachedSheetRowIndex(spreadsheetId, 'Laporan', item.id, recoveredRowIdx);
+  } else {
+    try {
+      const appendJson = await appendRes.json().catch(() => null);
+      updatedRangeStr = String(appendJson?.updates?.updatedRange || '');
+      appendedRowIdx = parseStartRowIndexFromUpdatedRange(updatedRangeStr);
+      if (appendedRowIdx >= 1) {
+        shiftOrRecordCachedRowOnInsert(spreadsheetId, 'Laporan', item.id, appendedRowIdx, 1);
+      } else {
+        clearSheetRowIndexCache(spreadsheetId, 'Laporan');
+      }
+    } catch {
+      clearSheetRowIndexCache(spreadsheetId, 'Laporan');
     }
-  } catch {}
+  }
 
   patchClientUsageCachesOnUpsert([item]);
   await notifyServerUsageCachePatched(
@@ -3789,7 +4008,7 @@ export async function updateUsageItem(token: string, spreadsheetId: string, item
   }
 
   const [rowIdx, liveHeaders] = await Promise.all([
-    findRowIndexFast(
+    resolveVerifiedRowIndexForWrite(
       token,
       spreadsheetId,
       'Laporan',
@@ -3865,6 +4084,46 @@ export async function batchUpdateUsageItems(
   }
 
   const liveHeadersPromise = getLiveLaporanHeaders(token, spreadsheetId);
+
+  // Verify-Before-Write Guard for cached rows: batch-check live Col A IDs in 1 single batchGet
+  if (!hasCacheMiss && items.length > 0) {
+    const checkRanges = items
+      .map(it => {
+        const idLower = String(it.id || '').trim().toLowerCase();
+        const rIdx = rowIndexMap.get(idLower);
+        return typeof rIdx === 'number' && rIdx >= 1
+          ? `ranges=${encodeURIComponent(`Laporan!A${rIdx + 1}`)}`
+          : '';
+      })
+      .filter(Boolean);
+    if (checkRanges.length > 0) {
+      const verifyRes = await fetch(
+        `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values:batchGet?${checkRanges.join('&')}`,
+        { cache: 'no-store', headers: { Authorization: `Bearer ${token}` } }
+      );
+      if (verifyRes.status === 401) {
+        throw new Error('[HTTP 401] Request had invalid authentication credentials.');
+      }
+      if (!verifyRes.ok) {
+        hasCacheMiss = true;
+      } else {
+        const verifyJson = await verifyRes.json();
+        const ranges: any[] = Array.isArray(verifyJson?.valueRanges) ? verifyJson.valueRanges : [];
+        for (let idx = 0; idx < items.length; idx++) {
+          const expectedUpper = String(items[idx].id || '').trim().toUpperCase();
+          const liveCellUpper = String(ranges[idx]?.values?.[0]?.[0] ?? '').trim().toUpperCase();
+          if (liveCellUpper !== expectedUpper) {
+            console.warn(
+              `[batchUpdateUsageItems] Stale cached row detected for ${expectedUpper} (found "${liveCellUpper}"); re-scanning Laporan!A:A.`
+            );
+            clearSheetRowIndexCache(spreadsheetId, 'Laporan');
+            hasCacheMiss = true;
+            break;
+          }
+        }
+      }
+    }
+  }
 
   if (hasCacheMiss) {
     const colARes = await fetch(
@@ -3976,7 +4235,7 @@ export async function deleteUsageItem(token: string, spreadsheetId: string, item
     return;
   }
 
-  const rowIdx = await findRowIndexFast(
+  const rowIdx = await resolveVerifiedRowIndexForWrite(
     token,
     spreadsheetId,
     'Laporan',
@@ -3992,7 +4251,7 @@ export async function deleteUsageItem(token: string, spreadsheetId: string, item
 
   const sheetRowIdx = rowIdx + 1;
 
-  // Since Google Sheets values API doesn't support deleting row cleanly without shifting, we clear the values of this row
+  // Clear the values of this row and reset cache so subsequent writes re-verify safely
   const clearRes = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/Laporan!${sheetRowIdx}:${sheetRowIdx}:clear`, {
     method: 'POST',
     headers: {
@@ -4005,6 +4264,7 @@ export async function deleteUsageItem(token: string, spreadsheetId: string, item
   }
 
   deleteCachedSheetRowIndex(spreadsheetId, 'Laporan', itemId);
+  clearSheetRowIndexCache(spreadsheetId, 'Laporan');
   patchClientUsageCachesOnDelete(itemId);
   notifyServerUsageCachePatched({
     spreadsheetId,
@@ -4022,7 +4282,7 @@ export async function deleteBudgetRequest(token: string, spreadsheetId: string, 
     return;
   }
 
-  const rowIdx = await findRowIndexFast(
+  const rowIdx = await resolveVerifiedRowIndexForWrite(
     token,
     spreadsheetId,
     'Pengajuan',
@@ -4039,7 +4299,7 @@ export async function deleteBudgetRequest(token: string, spreadsheetId: string, 
 
   const sheetRowIdx = rowIdx + 1;
 
-  // Clear the row in Pengajuan sheet
+  // Clear the row in Pengajuan sheet and reset cache so subsequent writes re-verify safely
   const clearRes = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/Pengajuan!${sheetRowIdx}:${sheetRowIdx}:clear`, {
     method: 'POST',
     headers: {
@@ -4052,6 +4312,7 @@ export async function deleteBudgetRequest(token: string, spreadsheetId: string, 
   }
 
   deleteCachedSheetRowIndex(spreadsheetId, 'Pengajuan', requestId);
+  clearSheetRowIndexCache(spreadsheetId, 'Pengajuan');
   patchClientHistoriesOnRequestChange('delete', requestId);
   notifyServerHistoryCachePatched({
     spreadsheetId,
@@ -4141,20 +4402,47 @@ export async function createUserActivity(token: string, spreadsheetId: string, a
     BackupVerified: activity.backupVerified === true ? 'TRUE' : activity.backupVerified === false ? 'FALSE' : ''
   });
 
-  const appendRes = await appendSheetRowsSafe(token, spreadsheetId, 'Activity', [rowData], 'RAW');
+  let appendRes = await appendSheetRowsSafe(token, spreadsheetId, 'Activity', [rowData], 'RAW');
+  let recoveredRowIdx = -1;
 
+  // Idempotent auto-retry: check Col A before retrying so timeout/5xx never appends a duplicate ActivityID
   if (!appendRes.ok) {
+    await new Promise(resolve => setTimeout(resolve, 600));
+    try {
+      const colInfo = await readSheetColAForSafeWrite(token, spreadsheetId, 'Activity');
+      const existingIdx = colInfo.rowByIdUpper.get(activity.id.toUpperCase());
+      if (typeof existingIdx === 'number' && existingIdx >= 1) {
+        recoveredRowIdx = existingIdx;
+      } else {
+        appendRes = await appendSheetRowsSafe(token, spreadsheetId, 'Activity', [rowData], 'RAW', {
+          knownAnchorRow: colInfo.lastNonEmptyRow
+        });
+      }
+    } catch {
+      appendRes = await appendSheetRowsSafe(token, spreadsheetId, 'Activity', [rowData], 'RAW');
+    }
+  }
+
+  if (recoveredRowIdx === -1 && !appendRes.ok) {
     const txt = await appendRes.text();
     throw new Error(`Gagal menyimpan kegiatan: ${txt}`);
   }
 
-  try {
-    const appendJson = await appendRes.json().catch(() => null);
-    const appendedRowIdx = parseStartRowIndexFromUpdatedRange(appendJson?.updates?.updatedRange);
-    if (appendedRowIdx >= 1) {
-      setCachedSheetRowIndex(spreadsheetId, 'Activity', activity.id, appendedRowIdx);
+  if (recoveredRowIdx >= 1) {
+    setCachedSheetRowIndex(spreadsheetId, 'Activity', activity.id, recoveredRowIdx);
+  } else {
+    try {
+      const appendJson = await appendRes.json().catch(() => null);
+      const appendedRowIdx = parseStartRowIndexFromUpdatedRange(appendJson?.updates?.updatedRange);
+      if (appendedRowIdx >= 1) {
+        shiftOrRecordCachedRowOnInsert(spreadsheetId, 'Activity', activity.id, appendedRowIdx, 1);
+      } else {
+        clearSheetRowIndexCache(spreadsheetId, 'Activity');
+      }
+    } catch {
+      clearSheetRowIndexCache(spreadsheetId, 'Activity');
     }
-  } catch {}
+  }
 }
 
 // Update User Activity (e.g. AI Screen Recapture results, corrections, etc.)
@@ -4201,7 +4489,7 @@ export async function updateUserActivity(token: string, spreadsheetId: string, a
     }
   }
 
-  const rowIdx = await findRowIndexFast(
+  const rowIdx = await resolveVerifiedRowIndexForWrite(
     token,
     spreadsheetId,
     'Activity',
@@ -4339,7 +4627,58 @@ export async function createBatchItemReviewHistories(token: string, spreadsheetI
   }));
 
   const historySheetTitle = await resolveHistorySheetTitle(token, spreadsheetId);
-  const appendRes = await appendSheetRowsSafe(token, spreadsheetId, historySheetTitle, rowsData, 'USER_ENTERED');
+  let rowsToAppend = rowsData;
+  let logsToAppend = logs;
+  let anchorRow = 0;
+
+  try {
+    const colInfo = await readSheetColAForSafeWrite(token, spreadsheetId, historySheetTitle);
+    anchorRow = colInfo.lastNonEmptyRow;
+    const filteredPairs = logs
+      .map((log, i) => ({ log, row: rowsData[i] }))
+      .filter(({ log }) => !log.id || !colInfo.rowByIdUpper.has(log.id.toUpperCase()));
+    if (filteredPairs.length === 0) {
+      patchClientHistoriesOnAppend(logs);
+      return;
+    }
+    logsToAppend = filteredPairs.map(p => p.log);
+    rowsToAppend = filteredPairs.map(p => p.row);
+  } catch {
+    anchorRow = 0;
+  }
+
+  let appendRes = await appendSheetRowsSafe(
+    token,
+    spreadsheetId,
+    historySheetTitle,
+    rowsToAppend,
+    'USER_ENTERED',
+    anchorRow >= 1 ? { knownAnchorRow: anchorRow } : undefined
+  );
+
+  if (!appendRes.ok && appendRes.status !== 401) {
+    await new Promise(resolve => setTimeout(resolve, 600));
+    try {
+      const colInfo = await readSheetColAForSafeWrite(token, spreadsheetId, historySheetTitle);
+      const remainingPairs = logsToAppend
+        .map((log, i) => ({ log, row: rowsToAppend[i] }))
+        .filter(({ log }) => !log.id || !colInfo.rowByIdUpper.has(log.id.toUpperCase()));
+      if (remainingPairs.length === 0) {
+        patchClientHistoriesOnAppend(logs);
+        return;
+      }
+      appendRes = await appendSheetRowsSafe(
+        token,
+        spreadsheetId,
+        historySheetTitle,
+        remainingPairs.map(p => p.row),
+        'USER_ENTERED',
+        { knownAnchorRow: colInfo.lastNonEmptyRow }
+      );
+    } catch {
+      appendRes = await appendSheetRowsSafe(token, spreadsheetId, historySheetTitle, rowsToAppend, 'USER_ENTERED');
+    }
+  }
 
   if (appendRes.status === 401) {
     throw new Error('[HTTP 401] Request had invalid authentication credentials.');
@@ -4390,23 +4729,68 @@ export async function purgeOrphanItemReviewHistories(
   }
 
   const historySheetTitle = await resolveHistorySheetTitle(token, spreadsheetId);
-  const clearRange = encodeURIComponent(`${formatA1SheetRange(historySheetTitle)}!A2:O`);
-  const clearRes = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${clearRange}:clear`, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${token}`,
-      'Content-Type': 'application/json'
-    }
-  });
+  const formattedSheet = formatA1SheetRange(historySheetTitle);
+  let oldRowCount = currentHistories.length + 1;
+  try {
+    const colInfo = await readSheetColAForSafeWrite(token, spreadsheetId, historySheetTitle);
+    oldRowCount = Math.max(oldRowCount, colInfo.lastNonEmptyRow);
+  } catch {}
 
-  if (!clearRes.ok) {
-    const txt = await clearRes.text();
-    throw new Error(`Gagal mengosongkan tabel ${historySheetTitle} saat pembersihan orphan data: ${txt}`);
+  // Non-destructive compaction: write valid histories FIRST starting at Row 2,
+  // and ONLY clear leftover trailing rows after the write succeeds (prevents total data loss on failure).
+  if (validHistories.length > 0) {
+    const rowsData = validHistories.map(log =>
+      objectToRow(ITEM_REVIEW_HISTORY_HEADERS, {
+        HistoryID: log.id,
+        ItemUID: log.itemUid,
+        RequestUID: log.requestUid,
+        Timestamp: keepSheetDateAsPlainText(log.timestamp),
+        ActorRole: log.actorRole,
+        ActorEmail: log.actorEmail,
+        ActorNama: log.actorNama,
+        ActionType: log.actionType,
+        Status: log.status,
+        Catatan: log.catatan,
+        TanggalPenggunaan: keepSheetDateAsPlainText(log.tanggalPenggunaan),
+        Nominal: log.nominal,
+        Keterangan: log.keterangan,
+        BuktiFileId: log.buktiFileId || '',
+        BuktiUrl: sanitizeBuktiUrlForSheets(log.buktiUrl)
+      })
+    );
+    const writeEndRow = validHistories.length + 1;
+    const writeRange = encodeURIComponent(`${formattedSheet}!A2:O${writeEndRow}`);
+    const putRes = await fetch(
+      `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${writeRange}?valueInputOption=USER_ENTERED`,
+      {
+        method: 'PUT',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({ values: rowsData })
+      }
+    );
+    if (!putRes.ok) {
+      const txt = await putRes.text();
+      throw new Error(`Gagal menulis ulang data valid ${historySheetTitle} saat pembersihan orphan: ${txt}`);
+    }
   }
 
-  // Re-insert valid histories if any remain
-  if (validHistories.length > 0) {
-    await createBatchItemReviewHistories(token, spreadsheetId, validHistories);
+  const tailStartRow = validHistories.length + 2;
+  if (tailStartRow <= oldRowCount) {
+    const clearRange = encodeURIComponent(`${formattedSheet}!A${tailStartRow}:O${oldRowCount}`);
+    const clearRes = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${clearRange}:clear`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json'
+      }
+    });
+    if (!clearRes.ok) {
+      const txt = await clearRes.text();
+      throw new Error(`Gagal membersihkan sisa baris lama ${historySheetTitle}: ${txt}`);
+    }
   }
 
   return { purgedCount, remainingCount: validHistories.length };

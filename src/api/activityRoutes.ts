@@ -754,11 +754,36 @@ activityRouter.post('/', requireFirebaseAuth, async (req, res) => {
         '' // W: BackupVerified
       ];
 
-      // STEP 3: Append row to Activity Sheet with INSERT_ROWS, auto grid-row expansion, transient retry & SA fallback
-      const appendRowWithClient = async (client: LightSheetsClient) => {
+      // STEP 3: Append row to Activity Sheet strictly at the bottom (after last non-empty row in Col A)
+      // with INSERT_ROWS, transient retry (checking Col A first to prevent duplicates) & SA fallback
+      const findLastRowAndCheckId = async (
+        client: LightSheetsClient
+      ): Promise<{ lastNonEmptyRow: number; alreadyExists: boolean }> => {
+        const colARes = await client.spreadsheets.values.get({
+          spreadsheetId,
+          range: 'Activity!A:A'
+        });
+        const colARows: any[][] = Array.isArray(colARes?.data?.values) ? colARes.data.values : [];
+        let lastNonEmptyRow = 1;
+        let alreadyExists = false;
+        const targetIdUpper = activityId.toUpperCase();
+        for (let i = 0; i < colARows.length; i++) {
+          const val = String(colARows[i]?.[0] ?? '').trim();
+          if (val) {
+            lastNonEmptyRow = i + 1;
+            if (i >= 1 && val.toUpperCase() === targetIdUpper) {
+              alreadyExists = true;
+            }
+          }
+        }
+        return { lastNonEmptyRow, alreadyExists };
+      };
+
+      const appendRowWithClient = async (client: LightSheetsClient, anchorRow: number) => {
+        const safeAnchor = Math.max(1, anchorRow);
         await client.spreadsheets.values.append({
           spreadsheetId,
-          range: 'Activity!A1',
+          range: `Activity!A${safeAnchor}`,
           valueInputOption: 'RAW',
           insertDataOption: 'INSERT_ROWS',
           requestBody: {
@@ -772,7 +797,20 @@ activityRouter.post('/', requireFirebaseAuth, async (req, res) => {
 
       for (let tryNum = 1; tryNum <= 2; tryNum++) {
         try {
-          await appendRowWithClient(sheetsClient);
+          let anchorRow = 1;
+          try {
+            const check = await findLastRowAndCheckId(sheetsClient);
+            if (check.alreadyExists) {
+              sheetWriteSucceeded = true;
+              break;
+            }
+            anchorRow = check.lastNonEmptyRow;
+          } catch {
+            // If pre-read failed on retry, be conservative and still fall back to A1 append
+            anchorRow = 1;
+          }
+
+          await appendRowWithClient(sheetsClient, anchorRow);
           sheetWriteSucceeded = true;
           break;
         } catch (err: any) {

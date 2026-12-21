@@ -93,20 +93,41 @@ export function seedLaporanRowNumbersFromColA(spreadsheetId: string, colARows: a
   laporanRowNumberCache.set(spreadsheetId, { byItemId, cachedAt: now });
 }
 
-export function setLaporanRowNumberInCache(spreadsheetId: string, itemId: string, rowNumber: number): void {
+export function setLaporanRowNumberInCache(
+  spreadsheetId: string,
+  itemId: string,
+  rowNumber: number,
+  options?: { shiftOnInsert?: boolean }
+): void {
   if (!spreadsheetId || !itemId || !Number.isFinite(rowNumber) || rowNumber < 2 || rowNumber > 1_000_000) return;
   const idUpper = itemId.trim().toUpperCase();
   if (!idUpper) return;
+  const targetRow = Math.floor(rowNumber);
   const now = Date.now();
   const existing = laporanRowNumberCache.get(spreadsheetId);
   if (existing && now - existing.cachedAt < LAPORAN_ROW_INDEX_TTL_MS) {
-    existing.byItemId.set(idUpper, Math.floor(rowNumber));
+    if (options?.shiftOnInsert && !existing.byItemId.has(idUpper)) {
+      for (const [k, r] of existing.byItemId.entries()) {
+        if (r >= targetRow) {
+          existing.byItemId.set(k, r + 1);
+        }
+      }
+    }
+    existing.byItemId.set(idUpper, targetRow);
     existing.cachedAt = now;
   } else {
     const byItemId = new Map<string, number>();
-    byItemId.set(idUpper, Math.floor(rowNumber));
+    byItemId.set(idUpper, targetRow);
     laporanRowNumberCache.set(spreadsheetId, { byItemId, cachedAt: now });
   }
+}
+
+export function clearLaporanRowNumberCache(spreadsheetId?: string): void {
+  if (!spreadsheetId) {
+    laporanRowNumberCache.clear();
+    return;
+  }
+  laporanRowNumberCache.delete(spreadsheetId);
 }
 
 export function removeLaporanRowNumberFromCache(spreadsheetId: string, itemId: string): void {
@@ -762,7 +783,9 @@ usageRouter.post('/patch', requireFirebaseAuth, async (req, res) => {
           ? Math.floor(body.rowNumber)
           : parseRowNumberFromUpdatedRange(body.updatedRange);
       if (itemId && parsedRowNum >= 2) {
-        setLaporanRowNumberInCache(spreadsheetId, itemId, parsedRowNum);
+        setLaporanRowNumberInCache(spreadsheetId, itemId, parsedRowNum, {
+          shiftOnInsert: Boolean(body.updatedRange)
+        });
       }
       const patched = upsertUsageCacheItemsInPlace(spreadsheetId, [body.item]);
       return res.json({ success: true, patched, rowCached: parsedRowNum >= 2 });

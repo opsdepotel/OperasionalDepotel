@@ -17,6 +17,7 @@ import {
   updateUsageCacheItemInPlace,
   seedLaporanRowAndHeaderCacheFromRows,
   seedLaporanRowNumbersFromColA,
+  clearLaporanRowNumberCache,
   getCachedLaporanRowNumber,
   getCachedLaporanHeaderIndices,
   setCachedLaporanHeaderIndices,
@@ -1844,13 +1845,14 @@ async function updateLaporanBbmVerifiedOnServer(params: {
     }
 
     // 1b. Check warm shared Laporan row-number cache (seeded from /api/laporan, /api/laporan/patch, and duplicate checks)
+    let rowFromCache = false;
     const sharedCachedRow = getCachedLaporanRowNumber(targetSpreadsheetId, targetIdUpper);
     if (sharedCachedRow >= 2) {
       rowNumber = sharedCachedRow;
+      rowFromCache = true;
     }
 
     // 2. Check warm duplicateCheckMemoryCache (populated moments earlier during duplicate check).
-    // Laporan rows are never physically deleted (:clear is used), so row indices stay stable.
     if (
       (rowNumber === -1 || bbmColIdx === -1 || noTransColIdx === -1) &&
       duplicateCheckMemoryCache &&
@@ -1886,9 +1888,44 @@ async function updateLaporanBbmVerifiedOnServer(params: {
           const cellVal = String(memRows[i]?.[0] || '').trim().toUpperCase();
           if (cellVal === targetIdUpper) {
             rowNumber = i + 1;
+            rowFromCache = true;
             break;
           }
         }
+      }
+    }
+
+    // 2b. Verify-Before-Write: if rowNumber came from cache, confirm live Column A actually holds targetIdUpper
+    if (rowFromCache && rowNumber >= 2) {
+      try {
+        const verifyRes = await fetch(
+          `https://sheets.googleapis.com/v4/spreadsheets/${targetSpreadsheetId}/values/${encodeURIComponent(`Laporan!A${rowNumber}`)}`,
+          { headers: { Authorization: `Bearer ${activeToken}` } }
+        );
+        if (verifyRes.ok) {
+          const verifyJson = await verifyRes.json();
+          const liveCell = String(verifyJson?.values?.[0]?.[0] || '').trim().toUpperCase();
+          if (liveCell !== targetIdUpper) {
+            console.warn(
+              `[verify-bbm-receipt] Stale cached row ${rowNumber} for ${cleanItemId} (found "${liveCell}"), re-scanning Laporan!A:A.`
+            );
+            rowNumber = -1;
+            rowFromCache = false;
+            clearLaporanRowNumberCache(targetSpreadsheetId);
+            if (
+              duplicateCheckMemoryCache &&
+              duplicateCheckMemoryCache.spreadsheetId === targetSpreadsheetId
+            ) {
+              duplicateCheckMemoryCache = null;
+            }
+          }
+        } else {
+          rowNumber = -1;
+          rowFromCache = false;
+        }
+      } catch {
+        rowNumber = -1;
+        rowFromCache = false;
       }
     }
 
