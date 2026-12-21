@@ -9,9 +9,10 @@ import { useBackHandler } from '../hooks/useBackHandler';
 import { UsageReportItem, ItemReviewHistory, Role, ItemStatus, formatTimestamp } from '../types';
 import { ZoomableImage } from './ZoomableImage';
 import { fetchHistoryForUid, SPREADSHEET_ID } from '../lib/googleApi';
+import { formatOverrideKeteranganForDisplay } from '../lib/uidMonitoringUtils';
 import {
   X, History, CheckCircle2, AlertTriangle, Edit3, PlusCircle, Trash2,
-  FileText, Calendar, Coins, User, ArrowLeft, ExternalLink, Clock, MessageSquare, ShieldCheck, Loader2
+  FileText, Calendar, Coins, User, ArrowLeft, ExternalLink, Clock, MessageSquare, ShieldCheck, Loader2, KeyRound, Ban
 } from 'lucide-react';
 
 interface ItemHistoryModalProps {
@@ -289,6 +290,20 @@ export const ItemHistoryModal: React.FC<ItemHistoryModalProps> = ({
             <span>Item Laporan Dihapus User</span>
           </span>
         );
+      case 'OVERRIDE_TRANSFER_ONCE':
+        return (
+          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-violet-100 text-violet-800 border border-violet-200">
+            <KeyRound className="w-3 h-3 text-violet-600" />
+            <span>Pengecualian Transfer (1x Pakai)</span>
+          </span>
+        );
+      case 'OVERRIDE_TRANSFER_REVOKED':
+        return (
+          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-100 text-rose-800 border border-rose-200">
+            <Ban className="w-3 h-3 text-rose-600" />
+            <span>Pengecualian Transfer Dicabut</span>
+          </span>
+        );
       case 'ITEM_CREATED':
       default:
         return (
@@ -447,7 +462,7 @@ export const ItemHistoryModal: React.FC<ItemHistoryModalProps> = ({
                       {log.keterangan && (
                         <div className="pt-1">
                           <span className="text-slate-400 block text-[10px]">Keterangan Item:</span>
-                          <span className="text-slate-700 block">{log.keterangan}</span>
+                          <span className="text-slate-700 block">{formatOverrideKeteranganForDisplay(log.keterangan)}</span>
                         </div>
                       )}
 

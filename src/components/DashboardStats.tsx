@@ -19,6 +19,9 @@ const UserOperationalBalanceReportModal = lazy(() =>
 const ReopenUidModal = lazy(() =>
   import('./ReopenUidModal').then(m => ({ default: m.ReopenUidModal }))
 );
+const AdminTransferOverrideModal = lazy(() =>
+  import('./AdminTransferOverrideModal').then(m => ({ default: m.AdminTransferOverrideModal }))
+);
 const AdminManualActivityModal = lazy(() =>
   import('./AdminManualActivityModal').then(m => ({ default: m.AdminManualActivityModal }))
 );
@@ -139,6 +142,8 @@ interface DashboardStatsProps {
   onSelectTab?: (tab: 'APPROVAL' | 'SUBMISSION') => void;
   onPurgeOrphanHistories?: () => Promise<{ purgedCount: number; remainingCount: number } | null>;
   onReopenRequest?: (req: BudgetRequest) => Promise<boolean>;
+  onGrantTransferOverride?: (targetReq: BudgetRequest, reason: string, expiresAtMs: number | null) => Promise<void>;
+  onRevokeTransferOverride?: (targetReq: BudgetRequest, reason: string) => Promise<void>;
   onSaveManualActivity?: (data: ManualActivitySubmitData, photoFile: File) => Promise<void>;
   token?: string | null;
   spreadsheetId?: string | null;
@@ -184,6 +189,8 @@ export const DashboardStats: React.FC<DashboardStatsProps> = ({
   onSelectTab,
   onPurgeOrphanHistories,
   onReopenRequest,
+  onGrantTransferOverride,
+  onRevokeTransferOverride,
   onSaveManualActivity,
   token,
   spreadsheetId,
@@ -247,6 +254,10 @@ export const DashboardStats: React.FC<DashboardStatsProps> = ({
   // Reopen UID Modal States (Administrator)
   const [isReopenUidModalOpen, setIsReopenUidModalOpen] = useState(false);
   useBackHandler(isReopenUidModalOpen, () => setIsReopenUidModalOpen(false), 'dashboardStats_reopenUidModal');
+
+  // Transfer Override Modal States (Administrator)
+  const [isTransferOverrideModalOpen, setIsTransferOverrideModalOpen] = useState(false);
+  useBackHandler(isTransferOverrideModalOpen, () => setIsTransferOverrideModalOpen(false), 'dashboardStats_transferOverrideModal');
 
   // Manual Activity Report Modal States (Administrator)
   const [isManualActivityModalOpen, setIsManualActivityModalOpen] = useState(false);
@@ -2410,6 +2421,13 @@ export const DashboardStats: React.FC<DashboardStatsProps> = ({
             onOpenUserUidMonitoringModal={() => setIsUserUidMonitoringModalOpen(true)}
             onOpenManualActivityModal={() => setIsManualActivityModalOpen(true)}
             onOpenReopenUidModal={() => setIsReopenUidModalOpen(true)}
+            profiles={profiles}
+            histories={histories}
+            onOpenTransferOverrideModal={
+              onGrantTransferOverride && onRevokeTransferOverride
+                ? () => setIsTransferOverrideModalOpen(true)
+                : undefined
+            }
             isPurging={isPurging}
             showPurgeConfirm={showPurgeConfirm}
             purgeMsg={purgeMsg}
@@ -2980,6 +2998,22 @@ User Agent: ${navigator.userAgent}`;
               usageItems={usageItems}
               histories={histories}
               onReopenRequest={onReopenRequest || (async () => false)}
+            />
+          </Suspense>
+        )}
+
+        {/* Modal Pengecualian Transfer Sekali Pakai (Administrator) */}
+        {isTransferOverrideModalOpen && onGrantTransferOverride && onRevokeTransferOverride && (
+          <Suspense fallback={null}>
+            <AdminTransferOverrideModal
+              isOpen={isTransferOverrideModalOpen}
+              onClose={() => setIsTransferOverrideModalOpen(false)}
+              profiles={profiles || []}
+              requests={requests}
+              usageItems={usageItems}
+              histories={histories}
+              onGrantOverride={onGrantTransferOverride}
+              onRevokeOverride={onRevokeTransferOverride}
             />
           </Suspense>
         )}

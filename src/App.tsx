@@ -100,7 +100,11 @@ import { AppLoginForm } from './components/AppLoginForm';
 import { PwaInstallBanner } from './components/PwaInstallBanner';
 import { SharedReceiptRecord, getLatestSharedReceipt, deleteSharedReceipt, clearAllSharedReceipts } from './lib/sharedReceiptStorage';
 import type { ManualActivitySubmitData } from './components/AdminManualActivityModal';
-import { checkUserMurniSubmissionStatus, checkUserMurniTransferGuard } from './lib/uidMonitoringUtils';
+import {
+  checkUserMurniSubmissionStatus,
+  checkUserMurniTransferGuard,
+  encodeOverrideExpiryKeterangan
+} from './lib/uidMonitoringUtils';
 import { checkAllDevicePermissions, DevicePermissionsStatus } from './lib/devicePermissions';
 import { subscribeToPushNotifications, triggerPushNotification, parsePushSubscriptions } from './lib/pushNotifications';
 
@@ -3424,7 +3428,13 @@ export default function App() {
       const requesterProfile = profiles.find(
         p => (p.email || '').trim().toLowerCase() === (activeTransferReq.userEmail || '').trim().toLowerCase()
       );
-      const transferGuard = checkUserMurniTransferGuard(requesterProfile, activeTransferReq, requests, usageItems);
+      const transferGuard = checkUserMurniTransferGuard(
+        requesterProfile,
+        activeTransferReq,
+        requests,
+        usageItems,
+        itemReviewHistories
+      );
       if (transferGuard.isBlocked) {
         blockTransferWithSync(transferGuard.reason);
       }
@@ -5079,6 +5089,84 @@ export default function App() {
     return false;
   };
 
+  // Workflow Action: Administrator Pengecualian Transfer Sekali Pakai (Opsi A - via ItemReviewHistory)
+  const handleGrantUserMurniOverride = async (
+    targetReq: BudgetRequest,
+    reason: string,
+    expiresAtMs: number | null
+  ): Promise<void> => {
+    const profileRole = (userProfile?.role || '').toString().toUpperCase();
+    if (activeRole !== Role.ADMINISTRATOR || profileRole !== Role.ADMINISTRATOR) {
+      throw new Error('Akses ditolak: Hanya ADMINISTRATOR yang dapat memberikan pengecualian transfer.');
+    }
+    if (!token || !spreadsheetId) {
+      throw new Error('Sesi Google Sheets belum siap. Silakan periksa koneksi.');
+    }
+    const cleanReason = (reason || '').trim();
+    if (cleanReason.length < 5) {
+      throw new Error('Alasan pengecualian wajib diisi (minimal 5 karakter).');
+    }
+
+    const log: ItemReviewHistory = {
+      id: `HIST-${Date.now()}-${Math.floor(1000 + Math.random() * 9000)}`,
+      itemUid: targetReq.id,
+      requestUid: targetReq.id,
+      timestamp: formatTimestamp(new Date()),
+      actorRole: Role.ADMINISTRATOR,
+      actorEmail: userProfile?.email || '',
+      actorNama: userProfile?.nama || userProfile?.email || 'Administrator',
+      actionType: 'OVERRIDE_TRANSFER_ONCE',
+      status: 'ACTIVE',
+      catatan: cleanReason,
+      tanggalPenggunaan: targetReq.tanggalPemakaian,
+      nominal: 0,
+      keterangan: encodeOverrideExpiryKeterangan(expiresAtMs, targetReq.keterangan)
+    };
+
+    await createItemReviewHistory(token, spreadsheetId, log);
+    setItemReviewHistories(prev => {
+      const next = [log, ...prev];
+      safeSetJson('op_app_cached_item_review_histories', next, 50);
+      return next;
+    });
+  };
+
+  const handleRevokeUserMurniOverride = async (
+    targetReq: BudgetRequest,
+    reason: string
+  ): Promise<void> => {
+    const profileRole = (userProfile?.role || '').toString().toUpperCase();
+    if (activeRole !== Role.ADMINISTRATOR || profileRole !== Role.ADMINISTRATOR) {
+      throw new Error('Akses ditolak: Hanya ADMINISTRATOR yang dapat mencabut pengecualian transfer.');
+    }
+    if (!token || !spreadsheetId) {
+      throw new Error('Sesi Google Sheets belum siap. Silakan periksa koneksi.');
+    }
+
+    const log: ItemReviewHistory = {
+      id: `HIST-${Date.now()}-${Math.floor(1000 + Math.random() * 9000)}`,
+      itemUid: targetReq.id,
+      requestUid: targetReq.id,
+      timestamp: formatTimestamp(new Date()),
+      actorRole: Role.ADMINISTRATOR,
+      actorEmail: userProfile?.email || '',
+      actorNama: userProfile?.nama || userProfile?.email || 'Administrator',
+      actionType: 'OVERRIDE_TRANSFER_REVOKED',
+      status: 'REVOKED',
+      catatan: (reason || '').trim() || 'Pengecualian dicabut oleh Administrator.',
+      tanggalPenggunaan: targetReq.tanggalPemakaian,
+      nominal: 0,
+      keterangan: `Pencabutan izin transfer sekali pakai untuk ${targetReq.id}`
+    };
+
+    await createItemReviewHistory(token, spreadsheetId, log);
+    setItemReviewHistories(prev => {
+      const next = [log, ...prev];
+      safeSetJson('op_app_cached_item_review_histories', next, 50);
+      return next;
+    });
+  };
+
   const handleUpdateTransferDetails = async (
     requestId: string,
     adminComment: string,
@@ -6272,6 +6360,18 @@ export default function App() {
                     onSelectTab={handleSelectDashboardTab}
                     onPurgeOrphanHistories={handlePurgeOrphanHistories}
                     onReopenRequest={handleReopenRequest}
+                    onGrantTransferOverride={
+                      activeRole === Role.ADMINISTRATOR &&
+                      (userProfile?.role || '').toString().toUpperCase() === Role.ADMINISTRATOR
+                        ? handleGrantUserMurniOverride
+                        : undefined
+                    }
+                    onRevokeTransferOverride={
+                      activeRole === Role.ADMINISTRATOR &&
+                      (userProfile?.role || '').toString().toUpperCase() === Role.ADMINISTRATOR
+                        ? handleRevokeUserMurniOverride
+                        : undefined
+                    }
                     onSaveManualActivity={handleSaveManualActivity}
                     token={token}
                     spreadsheetId={spreadsheetId}

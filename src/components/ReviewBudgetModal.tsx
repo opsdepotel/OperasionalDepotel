@@ -41,8 +41,8 @@ export const ReviewBudgetModal: React.FC<ReviewBudgetModalProps> = ({
   const requesterProfile = profiles.find(p => p.email.toLowerCase() === request.userEmail.toLowerCase());
   const isRequesterManagerOrFinance = requesterProfile?.role === Role.MANAGER || requesterProfile?.role === Role.FINANCE;
   const userMurniApprovalGuard = React.useMemo(
-    () => checkUserMurniTransferGuard(requesterProfile, request, allRequests, usageItems),
-    [requesterProfile, request, allRequests, usageItems]
+    () => checkUserMurniTransferGuard(requesterProfile, request, allRequests, usageItems, histories),
+    [requesterProfile, request, allRequests, usageItems, histories]
   );
   const supervisorTitle = isRequesterManagerOrFinance ? 'Direktur' : 'Manager';
   const reviewerRoleTitle = role === Role.FINANCE ? 'Finance' : role === Role.DIREKTUR ? 'Direktur' : supervisorTitle;
@@ -392,6 +392,20 @@ export const ReviewBudgetModal: React.FC<ReviewBudgetModalProps> = ({
         <div className="bg-red-50 border border-red-100 text-red-600 rounded-xl p-3 text-xs flex items-start gap-2">
           <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
           <span>{error}</span>
+        </div>
+      )}
+
+      {userMurniApprovalGuard.isOverridden && userMurniApprovalGuard.overrideInfo && (
+        <div className="bg-indigo-50 border border-indigo-300 text-indigo-900 rounded-xl p-3 text-xs flex items-start gap-2">
+          <AlertCircle className="w-4 h-4 text-indigo-600 shrink-0 mt-0.5" />
+          <div className="space-y-1">
+            <span className="font-bold text-indigo-950 block">Pengecualian Sekali Pakai Aktif (Administrator)</span>
+            <p className="text-[11px] leading-relaxed text-indigo-800">
+              Administrator ({userMurniApprovalGuard.overrideInfo.grantedByNama}) telah membuka blokir transfer sekali pakai untuk UID ini
+              ({userMurniApprovalGuard.overrideInfo.expiresAtLabel}).
+              {userMurniApprovalGuard.overrideInfo.reason ? ` Alasan: "${userMurniApprovalGuard.overrideInfo.reason}".` : ''}
+            </p>
+          </div>
         </div>
       )}
 

@@ -72,8 +72,8 @@ export const TransferModal: React.FC<TransferModalProps> = ({
   const isTalangan = request.id.startsWith('OPT-') || request.id.startsWith('BBMDS') || request.id.startsWith('BBM_DurenSawit') || request.tipePengajuan === 'DANA_TALANGAN' || request.keterangan.startsWith('[DANA TALANGAN]');
   const isFinalTalanganTransfer = isTalangan && request.status === RequestStatus.PENDING_TALANGAN_TRANSFER;
   const userMurniTransferGuard = React.useMemo(
-    () => checkUserMurniTransferGuard(requesterProfile, request, allRequests, usageItems),
-    [requesterProfile, request, allRequests, usageItems]
+    () => checkUserMurniTransferGuard(requesterProfile, request, allRequests, usageItems, histories),
+    [requesterProfile, request, allRequests, usageItems, histories]
   );
 
   // Active Mode: 'TRANSFER' or 'REVISE'
@@ -957,6 +957,24 @@ export const TransferModal: React.FC<TransferModalProps> = ({
                             Centang opsi ini jika transfer ini (meskipun nominal kurang dari disetujui) adalah transfer terakhir untuk langsung mengubah status UID menjadi <strong className="text-emerald-700 font-bold">TRANSFERRED</strong>.
                           </span>
                         </label>
+                      </div>
+                    )}
+
+                    {userMurniTransferGuard.isOverridden && userMurniTransferGuard.overrideInfo && (
+                      <div className="p-3 bg-indigo-50 border-2 border-indigo-300 rounded-xl text-xs text-indigo-950 space-y-1">
+                        <div className="flex items-start gap-2">
+                          <CheckCircle2 className="w-4 h-4 text-indigo-600 shrink-0 mt-0.5" />
+                          <div className="space-y-0.5">
+                            <span className="font-bold text-indigo-950 block">
+                              Pengecualian Sekali Pakai Aktif (Administrator)
+                            </span>
+                            <p className="text-[11px] leading-relaxed text-indigo-900">
+                              Blokir User Murni untuk UID ini dibuka sementara oleh <strong>{userMurniTransferGuard.overrideInfo.grantedByNama}</strong>.
+                              {userMurniTransferGuard.overrideInfo.reason ? ` Alasan: "${userMurniTransferGuard.overrideInfo.reason}".` : ''}{' '}
+                              Berlaku <strong>{userMurniTransferGuard.overrideInfo.expiresAtLabel}</strong> dan otomatis hangus setelah UID ditransfer.
+                            </p>
+                          </div>
+                        </div>
                       </div>
                     )}
 

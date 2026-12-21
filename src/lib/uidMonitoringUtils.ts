@@ -1,4 +1,4 @@
-import { BudgetRequest, UsageReportItem, UserProfile, Role, RequestStatus } from '../types';
+import { BudgetRequest, UsageReportItem, UserProfile, Role, RequestStatus, ItemReviewHistory } from '../types';
 
 export const USER_MURNI_MAX_UNREPORTED_UIDS = 0;
 
@@ -267,17 +267,405 @@ export function checkUserMurniSubmissionStatus(
   };
 }
 
+export const OVERRIDE_EXPIRES_PREFIX = 'OVERRIDE_EXPIRES_AT:';
+
+export type UserMurniTransferOverrideStatus = 'ACTIVE' | 'USED' | 'EXPIRED' | 'REVOKED';
+
+export interface UserMurniTransferOverrideInfo {
+  isActive: boolean;
+  status: UserMurniTransferOverrideStatus;
+  overrideId: string;
+  requestUid: string;
+  grantedByNama: string;
+  grantedByEmail: string;
+  grantedAt: string;
+  grantedAtMs: number;
+  reason: string;
+  expiresAtMs: number | null;
+  expiresAtLabel: string;
+  revokedByNama?: string;
+  revokedAt?: string;
+  revokeReason?: string;
+}
+
 export interface UserMurniTransferGuardResult {
   isBlocked: boolean;
+  isOverridden?: boolean;
+  overrideInfo?: UserMurniTransferOverrideInfo | null;
   count: number;
   otherUnreportedUids: BudgetRequest[];
   reason: string;
 }
 
+export interface OverrideTargetCandidate {
+  request: BudgetRequest;
+  requesterProfile: UserProfile;
+  otherUnreportedUids: BudgetRequest[];
+  latestOverride: UserMurniTransferOverrideInfo | null;
+}
+
+export interface OverrideHistorySummary {
+  requestUid: string;
+  request: BudgetRequest | null;
+  requesterProfile: UserProfile | null;
+  overrideInfo: UserMurniTransferOverrideInfo;
+}
+
+/**
+ * Encodes optional expiry epoch (ms) into ItemReviewHistory.keterangan so Google Sheets
+ * date/locale formatting can never corrupt expiration checks.
+ */
+export function encodeOverrideExpiryKeterangan(
+  expiresAtMs: number | null | undefined,
+  requestKeterangan?: string
+): string {
+  const cleanKet = String(requestKeterangan || '').replace(/OVERRIDE_EXPIRES_AT:(?:\d+|NONE)\s*\|?\s*/gi, '').trim();
+  const validMs = typeof expiresAtMs === 'number' && Number.isFinite(expiresAtMs) && expiresAtMs > 0
+    ? Math.floor(expiresAtMs)
+    : null;
+  const tag = validMs ? `${OVERRIDE_EXPIRES_PREFIX}${validMs}` : `${OVERRIDE_EXPIRES_PREFIX}NONE`;
+  return cleanKet ? `${tag} | ${cleanKet}` : tag;
+}
+
+/**
+ * Extracts expiration epoch (ms) from ItemReviewHistory.keterangan, or null if no expiry.
+ */
+export function parseOverrideExpiryMs(keterangan?: string | null): number | null {
+  if (!keterangan) return null;
+  const match = String(keterangan).match(/OVERRIDE_EXPIRES_AT:(\d+)/i);
+  if (!match) return null;
+  const ms = Number(match[1]);
+  return Number.isFinite(ms) && ms > 0 ? ms : null;
+}
+
+/**
+ * Formats an expiry epoch (ms) in WIB for consistent Indonesian UI display.
+ */
+export function formatOverrideExpiryLabel(expiresAtMs: number | null | undefined): string {
+  if (!expiresAtMs || !Number.isFinite(expiresAtMs)) return 'Tanpa batas waktu';
+  try {
+    return (
+      new Date(expiresAtMs).toLocaleString('id-ID', {
+        timeZone: 'Asia/Jakarta',
+        day: '2-digit',
+        month: 'short',
+        year: 'numeric',
+        hour: '2-digit',
+        minute: '2-digit'
+      }) + ' WIB'
+    );
+  } catch {
+    return new Date(expiresAtMs).toISOString();
+  }
+}
+
+/**
+ * Converts raw OVERRIDE_EXPIRES_AT tag in history keterangan into clean Indonesian display text.
+ */
+export function formatOverrideKeteranganForDisplay(keterangan?: string | null): string {
+  if (!keterangan) return '';
+  const raw = String(keterangan);
+  if (!/OVERRIDE_EXPIRES_AT:/i.test(raw)) return raw;
+  const expiryMs = parseOverrideExpiryMs(raw);
+  const rest = raw.replace(/OVERRIDE_EXPIRES_AT:(?:\d+|NONE)\s*\|?\s*/gi, '').trim();
+  const expiryText = expiryMs ? `Batas waktu: ${formatOverrideExpiryLabel(expiryMs)}` : 'Tanpa batas waktu (1x pakai)';
+  return rest ? `${expiryText} — ${rest}` : expiryText;
+}
+
+/**
+ * Deterministic chronological sort timestamp (ms) for ItemReviewHistory entries.
+ * Prefers embedded epoch in HIST-<13-digit-ms>-... IDs to avoid same-second ties or
+ * Safari/iOS WebView Date parsing quirks.
+ */
+export function getHistorySortEpochMs(h: ItemReviewHistory): number {
+  const idMatch = String(h.id || '').match(/^HIST-(\d{13})/);
+  if (idMatch) {
+    const ms = Number(idMatch[1]);
+    if (Number.isFinite(ms) && ms > 0) return ms;
+  }
+  const ts = String(h.timestamp || '').trim();
+  if (!ts) return 0;
+  // Normalize "YYYY-MM-DD HH:mm:ss" into ISO-like string interpreted as Asia/Jakarta (+07:00)
+  const ymdHmsMatch = ts.match(/^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}(?::\d{2})?)$/);
+  if (ymdHmsMatch) {
+    const timePart = ymdHmsMatch[2].length === 5 ? `${ymdHmsMatch[2]}:00` : ymdHmsMatch[2];
+    const parsed = Date.parse(`${ymdHmsMatch[1]}T${timePart}+07:00`);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  const parsed = Date.parse(ts);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+const POST_TRANSFER_STATUSES = new Set<RequestStatus>([
+  RequestStatus.TRANSFERRED,
+  RequestStatus.TRANSFER_BERTAHAP,
+  RequestStatus.REPORTING,
+  RequestStatus.REVIEW_MANAGER,
+  RequestStatus.REVIEW_ADMIN,
+  RequestStatus.CLOSED
+]);
+
+function isRequestAlreadyTransferredOrFinal(req: BudgetRequest | null | undefined): boolean {
+  if (!req) return false;
+  if (POST_TRANSFER_STATUSES.has(req.status)) return true;
+  if (typeof req.adminActionAmount === 'number' && req.adminActionAmount > 0) return true;
+  return false;
+}
+
+function isTransferExecutionHistory(h: ItemReviewHistory): boolean {
+  if ((h.actionType || '').toString().toUpperCase() !== 'APPROVAL_FINANCE') return false;
+  const st = (h.status || '').toString().toUpperCase();
+  return st === 'TRANSFERRED' || st === 'TRANSFER_BERTAHAP' || st === 'CLOSED';
+}
+
+function buildOverrideInfoFromGroup(
+  requestUid: string,
+  targetRequest: BudgetRequest | null | undefined,
+  overrideLogs: ItemReviewHistory[],
+  allReqHistories: ItemReviewHistory[],
+  nowMs: number
+): UserMurniTransferOverrideInfo | null {
+  if (overrideLogs.length === 0) return null;
+
+  // Sort ascending so latest event is last
+  const sorted = [...overrideLogs].sort((a, b) => getHistorySortEpochMs(a) - getHistorySortEpochMs(b));
+  const latest = sorted[sorted.length - 1];
+  const latestGrant = [...sorted].reverse().find(h => h.actionType === 'OVERRIDE_TRANSFER_ONCE') || latest;
+
+  const grantMs = getHistorySortEpochMs(latestGrant);
+  const expiresAtMs = parseOverrideExpiryMs(latestGrant.keterangan);
+  const expiresAtLabel = formatOverrideExpiryLabel(expiresAtMs);
+
+  const baseInfo: Omit<UserMurniTransferOverrideInfo, 'isActive' | 'status'> = {
+    overrideId: latestGrant.id,
+    requestUid,
+    grantedByNama: latestGrant.actorNama || latestGrant.actorEmail || 'Administrator',
+    grantedByEmail: latestGrant.actorEmail || '',
+    grantedAt: latestGrant.timestamp || '',
+    grantedAtMs: grantMs,
+    reason: (latestGrant.catatan || '').trim(),
+    expiresAtMs,
+    expiresAtLabel
+  };
+
+  if (latest.actionType === 'OVERRIDE_TRANSFER_REVOKED') {
+    return {
+      ...baseInfo,
+      isActive: false,
+      status: 'REVOKED',
+      revokedByNama: latest.actorNama || latest.actorEmail || 'Administrator',
+      revokedAt: latest.timestamp || '',
+      revokeReason: (latest.catatan || '').trim()
+    };
+  }
+
+  // Check if single-use override has already been consumed by a transfer on this UID
+  const hasTransferLogAfterGrant = allReqHistories.some(
+    h => isTransferExecutionHistory(h) && getHistorySortEpochMs(h) >= grantMs
+  );
+  if (isRequestAlreadyTransferredOrFinal(targetRequest) || hasTransferLogAfterGrant) {
+    return {
+      ...baseInfo,
+      isActive: false,
+      status: 'USED'
+    };
+  }
+
+  // Check if optional expiration has passed
+  if (expiresAtMs !== null && nowMs > expiresAtMs) {
+    return {
+      ...baseInfo,
+      isActive: false,
+      status: 'EXPIRED'
+    };
+  }
+
+  return {
+    ...baseInfo,
+    isActive: true,
+    status: 'ACTIVE'
+  };
+}
+
+/**
+ * Returns the latest ADMINISTRATOR-issued single-use transfer exception for a specific UID
+ * (whether ACTIVE, USED, EXPIRED, or REVOKED).
+ */
+export function getLatestUserMurniTransferOverride(
+  targetRequest: BudgetRequest | null | undefined,
+  histories: ItemReviewHistory[] = [],
+  nowMs: number = Date.now()
+): UserMurniTransferOverrideInfo | null {
+  if (!targetRequest || !Array.isArray(histories) || histories.length === 0) return null;
+  const targetIdUpper = (targetRequest.id || '').trim().toUpperCase();
+  if (!targetIdUpper) return null;
+
+  const matchingLogs = histories.filter(
+    h => (h.requestUid || '').trim().toUpperCase() === targetIdUpper
+  );
+  const overrideLogs = matchingLogs.filter(
+    h =>
+      (h.actionType === 'OVERRIDE_TRANSFER_ONCE' || h.actionType === 'OVERRIDE_TRANSFER_REVOKED') &&
+      (h.actorRole || '').toString().trim().toUpperCase() === 'ADMINISTRATOR'
+  );
+
+  return buildOverrideInfoFromGroup(targetRequest.id, targetRequest, overrideLogs, matchingLogs, nowMs);
+}
+
+/**
+ * Returns the active (non-expired, unused, unrevoked) ADMINISTRATOR override for a UID, or null.
+ */
+export function getActiveUserMurniTransferOverride(
+  targetRequest: BudgetRequest | null | undefined,
+  histories: ItemReviewHistory[] = [],
+  nowMs: number = Date.now()
+): UserMurniTransferOverrideInfo | null {
+  const latest = getLatestUserMurniTransferOverride(targetRequest, histories, nowMs);
+  return latest && latest.isActive ? latest : null;
+}
+
+/**
+ * Lists all pending non-BBM User Murni requests that are currently blocked from Finance Transfer
+ * (eligible for Administrator single-use unblock). Excludes requests that already have an active override.
+ */
+export function getOverrideTargetCandidates(
+  profiles: UserProfile[] = [],
+  requests: BudgetRequest[] = [],
+  usageItems: UsageReportItem[] = [],
+  histories: ItemReviewHistory[] = [],
+  nowMs: number = Date.now()
+): OverrideTargetCandidate[] {
+  const profileMap = new Map<string, UserProfile>();
+  for (const p of profiles) {
+    const emailKey = (p.email || '').trim().toLowerCase();
+    if (emailKey && !profileMap.has(emailKey)) profileMap.set(emailKey, p);
+  }
+
+  const results: OverrideTargetCandidate[] = [];
+  for (const req of requests) {
+    if (!req || !req.id) continue;
+    if (isBbmRequest(req)) continue;
+    if (
+      req.status === RequestStatus.CLOSED ||
+      req.status === RequestStatus.CANCELLED ||
+      req.status === RequestStatus.REJECTED ||
+      isRequestAlreadyTransferredOrFinal(req)
+    ) {
+      continue;
+    }
+
+    const profile = profileMap.get((req.userEmail || '').trim().toLowerCase());
+    if (!profile) continue;
+    const roleUpper = (profile.role || '').toUpperCase();
+    if (roleUpper !== Role.USER && roleUpper !== 'USER') continue;
+
+    const targetIdUpper = (req.id || '').trim().toUpperCase();
+    const otherUnreportedUids = getUnreportedTransferredRequests(profile.email, requests, usageItems).filter(
+      r => (r.id || '').trim().toUpperCase() !== targetIdUpper
+    );
+    if (otherUnreportedUids.length === 0) continue;
+
+    const latestOverride = getLatestUserMurniTransferOverride(req, histories, nowMs);
+    if (latestOverride?.isActive) continue;
+
+    results.push({
+      request: req,
+      requesterProfile: profile,
+      otherUnreportedUids,
+      latestOverride
+    });
+  }
+
+  return results.sort((a, b) => {
+    const tA = (a.request.timestamp || a.request.createdAt || a.request.tanggalPemakaian || '');
+    const tB = (b.request.timestamp || b.request.createdAt || b.request.tanggalPemakaian || '');
+    return tB.localeCompare(tA);
+  });
+}
+
+/**
+ * Returns summaries of all UIDs that have ever received an Administrator single-use transfer exception.
+ */
+export function getAllUserMurniOverrideSummaries(
+  profiles: UserProfile[] = [],
+  requests: BudgetRequest[] = [],
+  usageItems: UsageReportItem[] = [],
+  histories: ItemReviewHistory[] = [],
+  nowMs: number = Date.now()
+): OverrideHistorySummary[] {
+  void usageItems;
+  if (!Array.isArray(histories) || histories.length === 0) return [];
+
+  const profileMap = new Map<string, UserProfile>();
+  for (const p of profiles) {
+    const emailKey = (p.email || '').trim().toLowerCase();
+    if (emailKey && !profileMap.has(emailKey)) profileMap.set(emailKey, p);
+  }
+
+  const reqMap = new Map<string, BudgetRequest>();
+  for (const r of requests) {
+    const idKey = (r.id || '').trim().toUpperCase();
+    if (idKey && !reqMap.has(idKey)) reqMap.set(idKey, r);
+  }
+
+  const historiesByUid = new Map<string, ItemReviewHistory[]>();
+  const uidsWithOverride = new Map<string, string>(); // upper -> original display UID
+
+  for (const h of histories) {
+    const uidRaw = (h.requestUid || '').trim();
+    const uidUpper = uidRaw.toUpperCase();
+    if (!uidUpper) continue;
+
+    const list = historiesByUid.get(uidUpper);
+    if (list) list.push(h);
+    else historiesByUid.set(uidUpper, [h]);
+
+    if (
+      (h.actionType === 'OVERRIDE_TRANSFER_ONCE' || h.actionType === 'OVERRIDE_TRANSFER_REVOKED') &&
+      (h.actorRole || '').toString().trim().toUpperCase() === 'ADMINISTRATOR'
+    ) {
+      if (!uidsWithOverride.has(uidUpper)) uidsWithOverride.set(uidUpper, uidRaw);
+    }
+  }
+
+  const summaries: OverrideHistorySummary[] = [];
+  for (const [uidUpper, displayUid] of uidsWithOverride.entries()) {
+    const allReqHistories = historiesByUid.get(uidUpper) || [];
+    const overrideLogs = allReqHistories.filter(
+      h =>
+        (h.actionType === 'OVERRIDE_TRANSFER_ONCE' || h.actionType === 'OVERRIDE_TRANSFER_REVOKED') &&
+        (h.actorRole || '').toString().trim().toUpperCase() === 'ADMINISTRATOR'
+    );
+    const req = reqMap.get(uidUpper) || null;
+    const info = buildOverrideInfoFromGroup(req?.id || displayUid, req, overrideLogs, allReqHistories, nowMs);
+    if (!info) continue;
+    const requesterProfile = req ? profileMap.get((req.userEmail || '').trim().toLowerCase()) || null : null;
+    summaries.push({
+      requestUid: req?.id || displayUid,
+      request: req,
+      requesterProfile,
+      overrideInfo: info
+    });
+  }
+
+  const statusRank: Record<UserMurniTransferOverrideStatus, number> = {
+    ACTIVE: 0,
+    EXPIRED: 1,
+    USED: 2,
+    REVOKED: 3
+  };
+  return summaries.sort((a, b) => {
+    const rankDiff = statusRank[a.overrideInfo.status] - statusRank[b.overrideInfo.status];
+    if (rankDiff !== 0) return rankDiff;
+    return b.overrideInfo.grantedAtMs - a.overrideInfo.grantedAtMs;
+  });
+}
+
 /**
  * Downstream guard (Opsi 3 — Hilir) for Finance Transfer & Manager/Finance Approval:
- * Blocks approving or transferring a new request for a User Murni if they ALREADY have
- * >= 1 OTHER non-BBM request that is transferred and unreported (0 report items).
+ * Blocks transferring a new request for a User Murni if they ALREADY have
+ * >= 1 OTHER non-BBM request that is transferred and unreported (0 report items),
+ * UNLESS an active single-use ADMINISTRATOR exception (Opsi A) exists for this exact UID.
  * Excludes the current request ID itself so partial transfers (TRANSFER_BERTAHAP)
  * on the same UID can still be completed.
  */
@@ -285,19 +673,21 @@ export function checkUserMurniTransferGuard(
   requesterProfile: UserProfile | null | undefined,
   targetRequest: BudgetRequest | null | undefined,
   allRequests: BudgetRequest[],
-  usageItems: UsageReportItem[]
+  usageItems: UsageReportItem[],
+  histories: ItemReviewHistory[] = [],
+  nowMs: number = Date.now()
 ): UserMurniTransferGuardResult {
   if (!requesterProfile || !targetRequest) {
-    return { isBlocked: false, count: 0, otherUnreportedUids: [], reason: '' };
+    return { isBlocked: false, isOverridden: false, overrideInfo: null, count: 0, otherUnreportedUids: [], reason: '' };
   }
 
   const role = (requesterProfile.role || '').toUpperCase();
   if (role !== Role.USER && role !== 'USER') {
-    return { isBlocked: false, count: 0, otherUnreportedUids: [], reason: '' };
+    return { isBlocked: false, isOverridden: false, overrideInfo: null, count: 0, otherUnreportedUids: [], reason: '' };
   }
 
   if (isBbmRequest(targetRequest)) {
-    return { isBlocked: false, count: 0, otherUnreportedUids: [], reason: '' };
+    return { isBlocked: false, isOverridden: false, overrideInfo: null, count: 0, otherUnreportedUids: [], reason: '' };
   }
 
   const targetIdUpper = (targetRequest.id || '').trim().toUpperCase();
@@ -308,14 +698,32 @@ export function checkUserMurniTransferGuard(
   ).filter(r => (r.id || '').trim().toUpperCase() !== targetIdUpper);
 
   if (otherUnreportedUids.length === 0) {
-    return { isBlocked: false, count: 0, otherUnreportedUids: [], reason: '' };
+    return { isBlocked: false, isOverridden: false, overrideInfo: null, count: 0, otherUnreportedUids: [], reason: '' };
+  }
+
+  const latestOverride = getLatestUserMurniTransferOverride(targetRequest, histories, nowMs);
+  if (latestOverride?.isActive) {
+    return {
+      isBlocked: false,
+      isOverridden: true,
+      overrideInfo: latestOverride,
+      count: otherUnreportedUids.length,
+      otherUnreportedUids,
+      reason: ''
+    };
   }
 
   const uidList = otherUnreportedUids.map(r => r.id).join(', ');
+  const expiredNote =
+    latestOverride?.status === 'EXPIRED'
+      ? ` Pengecualian sebelumnya telah kedaluwarsa pada ${latestOverride.expiresAtLabel}.`
+      : '';
   return {
     isBlocked: true,
+    isOverridden: false,
+    overrideInfo: latestOverride,
     count: otherUnreportedUids.length,
     otherUnreportedUids,
-    reason: `Dibatasi Aturan User Murni: ${requesterProfile.nama || requesterProfile.email} masih memiliki ${otherUnreportedUids.length} UID sudah ditransfer yang belum dilaporkan (${uidList}). Selesaikan laporan nota pada UID tersebut terlebih dahulu.`
+    reason: `Dibatasi Aturan User Murni: ${requesterProfile.nama || requesterProfile.email} masih memiliki ${otherUnreportedUids.length} UID sudah ditransfer yang belum dilaporkan (${uidList}). Selesaikan laporan nota pada UID tersebut terlebih dahulu.${expiredNote}`
   };
 }

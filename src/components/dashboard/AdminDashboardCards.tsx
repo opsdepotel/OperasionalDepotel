@@ -4,8 +4,12 @@
  */
 
 import React, { lazy, Suspense, useMemo } from 'react';
-import { BudgetRequest, UsageReportItem, RequestStatus, UserActivity } from '../../types';
-import { isBbmRequest as isBbmRequestUtil } from '../../lib/uidMonitoringUtils';
+import { BudgetRequest, UsageReportItem, RequestStatus, UserActivity, UserProfile, ItemReviewHistory } from '../../types';
+import {
+  isBbmRequest as isBbmRequestUtil,
+  getAllUserMurniOverrideSummaries,
+  getOverrideTargetCandidates
+} from '../../lib/uidMonitoringUtils';
 import { classifyNonBbmVerifiedStatus } from '../../lib/nonBbmReceiptVerificationLogic';
 import {
   Clock,
@@ -23,7 +27,8 @@ import {
   BellRing,
   Smartphone,
   TrendingUp,
-  Receipt
+  Receipt,
+  KeyRound
 } from 'lucide-react';
 
 const AdminDatabaseToolsCard = lazy(() =>
@@ -87,6 +92,9 @@ export interface AdminDashboardCardsProps {
   onOpenUserUidMonitoringModal: () => void;
   onOpenManualActivityModal: () => void;
   onOpenReopenUidModal: () => void;
+  profiles?: UserProfile[];
+  histories?: ItemReviewHistory[];
+  onOpenTransferOverrideModal?: () => void;
   isPurging: boolean;
   showPurgeConfirm: boolean;
   purgeMsg: string | null;
@@ -125,6 +133,9 @@ export const AdminDashboardCards: React.FC<AdminDashboardCardsProps> = ({
   onOpenUserUidMonitoringModal,
   onOpenManualActivityModal,
   onOpenReopenUidModal,
+  profiles = [],
+  histories = [],
+  onOpenTransferOverrideModal,
   isPurging,
   showPurgeConfirm,
   purgeMsg,
@@ -542,6 +553,58 @@ export const AdminDashboardCards: React.FC<AdminDashboardCardsProps> = ({
           &rarr;
         </div>
       </div>
+
+      {/* Card: Pengecualian Transfer Sekali Pakai (Khusus Administrator - Opsi A) */}
+      {onOpenTransferOverrideModal && (() => {
+        const eligibleBlockedCount = getOverrideTargetCandidates(profiles, requests, usageItems, histories).length;
+        const activeOverrideCount = getAllUserMurniOverrideSummaries(profiles, requests, usageItems, histories).filter(
+          s => s.overrideInfo.status === 'ACTIVE'
+        ).length;
+        return (
+          <div
+            onClick={onOpenTransferOverrideModal}
+            className="p-5 rounded-2xl border border-violet-200 bg-gradient-to-br from-violet-50/90 via-white to-indigo-50/60 shadow-md hover:shadow-lg hover:border-violet-400 transition-all cursor-pointer group flex items-center justify-between gap-4"
+            id="admin-transfer-override-card"
+            role="button"
+            tabIndex={0}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                onOpenTransferOverrideModal();
+              }
+            }}
+          >
+            <div className="flex items-center gap-3.5">
+              <div className="w-12 h-12 rounded-2xl bg-violet-600 text-white flex items-center justify-center shrink-0 shadow-md shadow-violet-200 group-hover:scale-105 transition-transform">
+                <KeyRound className="w-6 h-6" />
+              </div>
+              <div>
+                <div className="flex items-center gap-2 flex-wrap">
+                  <h3 className="font-display font-bold text-slate-900 text-sm group-hover:text-violet-700 transition-colors">
+                    Pengecualian Transfer (Sekali Pakai)
+                  </h3>
+                  {activeOverrideCount > 0 && (
+                    <span className="text-[9px] font-bold bg-emerald-100 text-emerald-800 px-2 py-0.5 rounded-full border border-emerald-200">
+                      {activeOverrideCount} Aktif
+                    </span>
+                  )}
+                  {eligibleBlockedCount > 0 && (
+                    <span className="text-[9px] font-bold bg-rose-100 text-rose-700 px-2 py-0.5 rounded-full border border-rose-200">
+                      {eligibleBlockedCount} Terblokir
+                    </span>
+                  )}
+                </div>
+                <p className="text-[11px] text-slate-500 font-medium mt-0.5">
+                  Buka blokir aturan User Murni sekali pakai untuk 1 UID tertentu agar Finance dapat mentransfer (dengan batas waktu opsional).
+                </p>
+              </div>
+            </div>
+            <div className="w-8 h-8 rounded-xl bg-violet-50 text-violet-600 flex items-center justify-center shrink-0 group-hover:translate-x-0.5 transition-transform font-bold text-xs">
+              &rarr;
+            </div>
+          </div>
+        );
+      })()}
 
       {/* Card: Pembersihan Orphan Data (ItemReviewHistory) */}
       {hasPurgeOrphanHandler && (
