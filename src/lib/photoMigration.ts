@@ -1,6 +1,6 @@
 /**
  * Photo Ownership Migration Client Service
- * Executes file copies directly in the browser using the active Google account (ops.depotel@gmail.com),
+ * Executes file copies directly in the browser using the active Google account (tjatur.sadono@gmail.com),
  * updates database cells atomically on the server (including Google Sheet Cadangan mirror),
  * and moves old & orphaned files into the Backup Data Cadangan Drive folder.
  */
@@ -10,7 +10,7 @@ import { apiFetch } from './apiClient';
 import { BACKUP_TARGET_FOLDER_ID } from './driveBackup';
 
 export { BACKUP_TARGET_FOLDER_ID };
-export const PRIMARY_DRIVE_OWNER_EMAIL = 'ops.depotel@gmail.com';
+export const PRIMARY_DRIVE_OWNER_EMAIL = 'tjatur.sadono@gmail.com';
 export const MASTER_DRIVE_FOLDER_ID = '1axGyHaV09gwEEbKan5b_0FAu8J4TJT-l';
 export const MASTER_ARCHIVE_FOLDER_NAME = 'Google Drive Cadangan (Backup Data)';
 
@@ -443,7 +443,7 @@ export async function copyDriveFileInBrowser(
     let copyRes = await performCopy(activeToken);
 
     if (copyRes.status === 401) {
-      throw new Error('Sesi otorisasi Google ops.depotel@gmail.com telah kedaluwarsa (HTTP 401). Silakan klik Login ops.depotel@gmail.com untuk melanjutkan.');
+      throw new Error('Sesi otorisasi Google tjatur.sadono@gmail.com telah kedaluwarsa (HTTP 401). Silakan klik Login tjatur.sadono@gmail.com untuk melanjutkan.');
     }
 
     // If direct copy failed (e.g. 404 due to cross-account/scope limits), use direct binary upload fallback!

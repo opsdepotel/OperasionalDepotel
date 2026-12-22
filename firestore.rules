@@ -41,7 +41,7 @@ service cloud.firestore {
     // Trusted Admin Check (STRICT: requires verified Google account; anonymous users can NEVER be admin)
     function isAdmin() {
       return isVerifiedUser() && (
-        request.auth.token.email == 'ops.depotel@gmail.com' ||
+        request.auth.token.email == 'tjatur.sadono@gmail.com' ||
         exists(/databases/$(database)/documents/admins/$(request.auth.uid))
       );
     }

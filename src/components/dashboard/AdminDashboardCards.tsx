@@ -4,9 +4,12 @@
  */
 
 import React, { lazy, Suspense, useMemo } from 'react';
-import { BudgetRequest, UsageReportItem, RequestStatus, UserActivity, UserProfile, ItemReviewHistory } from '../../types';
+import { BudgetRequest, UsageReportItem, RequestStatus, UserActivity, UserProfile, ItemReviewHistory, Role } from '../../types';
 import {
   isBbmRequest as isBbmRequestUtil,
+  isSupervisorUser,
+  getUnreportedTransferredRequests,
+  evaluateUserMurniBlocking,
   getAllUserMurniOverrideSummaries,
   getOverrideTargetCandidates
 } from '../../lib/uidMonitoringUtils';
@@ -395,44 +398,95 @@ export const AdminDashboardCards: React.FC<AdminDashboardCardsProps> = ({
       )}
 
       {/* Administrator Kartu Monitoring UID User Murni */}
-      <div
-        id="admin-user-uid-monitoring-card"
-        className="p-4 sm:p-5 rounded-2xl border border-slate-200 bg-white shadow-sm flex flex-col justify-between"
-      >
-        <div className="flex items-center gap-3.5">
-          <div className="w-12 h-12 rounded-2xl bg-indigo-50 text-indigo-600 flex items-center justify-center shrink-0 shadow-sm">
-            <ShieldAlert className="w-6 h-6 text-indigo-600" />
-          </div>
-          <div>
-            <div className="flex items-center gap-2">
-              <h3 className="font-display font-bold text-slate-900 text-sm">Monitoring UID User Murni</h3>
-              <span
-                className={`text-[9px] font-bold px-2 py-0.5 rounded-full ${
-                  userMurniMonitoringStats.blockedCount > 0
-                    ? 'bg-rose-100 text-rose-800'
-                    : 'bg-emerald-100 text-emerald-800'
-                }`}
-              >
-                {userMurniMonitoringStats.blockedCount} Dibatasi
-              </span>
-            </div>
-            <p className="text-[11px] text-slate-500 font-medium mt-1">
-              Daftar status UID yang sudah ditransfer dan belum dilaporkan sama sekali (&ge; 1 UID diblokir).
-            </p>
-          </div>
-        </div>
+      {(() => {
+        // Compute exact deduplicated summary matching UserUidMonitoringModal (>= 1 UID rule, excluding USER-SUPERVISOR)
+        const hasProfiles = profiles.length > 0;
+        const uniqueUserMap = new Map<string, UserProfile>();
+        let supervisorCount = 0;
+        for (const p of profiles) {
+          const r = (p.role || '').toUpperCase();
+          const emailKey = (p.email || '').trim().toLowerCase();
+          if ((r !== Role.USER && r !== 'USER') || !emailKey) continue;
+          if (!uniqueUserMap.has(emailKey)) {
+            uniqueUserMap.set(emailKey, p);
+          }
+        }
+        let blockedCount = 0;
+        let totalUnreportedCount = 0;
+        let totalUserMurni = 0;
+        if (hasProfiles) {
+          for (const [emailKey, p] of uniqueUserMap.entries()) {
+            if (isSupervisorUser(p)) {
+              supervisorCount++;
+              continue;
+            }
+            totalUserMurni++;
+            const unreported = getUnreportedTransferredRequests(emailKey, requests, usageItems);
+            const evaluation = evaluateUserMurniBlocking(unreported);
+            totalUnreportedCount += evaluation.count;
+            if (evaluation.isBlocked) {
+              blockedCount++;
+            }
+          }
+        } else {
+          blockedCount = userMurniMonitoringStats.blockedCount;
+          totalUnreportedCount = userMurniMonitoringStats.totalUnreportedCount;
+        }
 
-        <div className="mt-3.5 pt-3 border-t border-slate-100 flex items-center justify-end">
-          <button
-            type="button"
-            onClick={onOpenUserUidMonitoring || onOpenUserUidMonitoringModal}
-            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-indigo-50 hover:bg-indigo-100 active:scale-95 text-indigo-700 text-xs font-bold transition-all cursor-pointer border border-indigo-200/80 shadow-2xs"
+        return (
+          <div
+            id="admin-user-uid-monitoring-card"
+            className="p-4 sm:p-5 rounded-2xl border border-slate-200 bg-white shadow-sm flex flex-col justify-between"
           >
-            <span>Buka Form</span>
-            <span className="font-bold text-xs">&rarr;</span>
-          </button>
-        </div>
-      </div>
+            <div className="flex items-start gap-3.5">
+              <div className={`w-12 h-12 rounded-2xl flex items-center justify-center shrink-0 shadow-sm ${
+                blockedCount > 0 ? 'bg-amber-50 text-amber-600' : 'bg-emerald-50 text-emerald-600'
+              }`}>
+                <ShieldAlert className={`w-6 h-6 ${blockedCount > 0 ? 'text-amber-600' : 'text-emerald-600'}`} />
+              </div>
+              <div className="min-w-0">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <h3 className="font-display font-bold text-slate-900 text-sm">Monitoring UID User Murni</h3>
+                  <span
+                    className={`text-[9px] font-bold px-2 py-0.5 rounded-full ${
+                      blockedCount > 0
+                        ? 'bg-rose-100 text-rose-800'
+                        : 'bg-emerald-100 text-emerald-800'
+                    }`}
+                  >
+                    {blockedCount > 0 ? `${blockedCount} User Dibatasi` : 'Normal (0 Dibatasi)'}
+                  </span>
+                  {totalUnreportedCount > 0 && (
+                    <span className="text-[9px] font-bold px-2 py-0.5 rounded-full bg-amber-100 text-amber-800">
+                      {totalUnreportedCount} UID Belum Lapor
+                    </span>
+                  )}
+                </div>
+                <p className="text-[11px] text-slate-500 font-medium mt-1">
+                  Daftar status UID yang sudah ditransfer &amp; belum dilaporkan untuk User Murni non-Supervisor (&ge; 1 UID membatasi pengajuan &amp; transfer Finance).
+                </p>
+                {hasProfiles && (
+                  <p className="text-[10px] text-slate-400 font-medium mt-1">
+                    {totalUserMurni} User Murni dipantau
+                    {supervisorCount > 0 ? ` · ${supervisorCount} Supervisor dikecualikan` : ''}
+                  </p>
+                )}
+              </div>
+            </div>
+
+            <div className="mt-3.5 pt-3 border-t border-slate-100 flex items-center justify-end">
+              <button
+                type="button"
+                onClick={onOpenUserUidMonitoring || onOpenUserUidMonitoringModal}
+                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-indigo-50 hover:bg-indigo-100 active:scale-95 text-indigo-700 text-xs font-bold transition-all cursor-pointer border border-indigo-200/80 shadow-2xs"
+              >
+                <span>Buka Form</span>
+                <span className="font-bold text-xs">&rarr;</span>
+              </button>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* Administrator Kartu Blast Notifikasi */}
       {onOpenPushTest && (

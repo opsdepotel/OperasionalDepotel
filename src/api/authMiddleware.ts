@@ -185,14 +185,12 @@ async function refreshAllRolesFromSheets(): Promise<void> {
           const targetEmailCol = emailIdx >= 0 ? emailIdx : 3; // Default column D
           const targetRoleCol = roleIdx >= 0 ? roleIdx : 4;   // Default column E
 
+          roleCache.clear();
           for (let i = 1; i < rows.length; i++) {
             const row = rows[i];
             const rowEmail = String(row[targetEmailCol] || '').trim().toLowerCase();
             if (!rowEmail) continue;
-            const resolvedRole =
-              rowEmail === 'ops.depotel@gmail.com'
-                ? Role.ADMINISTRATOR
-                : parseRoleValue(row[targetRoleCol]);
+            const resolvedRole = parseRoleValue(row[targetRoleCol]);
             roleCache.set(rowEmail, { role: resolvedRole, cachedAt: fetchedAt });
           }
           roleTableCachedAt = fetchedAt;
@@ -209,22 +207,15 @@ async function refreshAllRolesFromSheets(): Promise<void> {
 }
 
 /**
- * Looks up the user's role from a trusted server-side source:
+ * Looks up the user's role strictly from the trusted Google Sheets Users tab:
  * 1. Checks memory cache (populated for all users in a single Users!A1:N fetch)
- * 2. Checks default system administrators
- * 3. Queries Google Sheets Users!A1:N securely via server credentials (deduplicated)
+ * 2. Queries Google Sheets Users!A1:N securely via server credentials (deduplicated)
  */
 export async function resolveUserRole(email: string): Promise<Role> {
   const cleanEmail = (email || '').toLowerCase().trim();
   if (!cleanEmail) return Role.USER;
 
-  // 1. Primary Administrator safeguard for system admin email
-  if (cleanEmail === 'ops.depotel@gmail.com') {
-    roleCache.set(cleanEmail, { role: Role.ADMINISTRATOR, cachedAt: Date.now() });
-    return Role.ADMINISTRATOR;
-  }
-
-  // 2. In-memory cache check
+  // 1. In-memory cache check
   const now = Date.now();
   const cached = roleCache.get(cleanEmail);
   if (cached && now - cached.cachedAt < ROLE_CACHE_TTL_MS) {

@@ -1664,26 +1664,6 @@ export default function App() {
         }
       }
 
-      // Ensure the admin profile in Google Sheets has the correct email associated with it in the background
-      if (user && user.email) {
-        const emailLower = user.email.toLowerCase();
-        if (
-          emailLower === 'depotel@vgd4.my.id' ||
-          emailLower === 'ops.depotel@gmail.com' ||
-          emailLower === 'ops.depotel.gmail.com'
-        ) {
-          const adminProf = allProfs.find(p => p.role === Role.ADMINISTRATOR || p.userId === 'admin');
-          if (adminProf && adminProf.email !== 'ops.depotel@gmail.com') {
-            adminProf.email = 'ops.depotel@gmail.com';
-            adminProf.nama = 'Admin Depotel';
-            try {
-              saveUserProfile(accessToken, sheetId, adminProf).catch(console.error);
-            } catch (e) {
-              console.error('Failed to sync updated admin profile to sheet:', e);
-            }
-          }
-        }
-      }
       lastSyncCompletedAtRef.current = Date.now();
       lastSyncSheetIdRef.current = sheetId;
       return mergedProfs;
@@ -4450,12 +4430,12 @@ export default function App() {
         finalBuktiUrl = `https://drive.google.com/file/d/${mockId}/view`;
         finalBuktiFileId = mockId;
       } else {
-        // Pengaman Kepemilikan Drive: Wajib menggunakan token yang terverifikasi milik ops.depotel@gmail.com
+        // Pengaman Kepemilikan Drive: Wajib menggunakan token yang terverifikasi milik tjatur.sadono@gmail.com
         const { resolveStrictDepotelToken, uploadReceiptFileStrictDepotel } = await import('./lib/photoMigration');
         const depotelAuth = await resolveStrictDepotelToken(activeToken);
         if (!depotelAuth.isDepotel || !depotelAuth.token) {
           throw new Error(
-            `Pengaman Kepemilikan Drive: Token aktif saat ini terhubung ke '${depotelAuth.email || 'akun lain'}' (bukan 'ops.depotel@gmail.com'). Pengunggahan ditolak agar foto tercatat atas nama 'ops.depotel@gmail.com'. Silakan klik tombol 'Hubungkan Sesi ops.depotel@gmail.com' pada form ini terlebih dahulu.`
+            `Pengaman Kepemilikan Drive: Token aktif saat ini terhubung ke '${depotelAuth.email || 'akun lain'}' (bukan 'tjatur.sadono@gmail.com'). Pengunggahan ditolak agar foto tercatat atas nama 'tjatur.sadono@gmail.com'. Silakan klik tombol 'Hubungkan Sesi tjatur.sadono@gmail.com' pada form ini terlebih dahulu.`
           );
         }
         activeToken = depotelAuth.token;

@@ -1540,12 +1540,12 @@ googleAuthRouter.post(
 
 /**
  * Route: /api/google/photo-migration
- * Handles scanning Google Drive photo ownership and batch migrating files to ops.depotel@gmail.com.
+ * Handles scanning Google Drive photo ownership and batch migrating files to tjatur.sadono@gmail.com.
  * Uses the exact same Google Drive cadangan folder & Google Sheet cadangan mirror as Backup Data Cadangan.
  */
 googleAuthRouter.post('/photo-migration', async (req, res) => {
   try {
-    const targetOwnerEmail = 'ops.depotel@gmail.com';
+    const targetOwnerEmail = 'tjatur.sadono@gmail.com';
     const {
       action = 'scan',
       userToken,
@@ -1752,7 +1752,7 @@ googleAuthRouter.post('/photo-migration', async (req, res) => {
       (actRes.data.values || []).forEach((r: any[]) => { extractEntry(r[0], 'Activity'); extractEntry(r[1], 'Activity'); });
       (histRes.data.values || []).forEach((r: any[]) => { extractEntry(r[1], 'ItemReviewHistory'); extractEntry(r[0], 'ItemReviewHistory'); });
 
-      // 2. Query ALL files in Drive active folder that are NOT owned by ops.depotel@gmail.com
+      // 2. Query ALL files in Drive active folder that are NOT owned by tjatur.sadono@gmail.com
       const nonDepotelFiles: Array<{
         id: string;
         name?: string;
@@ -2045,7 +2045,7 @@ googleAuthRouter.post('/photo-migration', async (req, res) => {
       const itemsToMove: string[] = (fileIds || []).slice(0, 50);
       let movedCount = 0;
 
-      // Prioritize userToken (ops.depotel@gmail.com, the activeFolderId owner) for authority to move/remove children
+      // Prioritize userToken (tjatur.sadono@gmail.com, the activeFolderId owner) for authority to move/remove children
       let driveClient = serviceDrive;
       if (userToken && userToken !== 'mock_demo_token') {
         const userAuth = new OAuth2Client();
