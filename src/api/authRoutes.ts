@@ -183,7 +183,8 @@ authRouter.post('/login', async (req, res) => {
         deviceId: findCol('deviceid', 'device_id'),
         fotoProfile: findCol('fotoprofile', 'fotoprofileurl', 'photo'),
         fotoProfileFileId: findCol('fotoprofilefileid', 'photofileid', 'fileid'),
-        pushSubscriptions: findCol('pushsubscriptions', 'pushsubscription', 'subscription')
+        pushSubscriptions: findCol('pushsubscriptions', 'pushsubscription', 'subscription'),
+        isSupervisor: findCol('issupervisor', 'supervisor')
       };
 
       for (let i = 1; i < rows.length; i++) {
@@ -220,6 +221,10 @@ authRouter.post('/login', async (req, res) => {
           const subUpper = rawSubDiv.toUpperCase();
           const cleanSubDiv = (subUpper === 'TRUE' || subUpper === 'FALSE' || subUpper === 'YA' || subUpper === 'TIDAK' || subUpper === '1' || subUpper === '0' || subUpper === 'NULL' || subUpper === 'UNDEFINED' || subUpper === '-') ? '' : rawSubDiv;
 
+          const supIdx = colIdx.isSupervisor !== -1 ? colIdx.isSupervisor : 15;
+          const rawSup = supIdx < row.length && row[supIdx] !== undefined ? String(row[supIdx]).trim().toUpperCase() : '';
+          const isSupervisor = ['TRUE', 'YA', 'YES', '1', 'BENAR', 'Y', 'AKTIF', 'ACTIVE'].includes(rawSup);
+
           return {
             userId: rawUserId || (rawEmail ? rawEmail.split('@')[0] : ''),
             storedPassword: rawPassword,
@@ -234,7 +239,8 @@ authRouter.post('/login', async (req, res) => {
             deviceId: (colIdx.deviceId !== -1 && row[colIdx.deviceId] !== undefined ? String(row[colIdx.deviceId]) : '').trim(),
             fotoProfile: (colIdx.fotoProfile !== -1 && row[colIdx.fotoProfile] !== undefined ? String(row[colIdx.fotoProfile]) : '').trim(),
             fotoProfileFileId: (colIdx.fotoProfileFileId !== -1 && row[colIdx.fotoProfileFileId] !== undefined ? String(row[colIdx.fotoProfileFileId]) : '').trim(),
-            pushSubscriptions: (colIdx.pushSubscriptions !== -1 && row[colIdx.pushSubscriptions] !== undefined ? String(row[colIdx.pushSubscriptions]) : '').trim()
+            pushSubscriptions: (colIdx.pushSubscriptions !== -1 && row[colIdx.pushSubscriptions] !== undefined ? String(row[colIdx.pushSubscriptions]) : '').trim(),
+            isSupervisor
           };
         }
       }
@@ -454,7 +460,8 @@ authRouter.post('/verify-session', async (req, res) => {
       deviceId: findCol('deviceid', 'device_id'),
       fotoProfile: findCol('fotoprofile', 'fotoprofileurl', 'photo'),
       fotoProfileFileId: findCol('fotoprofilefileid', 'photofileid', 'fileid'),
-      pushSubscriptions: findCol('pushsubscriptions', 'pushsubscription', 'subscription')
+      pushSubscriptions: findCol('pushsubscriptions', 'pushsubscription', 'subscription'),
+      isSupervisor: findCol('issupervisor', 'supervisor')
     };
 
     let foundUser: any = null;
@@ -490,6 +497,10 @@ authRouter.post('/verify-session', async (req, res) => {
         const subUpper = rawSubDiv.toUpperCase();
         const cleanSubDiv = (subUpper === 'TRUE' || subUpper === 'FALSE' || subUpper === 'YA' || subUpper === 'TIDAK' || subUpper === '1' || subUpper === '0' || subUpper === 'NULL' || subUpper === 'UNDEFINED' || subUpper === '-') ? '' : rawSubDiv;
 
+        const supIdx = colIdx.isSupervisor !== -1 ? colIdx.isSupervisor : 15;
+        const rawSup = supIdx < row.length && row[supIdx] !== undefined ? String(row[supIdx]).trim().toUpperCase() : '';
+        const isSupervisor = ['TRUE', 'YA', 'YES', '1', 'BENAR', 'Y', 'AKTIF', 'ACTIVE'].includes(rawSup);
+
         foundUser = {
           userId: rawUserId || (rawEmail ? rawEmail.split('@')[0] : ''),
           nama: (colIdx.nama !== -1 && row[colIdx.nama] !== undefined ? String(row[colIdx.nama]) : '').trim(),
@@ -504,6 +515,7 @@ authRouter.post('/verify-session', async (req, res) => {
           fotoProfile: (colIdx.fotoProfile !== -1 && row[colIdx.fotoProfile] !== undefined ? String(row[colIdx.fotoProfile]) : '').trim(),
           fotoProfileFileId: (colIdx.fotoProfileFileId !== -1 && row[colIdx.fotoProfileFileId] !== undefined ? String(row[colIdx.fotoProfileFileId]) : '').trim(),
           pushSubscriptions: (colIdx.pushSubscriptions !== -1 && row[colIdx.pushSubscriptions] !== undefined ? String(row[colIdx.pushSubscriptions]) : '').trim(),
+          isSupervisor,
           password: ''
         };
         break;

@@ -10,7 +10,7 @@ import { parseNumericValue, formatDivisiSubDivisi } from '../lib/googleApi';
 import { detectFakeGps } from '../lib/fakeGpsDetector';
 import { useBackHandler } from '../hooks/useBackHandler';
 import type { ManualActivitySubmitData } from './AdminManualActivityModal';
-import { getUnreportedTransferredRequests, isBbmRequest as isBbmRequestUtil } from '../lib/uidMonitoringUtils';
+import { getUnreportedTransferredRequests, isBbmRequest as isBbmRequestUtil, isSupervisorUser } from '../lib/uidMonitoringUtils';
 import { Clock, CheckCircle2, AlertCircle, Coins, CreditCard, ClipboardCheck, ArrowRightLeft, ShieldCheck, CalendarCheck, Fuel, AlertTriangle, FileText, XCircle, Eye, X, Search, FileSpreadsheet, Download, MapPin, Navigation, RefreshCw, Copy, Check, ExternalLink, ShieldAlert, Loader2, ArrowLeft, Pause, Play, Radio, Plus, Share2, FolderOpen, ChevronDown, ChevronUp, Trash2, RotateCcw, BellRing, Smartphone, TrendingUp, Car, Receipt } from 'lucide-react';
 
 const UserOperationalBalanceReportModal = lazy(() =>
@@ -357,7 +357,7 @@ export const DashboardStats: React.FC<DashboardStatsProps> = ({
 
     const userMurniProfiles = (profiles || []).filter(p => {
       const r = (p.role || '').toUpperCase();
-      return r === Role.USER || r === 'USER';
+      return (r === Role.USER || r === 'USER') && !isSupervisorUser(p);
     });
 
     let blockedCount = 0;

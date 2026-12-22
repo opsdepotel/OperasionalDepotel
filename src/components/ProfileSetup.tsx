@@ -6,7 +6,8 @@
 import React, { useState } from 'react';
 import { UserProfile, Role, BudgetRequest, ResetDeviceLog, formatTimestamp } from '../types';
 import { formatDivisiSubDivisi } from '../lib/googleApi';
-import { User, Shield, Briefcase, Mail, Save, AlertCircle, Plus, Edit2, ArrowLeft, Search, Lock, Fuel, Smartphone, RotateCcw, CheckCircle2, History, FileSpreadsheet, Clock, Tag, Trash2, Loader2, RefreshCw, BellRing } from 'lucide-react';
+import { isSupervisorUser } from '../lib/uidMonitoringUtils';
+import { User, Shield, ShieldCheck, Briefcase, Mail, Save, AlertCircle, Plus, Edit2, ArrowLeft, Search, Lock, Fuel, Smartphone, RotateCcw, CheckCircle2, History, FileSpreadsheet, Clock, Tag, Trash2, Loader2, RefreshCw, BellRing } from 'lucide-react';
 
 interface ProfileSetupProps {
   profiles: UserProfile[];
@@ -45,6 +46,7 @@ export const ProfileSetup: React.FC<ProfileSetupProps> = ({
   const [subDivisi, setSubDivisi] = useState('');
   const [aksesBBM, setAksesBBM] = useState<boolean>(false);
   const [mobile, setMobile] = useState<boolean>(false);
+  const [isSupervisor, setIsSupervisor] = useState<boolean>(false);
   const [deviceId, setDeviceId] = useState<string>('');
   
   const [error, setError] = useState<string | null>(null);
@@ -110,6 +112,7 @@ export const ProfileSetup: React.FC<ProfileSetupProps> = ({
 
     setAksesBBM(isBbm);
     setMobile(isMob);
+    setIsSupervisor(isSupervisorUser(p));
     setDeviceId(p.deviceId || '');
     setError(null);
     setSuccessMsg(null);
@@ -128,6 +131,7 @@ export const ProfileSetup: React.FC<ProfileSetupProps> = ({
     setSubDivisi('');
     setAksesBBM(false);
     setMobile(false);
+    setIsSupervisor(false);
     setDeviceId('');
     setError(null);
     setSuccessMsg(null);
@@ -224,6 +228,7 @@ export const ProfileSetup: React.FC<ProfileSetupProps> = ({
         subDivisi: subDivisi.trim().toUpperCase(),
         aksesBBM,
         mobile,
+        isSupervisor: role === Role.USER ? isSupervisor : false,
         deviceId: mobile ? deviceId.trim() : ''
       });
       setSuccessMsg(`Data pengguna ${nama || userId} berhasil disimpan!`);
@@ -515,6 +520,26 @@ export const ProfileSetup: React.FC<ProfileSetupProps> = ({
                   </p>
                 </div>
               </label>
+
+              {role === Role.USER && (
+                <label className="flex items-start gap-2.5 p-2.5 bg-indigo-50/70 rounded-xl border border-indigo-200 cursor-pointer hover:bg-indigo-100/60 transition-all md:col-span-2">
+                  <input
+                    type="checkbox"
+                    checked={isSupervisor}
+                    onChange={(e) => setIsSupervisor(e.target.checked)}
+                    className="mt-0.5 rounded text-indigo-600 focus:ring-indigo-500"
+                  />
+                  <div>
+                    <div className="text-xs font-bold text-indigo-900 flex items-center gap-1">
+                      <ShieldCheck className="w-3.5 h-3.5 text-indigo-600" />
+                      <span>User Supervisor (Bebas Pembatasan UID Transferred)</span>
+                    </div>
+                    <p className="text-[10px] text-indigo-700 font-normal mt-0.5">
+                      Tetap berstatus Role USER dengan atasan langsung Manager, namun dikecualikan dari pemblokiran pengajuan dan transfer saat memiliki UID yang belum dilaporkan (kolom P <code>IsSupervisor</code>).
+                    </p>
+                  </div>
+                </label>
+              )}
             </div>
           </div>
 
@@ -734,11 +759,17 @@ export const ProfileSetup: React.FC<ProfileSetupProps> = ({
                   </div>
 
                   {/* Middle Section: Divisi, Manager Email, Badges & Device ID */}
-                  {(p.divisi || p.managerEmail || p.deviceId || p.aksesBBM || p.mobile) && (
+                  {(p.divisi || p.managerEmail || p.deviceId || p.aksesBBM || p.mobile || isSupervisorUser(p)) && (
                     <div className="pt-2 border-t border-slate-100/80 flex flex-wrap items-center gap-1.5 text-[10px]">
                       {p.divisi && (
                         <span className="text-[9px] font-bold bg-slate-100 text-slate-600 px-2 py-0.5 rounded-md border border-slate-200 uppercase font-mono">
                           Divisi: {formatDivisiSubDivisi(p.divisi, p.subDivisi)}
+                        </span>
+                      )}
+                      {p.role === Role.USER && isSupervisorUser(p) && (
+                        <span className="text-[9px] font-bold bg-indigo-50 text-indigo-700 px-1.5 py-0.5 rounded-md border border-indigo-200/80 flex items-center gap-1">
+                          <ShieldCheck className="w-2.5 h-2.5 text-indigo-600" />
+                          SUPERVISOR
                         </span>
                       )}
                       {p.role === Role.USER && p.managerEmail && (

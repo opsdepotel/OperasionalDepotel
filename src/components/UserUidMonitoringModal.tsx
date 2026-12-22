@@ -16,6 +16,7 @@ import { BudgetRequest, UsageReportItem, UserProfile, Role, RequestStatus } from
 import { useBackHandler } from '../hooks/useBackHandler';
 import {
   isBbmRequest,
+  isSupervisorUser,
   getUnreportedTransferredRequests,
   getReportedUnclosedRequests,
   checkUserMurniSubmissionStatus,
@@ -25,6 +26,7 @@ import {
 
 export {
   isBbmRequest,
+  isSupervisorUser,
   getUnreportedTransferredRequests,
   getReportedUnclosedRequests,
   checkUserMurniSubmissionStatus,
@@ -132,12 +134,12 @@ export const UserUidMonitoringModal: React.FC<UserUidMonitoringModalProps> = ({
     return '-';
   };
 
-  // 1. Filter unique profiles for USER Murni (Role.USER)
+  // 1. Filter unique profiles for USER Murni (Role.USER, excluding USER-SUPERVISOR)
   const userMurniProfiles = useMemo(() => {
     const map = new Map<string, UserProfile>();
     profiles.forEach(p => {
       const r = (p.role || '').toUpperCase();
-      if ((r === Role.USER || r === 'USER') && p.email) {
+      if ((r === Role.USER || r === 'USER') && !isSupervisorUser(p) && p.email) {
         const key = p.email.toLowerCase().trim();
         if (!map.has(key)) {
           map.set(key, p);

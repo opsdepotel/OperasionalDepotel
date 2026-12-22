@@ -93,6 +93,7 @@ export interface UserProfile {
   fotoProfile?: string;
   fotoProfileFileId?: string;
   pushSubscriptions?: string;
+  isSupervisor?: boolean;
 }
 
 export interface SiteInfo {

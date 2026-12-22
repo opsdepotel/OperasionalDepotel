@@ -2,6 +2,22 @@ import { BudgetRequest, UsageReportItem, UserProfile, Role, RequestStatus, ItemR
 
 export const USER_MURNI_MAX_UNREPORTED_UIDS = 0;
 
+/**
+ * Returns true if the user profile has IsSupervisor = TRUE (Column P in Users sheet).
+ * USER-SUPERVISOR keeps Role.USER and reports to MANAGER, but is exempt from UID transfer restrictions.
+ */
+export function isSupervisorUser(profile: UserProfile | null | undefined): boolean {
+  if (!profile) return false;
+  const raw: unknown = profile.isSupervisor;
+  if (raw === true) return true;
+  if (typeof raw === 'string') {
+    const norm = raw.trim().toUpperCase();
+    return ['TRUE', 'YA', 'YES', '1', 'BENAR', 'Y', 'AKTIF', 'ACTIVE', 'CENTANG', 'V', '✓'].includes(norm);
+  }
+  if (typeof raw === 'number') return raw === 1;
+  return false;
+}
+
 export const isBbmRequest = (r: BudgetRequest): boolean => {
   const reqId = (r.id || '').toUpperCase();
   const siteId = (r.siteId || '').toUpperCase();
@@ -226,8 +242,8 @@ export function checkUserMurniSubmissionStatus(
   }
 
   const role = (userProfile.role || '').toUpperCase();
-  // Pembatasan secara ketat hanya berlaku bagi Role USER (User Murni)
-  if (role !== Role.USER && role !== 'USER') {
+  // Pembatasan secara ketat hanya berlaku bagi Role USER (User Murni) yang bukan SUPERVISOR
+  if ((role !== Role.USER && role !== 'USER') || isSupervisorUser(userProfile)) {
     return {
       isBlocked: false,
       isBlockedByCount: false,
@@ -557,7 +573,7 @@ export function getOverrideTargetCandidates(
     const profile = profileMap.get((req.userEmail || '').trim().toLowerCase());
     if (!profile) continue;
     const roleUpper = (profile.role || '').toUpperCase();
-    if (roleUpper !== Role.USER && roleUpper !== 'USER') continue;
+    if ((roleUpper !== Role.USER && roleUpper !== 'USER') || isSupervisorUser(profile)) continue;
 
     const targetIdUpper = (req.id || '').trim().toUpperCase();
     const otherUnreportedUids = getUnreportedTransferredRequests(profile.email, requests, usageItems).filter(
@@ -682,7 +698,7 @@ export function checkUserMurniTransferGuard(
   }
 
   const role = (requesterProfile.role || '').toUpperCase();
-  if (role !== Role.USER && role !== 'USER') {
+  if ((role !== Role.USER && role !== 'USER') || isSupervisorUser(requesterProfile)) {
     return { isBlocked: false, isOverridden: false, overrideInfo: null, count: 0, otherUnreportedUids: [], reason: '' };
   }
 

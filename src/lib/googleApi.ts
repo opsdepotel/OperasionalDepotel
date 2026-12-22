@@ -464,6 +464,31 @@ function mapToUserProfile(row: Record<string, any>): UserProfile {
   const rawFotoProfileFileId = row.FotoProfileFileId ?? row.fotoProfileFileId ?? '';
   const rawPushSubscriptions = row.PushSubscriptions ?? row['Push Subscriptions'] ?? row.pushSubscriptions ?? row.PushSubscription ?? '';
 
+  // Parse IsSupervisor (Column P / index 15 in Users sheet, or matching live header name)
+  let rawIsSupervisor: any =
+    row.IsSupervisor ??
+    row['Is Supervisor'] ??
+    row.isSupervisor ??
+    row['is_supervisor'] ??
+    row['IsSupervisor (Boolean)'] ??
+    row['IsSupervisor(Boolean)'] ??
+    '';
+  if ((rawIsSupervisor === '' || rawIsSupervisor === undefined || rawIsSupervisor === null) && row._sheetHeaders && row._rawRow) {
+    const supColIdx = (row._sheetHeaders as string[]).findIndex(sh => {
+      const norm = String(sh || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+      return norm === 'issupervisor' || norm.startsWith('issupervisor') || norm === 'supervisor';
+    });
+    if (supColIdx !== -1 && supColIdx < row._rawRow.length) {
+      rawIsSupervisor = row._rawRow[supColIdx];
+    } else if (row._rawRow.length > 15) {
+      rawIsSupervisor = row._rawRow[15];
+    }
+  }
+  const supStr = String(rawIsSupervisor ?? '').trim().toUpperCase();
+  const isSupervisor =
+    rawIsSupervisor === true ||
+    ['TRUE', 'YA', '1', 'BENAR', 'YES', 'Y', 'AKTIF', 'ACTIVE', 'CENTANG', 'V', '✓'].includes(supStr);
+
   const rawEmail = String(row.Email || row.email || '').trim();
   const rawUserId = String(row.UserID || row.userId || row['User ID'] || row.User_ID || rawEmail || '').trim();
   let rawPassword = String(row.Password || row.password || row.Pass || row.pass || row.KataSandi || row['Kata Sandi'] || row['KataSandi'] || row.katasandi || row['PASS'] || row['PASSWORD'] || row.Sandi || row['Sandi'] || '').trim();
@@ -500,7 +525,8 @@ function mapToUserProfile(row: Record<string, any>): UserProfile {
     deviceId: deviceIdVal,
     fotoProfile: String(rawFotoProfile).trim(),
     fotoProfileFileId: String(rawFotoProfileFileId).trim(),
-    pushSubscriptions: String(rawPushSubscriptions || '').trim()
+    pushSubscriptions: String(rawPushSubscriptions || '').trim(),
+    isSupervisor
   };
 }
 
@@ -4807,7 +4833,8 @@ export async function saveUserProfile(token: string, spreadsheetId: string, prof
       password: profile.password || '',
       aksesBBM: !!profile.aksesBBM,
       mobile: !!profile.mobile,
-      deviceId: profile.deviceId || ''
+      deviceId: profile.deviceId || '',
+      isSupervisor: !!profile.isSupervisor
     };
     if (idx !== -1) {
       list[idx] = updatedProfile;
@@ -4861,6 +4888,26 @@ export async function saveUserProfile(token: string, spreadsheetId: string, prof
     FotoProfileFileId: profile.fotoProfileFileId || '',
     PushSubscriptions: profile.pushSubscriptions || (existingIdx !== -1 ? profiles[existingIdx].pushSubscriptions || '' : '')
   });
+
+  // Preserve Column O (index 14) and any extra live columns, and write IsSupervisor to its live header column (default Column P / index 15)
+  const liveHeaderRow = (rawUserRows[0] || []).map((h: any) => String(h || '').toLowerCase().replace(/[^a-z0-9]/g, ''));
+  const liveSupColIdx = liveHeaderRow.findIndex(norm => norm === 'issupervisor' || norm.startsWith('issupervisor') || norm === 'supervisor');
+  const targetSupColIdx = liveSupColIdx !== -1 ? liveSupColIdx : 15; // Column P (0-based index 15)
+  const existingRawRow = existingIdx !== -1 ? (rawUserRows[existingIdx + 1] || []) : [];
+
+  const desiredLen = Math.max(rowData.length, existingRawRow.length, targetSupColIdx + 1);
+  while (rowData.length < desiredLen) {
+    const colIdx = rowData.length;
+    rowData.push(colIdx < existingRawRow.length && existingRawRow[colIdx] !== undefined ? existingRawRow[colIdx] : '');
+  }
+  const hasExplicitIsSupervisor = profile.isSupervisor !== undefined;
+  if (hasExplicitIsSupervisor) {
+    rowData[targetSupColIdx] = profile.isSupervisor ? 'TRUE' : 'FALSE';
+  } else if (existingIdx !== -1 && existingRawRow[targetSupColIdx] !== undefined) {
+    rowData[targetSupColIdx] = existingRawRow[targetSupColIdx];
+  } else {
+    rowData[targetSupColIdx] = 'FALSE';
+  }
 
   if (existingIdx !== -1) {
     // Row is at existingIdx + 2 (since header is row 1, and index is 0-based index of slice(1))
