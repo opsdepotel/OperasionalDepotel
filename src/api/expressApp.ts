@@ -25,6 +25,10 @@ import {
 } from './usageRoutes.js';
 import { activityRouter } from './activityRoutes.js';
 import { authRouter } from './authRoutes.js';
+import { kategoriLaporanRouter } from './kategoriLaporanRoutes.js';
+import { syncKategoriLaporanForUsageItem } from './kategoriLaporanService.js';
+import { EXPENSE_CATEGORY_CODES } from '../lib/expenseCategoryRules.js';
+import { ItemStatus } from '../types.js';
 import { requireFirebaseAuth } from './authMiddleware.js';
 import { getServiceAccountAuth, getServerAccessToken } from '../lib/serverGoogleAuth.js';
 import {
@@ -625,6 +629,10 @@ expressApp.use('/api/google/history', historyRouter);
 // On-Demand Usage Report Items API Endpoints (/api/laporan)
 expressApp.use('/api/laporan', usageRouter);
 expressApp.use('/laporan', usageRouter);
+
+// Dedicated KategoriLaporan Google Sheet Endpoints (/api/kategori-laporan)
+expressApp.use('/api/kategori-laporan', kategoriLaporanRouter);
+expressApp.use('/kategori-laporan', kategoriLaporanRouter);
 
 // Atomic Activity Submission API Endpoints (/api/activities)
 expressApp.use('/api/activities', activityRouter);
@@ -2597,6 +2605,12 @@ const NON_BBM_RECEIPT_EXTRACTION_SCHEMA = {
             description:
               'Jenis/nama singkat bon, misal "Struk Tol Ramp TMII 1", "Struk Tol Ramp PG Timur", "Kuitansi Tulis Tangan Tol Bambu Apus", "Struk Parkir", "Nota Toko Bangunan".',
           },
+          kategori: {
+            type: Type.STRING,
+            enum: [...EXPENSE_CATEGORY_CODES, 'LAINNYA'],
+            description:
+              'Kode kategori baku pengeluaran untuk lembar nota ini: BBM, TOLL, PARKIR, AKSES (uang akses site/izin masuk/koordinasi/portal/keamanan), KONSUMSI (makan/minum/air mineral), TRANSPORT (ojol/taksi/ongkir/ekspedisi/sewa kendaraan), MATERIAL_ATK (material kerja/sparepart/perkakas/ATK/fotokopi), UTILITAS (token listrik PLN/pulsa/kuota), SERVIS (bengkel/tambal ban/cuci/perbaikan), PENGINAPAN (hotel/kost/homestay), atau LAINNYA jika tidak masuk kategori mana pun.',
+          },
           tanggalRaw: {
             type: Type.STRING,
             description:
@@ -2709,12 +2723,61 @@ const handleVerifyNonBbmReceipt = async (req: express.Request, res: express.Resp
       fileId,
       googleAccessToken,
       nominalInput,
+      tanggalInput,
+      keteranganInput,
       itemId,
+      requestId,
       spreadsheetId,
       persistToSheet,
+      syncKategoriLaporan,
     } = req.body || {};
 
+    const cleanTargetSpreadsheetId =
+      typeof spreadsheetId === 'string' && /^[a-zA-Z0-9_-]{10,128}$/.test(spreadsheetId.trim())
+        ? spreadsheetId.trim()
+        : readServerConfig().spreadsheetId;
+    const shouldSyncKategori =
+      syncKategoriLaporan === true ||
+      syncKategoriLaporan === 'true' ||
+      syncKategoriLaporan === 'IF_TRACKED';
+    const syncOnlyIfTracked = syncKategoriLaporan === 'IF_TRACKED';
+    const cleanItemId = typeof itemId === 'string' ? itemId.trim() : '';
+    const cleanRequestId = typeof requestId === 'string' ? requestId.trim() : '';
+    const cleanTanggalInput = typeof tanggalInput === 'string' ? tanggalInput.trim() : '';
+    const cleanKeteranganInput = typeof keteranganInput === 'string' ? keteranganInput.trim() : '';
+    const parsedNominalForSync = Math.max(0, Math.round(Number(nominalInput) || 0));
+
+    const trySyncKategoriFallback = async () => {
+      if (!shouldSyncKategori || !cleanItemId || !cleanRequestId) return false;
+      try {
+        const resSync = await syncKategoriLaporanForUsageItem(
+          cleanTargetSpreadsheetId,
+          {
+            id: cleanItemId,
+            requestId: cleanRequestId,
+            tanggalPenggunaan: cleanTanggalInput,
+            nominal: parsedNominalForSync,
+            keterangan: cleanKeteranganInput,
+            buktiUrl: '',
+            buktiFileId: typeof fileId === 'string' ? fileId.trim() : '',
+            statusManager: ItemStatus.PENDING,
+            managerComment: '',
+            statusAdmin: ItemStatus.PENDING,
+            adminComment: '',
+            updatedAt: '',
+            isBBM: false,
+          },
+          { mode: 'LAYER1_FALLBACK', onlyIfTracked: syncOnlyIfTracked }
+        );
+        return Boolean(resSync.success && !resSync.skipped);
+      } catch (katErr: any) {
+        console.warn('[verify-non-bbm-receipt] KategoriLaporan fallback sync warning:', katErr?.message || katErr);
+        return false;
+      }
+    };
+
     if (!imageBase64 && !imageUrl && !fileId) {
+      await trySyncKategoriFallback();
       return res.json({
         success: false,
         skipped: true,
@@ -2728,6 +2791,7 @@ const handleVerifyNonBbmReceipt = async (req: express.Request, res: express.Resp
 
     if (typeof imageBase64 === 'string' && imageBase64.trim()) {
       if (imageBase64.length > 15 * 1024 * 1024) {
+        await trySyncKategoriFallback();
         return res.json({
           success: false,
           skipped: true,
@@ -2752,6 +2816,7 @@ const handleVerifyNonBbmReceipt = async (req: express.Request, res: express.Resp
         mimeType = fetched.mimeType;
       } catch (fetchErr: any) {
         console.warn('[verify-non-bbm-receipt] Failed to fetch remote receipt image:', fetchErr?.message || fetchErr);
+        await trySyncKategoriFallback();
         return res.json({
           success: false,
           skipped: true,
@@ -2762,6 +2827,7 @@ const handleVerifyNonBbmReceipt = async (req: express.Request, res: express.Resp
     }
 
     if (!base64Data || !mimeType.startsWith('image/')) {
+      await trySyncKategoriFallback();
       return res.json({
         success: false,
         skipped: true,
@@ -2771,19 +2837,22 @@ const handleVerifyNonBbmReceipt = async (req: express.Request, res: express.Resp
     }
 
     const parsedNominalInput = Math.max(0, Math.round(Number(nominalInput) || 0));
+    const promptContextLine = cleanKeteranganInput
+      ? `\nKonteks keterangan dari pelapor (gunakan sebagai petunjuk kategori jika kuitansi tulis tangan/kurang jelas, tetap utamakan isi fisik nota): "${cleanKeteranganInput.slice(0, 300)}"\n`
+      : '';
 
     const prompt = `Anda adalah auditor OCR khusus nota/struk/kuitansi pengeluaran operasional di Indonesia (struk tol Jasamarga/e-Toll, parkir, minimarket, toko material, kuitansi manual tulis tangan, bon makan, dll.).
-
+${promptContextLine}
 Foto yang dilampirkan dapat berisi **SATU nota** ATAU **CAMPURAN BEBERAPA bon/struk/kuitansi sekaligus dalam satu foto** (misalnya beberapa struk tol cetak ditambah kuitansi tulisan tangan).
 
 Tugas Anda:
-Identifikasi SETIAP lembar fisik bon/struk/kuitansi terpisah di dalam foto, baca nominal masing-masing lembar secara akurat, dan masukkan ke array \`items\` (1 lembar fisik bon = 1 objek dalam \`items\`). JANGAN menjumlahkan beberapa bon menjadi satu item.
+Identifikasi SETIAP lembar fisik bon/struk/kuitansi terpisah di dalam foto, baca nominal masing-masing lembar secara akurat, tetapkan \`kategori\` baku untuk masing-masing lembar, dan masukkan ke array \`items\` (1 lembar fisik bon = 1 objek dalam \`items\`). JANGAN menjumlahkan beberapa bon menjadi satu item.
 
 Pedoman wajib agar pembacaan 100% akurat:
 1. **Struk Tol (Jasamarga / Astra Infra / Hutama Karya / E-Toll / Flazz / Brizzi / TapCash / FLO)**:
    - Ambil angka **TARIF TOL** (biasanya sejajar dengan jenis kendaraan seperti \`GOL-1 E-TOLL MANDIRI Rp 7.500\` atau \`GOL-1 e-Toll Mandiri Rp 5500\`).
    - **DILARANG KERAS** mengambil angka **SALDO** kartu e-Toll (misal \`SALDO: Rp. 9.900\` atau angka \`Rp. 73.900\` di baris \`CN:\` / \`S/N:\`).
-   - **Identitas Unik Tol (WAJIB diekstrak per lembar struk tol)**: isi \`isToll: true\`, \`tollGate\` (nama gerbang tol seperti \`TMII 1\`, \`PG TIMUR\`), \`receiptTime\` (jam transaksi \`HH:MM:SS\` atau \`HH:MM\` yang tercetak pada struk), dan \`receiptRef\` (nomor resi/gardu/shift atau 4–8 digit terakhir nomor kartu e-Toll seperti \`8841\`, jika tercetak).
+   - **Identitas Unik Tol (WAJIB diekstrak per lembar struk tol)**: isi \`isToll: true\`, \`kategori: "TOLL"\`, \`tollGate\` (nama gerbang tol seperti \`TMII 1\`, \`PG TIMUR\`), \`receiptTime\` (jam transaksi \`HH:MM:SS\` atau \`HH:MM\` yang tercetak pada struk), dan \`receiptRef\` (nomor resi/gardu/shift atau 4–8 digit terakhir nomor kartu e-Toll seperti \`8841\`, jika tercetak).
 2. **Struk Kasir / Toko / Parkir / Minimarket / Restoran**:
    - Ambil angka **TOTAL / GRAND TOTAL / TOTAL BAYAR / TAGIHAN** untuk seluruh bon tersebut (1 angka total per lembar bon, jangan pecah per baris produk).
    - **DILARANG** mengambil angka Uang Tunai (\`Cash/Tunai\`), Kembalian (\`Change/Kembali\`), PPN terpisah, atau Nomor Seri/Invoice.
@@ -2795,8 +2864,10 @@ Pedoman wajib agar pembacaan 100% akurat:
    - Pertama, isi \`tanggalRaw\` dengan menyalin teks tanggal **PERSIS APA ADANYA** seperti tertera pada bon (contoh: \`"08/12/2026"\`, \`"08-12-26"\`, \`"08 Des 2026"\`). Jangan mengubah urutan angka.
    - Kedua, konversi \`tanggal\` ke format \`YYYY-MM-DD\`. Penulisan tanggal di Indonesia **SELALU** \`DD/MM/YYYY\`, \`DD-MM-YYYY\`, \`DD.MM.YYYY\`, \`DD/MM/YY\`, atau \`DD Bulan YYYY\` (hari di depan, bulan di tengah — tidak lazim bulan di pinggir kiri / format US \`MM/DD/YYYY\`). Contoh: \`"08/12/2026"\` = **8 Desember 2026** → \`"2026-12-08"\`, **BUKAN** \`"2026-08-12"\`. Hanya anggap tahun di depan jika tertulis 4 digit tahun (\`YYYY-MM-DD\`). Jika tidak terbaca, isi \`""\`.
 5. **Nominal**: Isi angka bulat Rupiah (contoh: \`7500\`, \`5500\`, \`17000\`). Jika lembar bon benar-benar tidak terbaca nominalnya, jangan mengarang angka.
-6. **Confidence**: Berikan skor kejujuran 0–100 (turunkan di bawah 70 jika buram, terpotong, atau angka ragu).
-7. **Nota Terpotong / Tidak Sengaja Masuk Frame (\`isPartialEdge\`)**:
+6. **Kategori Baku (\`kategori\`) per lembar bon**:
+   - Pilih salah satu kode: \`BBM\`, \`TOLL\`, \`PARKIR\`, \`AKSES\` (uang akses/izin masuk/koordinasi/keamanan/portal), \`KONSUMSI\` (makan/minum/air/snack), \`TRANSPORT\` (ojol/taksi/ekspedisi/ongkir/sewa kendaraan), \`MATERIAL_ATK\` (material/sparepart/perkakas/ATK/fotokopi), \`UTILITAS\` (listrik PLN/pulsa/kuota), \`SERVIS\` (bengkel/tambal ban/cuci/perbaikan), \`PENGINAPAN\`, atau \`LAINNYA\`.
+7. **Confidence**: Berikan skor kejujuran 0–100 (turunkan di bawah 70 jika buram, terpotong, atau angka ragu).
+8. **Nota Terpotong / Tidak Sengaja Masuk Frame (\`isPartialEdge\`)**:
    - Fokus utama adalah bon/struk yang utuh dan sengaja difoto sebagai subjek utama.
    - Jika di tepi/pojok/latar belakang frame terdapat potongan sebagian bon lain (misalnya sudut atau sebagian lembar struk tol yang terpotong pinggir gambar atau tertindih nota utama sehingga tampak tidak sengaja ikut terfoto), tandai \`isPartialEdge: true\`. Jika hanya terlihat secuil kertas tanpa nominal yang jelas, abaikan sepenuhnya dan jangan masukkan ke \`items\`.`;
 
@@ -2805,6 +2876,7 @@ Pedoman wajib agar pembacaan 100% akurat:
       ai = await getGenAI();
     } catch (initErr: any) {
       console.warn('[verify-non-bbm-receipt] Gemini client unavailable:', initErr?.message || initErr);
+      await trySyncKategoriFallback();
       return res.json({
         success: false,
         skipped: true,
@@ -2968,6 +3040,7 @@ Pedoman wajib agar pembacaan 100% akurat:
           `[verify-non-bbm-receipt] All primary & fallback models failed (non-blocking):`,
           String(fallbackErr?.message || fallbackErr).slice(0, 180)
         );
+        await trySyncKategoriFallback();
         return res.json({
           success: false,
           skipped: true,
@@ -2978,6 +3051,7 @@ Pedoman wajib agar pembacaan 100% akurat:
     }
 
     if (!finalEvaluation || !finalExtracted) {
+      await trySyncKategoriFallback();
       return res.json({
         success: false,
         skipped: true,
@@ -3033,6 +3107,38 @@ Pedoman wajib agar pembacaan 100% akurat:
       });
     }
 
+    let kategoriSynced = false;
+    if (shouldSyncKategori && cleanItemId && cleanRequestId) {
+      try {
+        const katSyncRes = await syncKategoriLaporanForUsageItem(
+          cleanTargetSpreadsheetId,
+          {
+            id: cleanItemId,
+            requestId: cleanRequestId,
+            tanggalPenggunaan: cleanTanggalInput,
+            nominal: parsedNominalInput,
+            keterangan: cleanKeteranganInput,
+            buktiUrl: '',
+            buktiFileId: typeof fileId === 'string' ? fileId.trim() : '',
+            statusManager: ItemStatus.PENDING,
+            managerComment: '',
+            statusAdmin: ItemStatus.PENDING,
+            adminComment: '',
+            updatedAt: '',
+            isBBM: false,
+          },
+          {
+            mode: 'AUTO',
+            evaluation: finalEvaluation,
+            onlyIfTracked: syncOnlyIfTracked,
+          }
+        );
+        kategoriSynced = Boolean(katSyncRes.success && !katSyncRes.skipped);
+      } catch (katErr: any) {
+        console.warn('[verify-non-bbm-receipt] KategoriLaporan sync warning (non-blocking):', katErr?.message || katErr);
+      }
+    }
+
     return res.json({
       success: true,
       nonBbmVerified: finalEvaluation.nonBbmVerified,
@@ -3041,6 +3147,7 @@ Pedoman wajib agar pembacaan 100% akurat:
       hasTollDuplicate: Boolean(finalEvaluation.hasTollDuplicate),
       duplicateTollUids: finalEvaluation.duplicateTollUids || [],
       persistedToSheet,
+      kategoriSynced,
       modelUsed,
       escalated,
       extracted: finalExtracted,

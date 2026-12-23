@@ -540,11 +540,11 @@ export const UserUidMonitoringModal: React.FC<UserUidMonitoringModalProps> = ({
         doc.setFontSize(8);
         doc.setFont('helvetica', 'italic');
         doc.setTextColor(100, 116, 139);
-        doc.text('Tidak ada UID yang sedang dalam proses reviu laporan.', 14, currentY + 3);
+        doc.text('Tidak ada UID yang sedang dalam proses review laporan.', 14, currentY + 3);
       } else {
         autoTable(doc, {
           startY: currentY + 3,
-          head: [['No', 'UID Pengajuan', 'Tgl Transfer', 'Site & Keterangan', 'Nominal', 'Status Reviu']],
+          head: [['No', 'UID Pengajuan', 'Tgl Transfer', 'Site & Keterangan', 'Nominal', 'Status Review']],
           body: rowsReported,
           theme: 'grid',
           headStyles: {
@@ -1058,7 +1058,7 @@ export const UserUidMonitoringModal: React.FC<UserUidMonitoringModalProps> = ({
                       <span>UID Sudah Dilaporkan Namun Belum CLOSED ({selectedDetailUser.reportedUnclosedCount} UID)</span>
                     </h4>
                     <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-200">
-                      Dalam Proses Reviu
+                      Dalam Proses Review
                     </span>
                   </div>
 
@@ -1079,7 +1079,7 @@ export const UserUidMonitoringModal: React.FC<UserUidMonitoringModalProps> = ({
                         <div className="flex items-center justify-between text-[10px] text-slate-500 pt-1 border-t border-indigo-200/60">
                           <span>Status: {req.status}</span>
                           <span className="text-indigo-700 font-bold bg-indigo-100 px-2 py-0.5 rounded">
-                            Sedang Direviu
+                            Sedang Direview
                           </span>
                         </div>
                       </div>

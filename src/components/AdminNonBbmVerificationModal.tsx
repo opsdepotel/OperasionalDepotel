@@ -5,7 +5,7 @@
 
 import React, { useMemo, useState, useDeferredValue, useEffect, useCallback } from 'react';
 import { createPortal } from 'react-dom';
-import { BudgetRequest, RequestStatus, UsageReportItem, UserProfile } from '../types';
+import { BudgetRequest, KategoriLaporanRow, RequestStatus, UsageReportItem, UserProfile } from '../types';
 import { useBackHandler } from '../hooks/useBackHandler';
 import { fetchAllNonBbmUsageItems, SPREADSHEET_ID } from '../lib/googleApi';
 import {
@@ -18,6 +18,16 @@ import {
   verifyNonBbmReceiptOnServer,
 } from '../lib/nonBbmReceiptVerifier';
 import {
+  CATEGORY_MAP,
+  classifyTextWithRules,
+  compileCategoryRules,
+  getExpenseCategoryLabel,
+  normalizeExpenseCategoryCode,
+  STANDARD_EXPENSE_CATEGORIES,
+} from '../lib/expenseCategoryRules';
+import { fetchKategoriLaporanRows } from '../lib/kategoriLaporanClient';
+import { KategoriEditGroupState, KategoriLaporanEditModal } from './KategoriLaporanEditModal';
+import {
   X,
   Search,
   Receipt,
@@ -29,6 +39,8 @@ import {
   Loader2,
   Sparkles,
   PenTool,
+  Tags,
+  Edit3,
 } from 'lucide-react';
 
 interface AdminNonBbmVerificationModalProps {
@@ -124,6 +136,98 @@ function classifyNonBbmStatus(item: UsageReportItem): 'MATCHED' | 'MISMATCH' | '
   return classifyNonBbmVerifiedStatus(getEffectiveNonBbmStatus(item));
 }
 
+const LAYER1_RULES = compileCategoryRules();
+
+const KATEGORI_SUMBER_LABEL: Record<string, string> = {
+  AUTO_BBM: 'Auto BBM',
+  AI_FOTO: 'AI Foto',
+  TEKS_LAPIS_1: 'Teks Lapis 1',
+  MANUAL: 'Manual Admin',
+};
+
+const KATEGORI_SUMBER_BADGE: Record<string, string> = {
+  AUTO_BBM: 'bg-amber-50 text-amber-800 border-amber-200',
+  AI_FOTO: 'bg-indigo-50 text-indigo-800 border-indigo-200',
+  TEKS_LAPIS_1: 'bg-teal-50 text-teal-800 border-teal-200',
+  MANUAL: 'bg-violet-50 text-violet-800 border-violet-200',
+};
+
+const KATEGORI_STATUS_BADGE: Record<string, string> = {
+  SESUAI: 'bg-emerald-50 text-emerald-800 border-emerald-200',
+  SELISIH: 'bg-rose-50 text-rose-800 border-rose-200',
+  PERLU_CEK: 'bg-amber-50 text-amber-800 border-amber-200',
+};
+
+function inferSubItemCategoryLabel(
+  sub: { jenis?: string; kategori?: string; catatan?: string; isToll?: boolean },
+  parentKeterangan?: string,
+  isSingleSubItem?: boolean
+): string {
+  if (sub.isToll) return CATEGORY_MAP.TOLL.label;
+  let code = normalizeExpenseCategoryCode(sub.kategori);
+  if (!code || code === 'LAINNYA') {
+    const subMatch = classifyTextWithRules(`${sub.jenis || ''} ${sub.catatan || ''}`.trim(), LAYER1_RULES);
+    if (subMatch.categories.length === 1) {
+      code = subMatch.categories[0];
+    } else if (isSingleSubItem && parentKeterangan) {
+      const parentMatch = classifyTextWithRules(parentKeterangan, LAYER1_RULES);
+      if (parentMatch.categories.length === 1) {
+        code = parentMatch.categories[0];
+      }
+    }
+  }
+  return getExpenseCategoryLabel(code || 'LAINNYA');
+}
+
+function buildAiDraftEntriesForItem(
+  item: UsageReportItem,
+  aiItems: Array<{
+    jenis?: string;
+    kategori?: string;
+    catatan?: string;
+    isToll?: boolean;
+    isPartialEdge?: boolean;
+    nominal?: number;
+  }>
+) {
+  const expectedNominal = Math.max(0, Math.round(Number(item.nominal) || 0));
+  const validSubItems = (aiItems || []).filter(
+    (sub) => !sub.isPartialEdge && (Number(sub.nominal) || 0) > 0
+  );
+
+  if (validSubItems.length > 0) {
+    const entries = validSubItems.map((sub, idx, arr) => ({
+      key: `ai-${idx}-${Math.random().toString(36).slice(2, 7)}`,
+      keterangan: String(sub.jenis || '').trim() || item.keterangan || '-',
+      kategori: inferSubItemCategoryLabel(sub, item.keterangan, arr.length === 1),
+      nominal: String(Math.max(0, Math.round(Number(sub.nominal) || 0))),
+    }));
+    const sumAi = entries.reduce((s, e) => s + (Number(e.nominal) || 0), 0);
+    const diff = expectedNominal - sumAi;
+    if (expectedNominal > 0 && diff > 100) {
+      entries.push({
+        key: `ai-diff-${Math.random().toString(36).slice(2, 7)}`,
+        keterangan: `Selisih belum terbaca (${item.keterangan || '-'})`,
+        kategori: 'Lainnya',
+        nominal: String(diff),
+      });
+    }
+    return entries;
+  }
+
+  const l1Match = classifyTextWithRules(item.keterangan || '', LAYER1_RULES);
+  const guessedKat =
+    l1Match.categories.length === 1 ? CATEGORY_MAP[l1Match.categories[0]].label : 'Lainnya';
+  return [
+    {
+      key: `manual-init-${Date.now()}`,
+      keterangan: item.keterangan || '-',
+      kategori: guessedKat,
+      nominal: String(expectedNominal),
+    },
+  ];
+}
+
 export const AdminNonBbmVerificationModal: React.FC<AdminNonBbmVerificationModalProps> = ({
   isOpen,
   onClose,
@@ -135,8 +239,6 @@ export const AdminNonBbmVerificationModal: React.FC<AdminNonBbmVerificationModal
   onUpdateNonBbmVerified,
   onPreviewDocument,
 }) => {
-  useBackHandler(isOpen, onClose, 'admin_non_bbm_verification_modal');
-
   const [activeTab, setActiveTab] = useState<NonBbmFilterTab>('ALL');
   const [scopeMode, setScopeMode] = useState<'ACTIVE' | 'ALL_UID'>('ACTIVE');
   const [searchQuery, setSearchQuery] = useState('');
@@ -144,6 +246,10 @@ export const AdminNonBbmVerificationModal: React.FC<AdminNonBbmVerificationModal
 
   const [serverItems, setServerItems] = useState<UsageReportItem[]>([]);
   const [isLoadingServer, setIsLoadingServer] = useState(false);
+  const [kategoriRows, setKategoriRows] = useState<KategoriLaporanRow[]>([]);
+  const [isLoadingKategori, setIsLoadingKategori] = useState(false);
+  const [hasLoadedKategori, setHasLoadedKategori] = useState(false);
+  const [editingKategoriGroup, setEditingKategoriGroup] = useState<KategoriEditGroupState | null>(null);
   const [localOverrides, setLocalOverrides] = useState<
     Record<string, { nonBbmVerified: string; nonBbmDetail: string; noTransaksiBBM?: string }>
   >({});
@@ -151,6 +257,8 @@ export const AdminNonBbmVerificationModal: React.FC<AdminNonBbmVerificationModal
   const [isBatchChecking, setIsBatchChecking] = useState(false);
   const [batchProgress, setBatchProgress] = useState<{ done: number; total: number } | null>(null);
   const [toastMsg, setToastMsg] = useState<{ type: 'success' | 'error' | 'info'; text: string } | null>(null);
+
+  useBackHandler(isOpen && !editingKategoriGroup, onClose, 'admin_non_bbm_verification_modal');
 
   const loadServerItems = useCallback(
     async (forceRefresh = false) => {
@@ -169,11 +277,25 @@ export const AdminNonBbmVerificationModal: React.FC<AdminNonBbmVerificationModal
     [spreadsheetId]
   );
 
+  const loadKategoriRows = useCallback(async () => {
+    setIsLoadingKategori(true);
+    try {
+      const fetched = await fetchKategoriLaporanRows(spreadsheetId || SPREADSHEET_ID);
+      setKategoriRows(fetched);
+      setHasLoadedKategori(true);
+    } catch (err) {
+      console.warn('[AdminNonBbmVerificationModal] Failed to load KategoriLaporan rows:', err);
+    } finally {
+      setIsLoadingKategori(false);
+    }
+  }, [spreadsheetId]);
+
   useEffect(() => {
     if (isOpen) {
       void loadServerItems(false);
+      void loadKategoriRows();
     }
-  }, [isOpen, loadServerItems]);
+  }, [isOpen, loadServerItems, loadKategoriRows]);
 
   const requestMap = useMemo(() => {
     const map = new Map<string, BudgetRequest>();
@@ -190,6 +312,18 @@ export const AdminNonBbmVerificationModal: React.FC<AdminNonBbmVerificationModal
     }
     return map;
   }, [profiles]);
+
+  const kategoriRowsByItemId = useMemo(() => {
+    const map = new Map<string, KategoriLaporanRow[]>();
+    for (const row of kategoriRows) {
+      const key = (row.itemId || '').trim().toUpperCase();
+      if (!key) continue;
+      const list = map.get(key);
+      if (list) list.push(row);
+      else map.set(key, [row]);
+    }
+    return map;
+  }, [kategoriRows]);
 
   // Merge prop usageItems + on-demand serverItems, deduplicate by uppercase ItemUID, apply optimistic overrides
   const allNonBbmItems = useMemo(() => {
@@ -255,6 +389,22 @@ export const AdminNonBbmVerificationModal: React.FC<AdminNonBbmVerificationModal
     return result;
   }, [serverItems, usageItems, requestMap, scopeMode, localOverrides]);
 
+  const isMissingKategoriLaporan = useCallback(
+    (item: UsageReportItem): boolean => {
+      if (!hasLoadedKategori) return false;
+      const key = (item.id || '').trim().toUpperCase();
+      return !key || (kategoriRowsByItemId.get(key) || []).length === 0;
+    },
+    [hasLoadedKategori, kategoriRowsByItemId]
+  );
+
+  const isUncheckedItem = useCallback(
+    (item: UsageReportItem): boolean => {
+      return classifyNonBbmStatus(item) === 'UNCHECKED' || isMissingKategoriLaporan(item);
+    },
+    [isMissingKategoriLaporan]
+  );
+
   const counts = useMemo(() => {
     let mismatch = 0;
     let unchecked = 0;
@@ -262,23 +412,28 @@ export const AdminNonBbmVerificationModal: React.FC<AdminNonBbmVerificationModal
     for (const item of allNonBbmItems) {
       const cat = classifyNonBbmStatus(item);
       if (cat === 'MISMATCH') mismatch++;
-      else if (cat === 'UNCHECKED') unchecked++;
-      else matched++;
+      if (cat === 'MATCHED') matched++;
+      if (cat === 'UNCHECKED' || isMissingKategoriLaporan(item)) unchecked++;
     }
     return { mismatch, unchecked, matched, total: allNonBbmItems.length };
-  }, [allNonBbmItems]);
+  }, [allNonBbmItems, isMissingKategoriLaporan]);
 
   const filteredItems = useMemo(() => {
     const q = deferredSearch.trim().toLowerCase();
     return allNonBbmItems.filter((item) => {
       const cat = classifyNonBbmStatus(item);
+      const missingKategori = isMissingKategoriLaporan(item);
       if (activeTab === 'MISMATCH' && cat !== 'MISMATCH') return false;
-      if (activeTab === 'UNCHECKED' && cat !== 'UNCHECKED') return false;
+      if (activeTab === 'UNCHECKED' && cat !== 'UNCHECKED' && !missingKategori) return false;
       if (activeTab === 'MATCHED' && cat !== 'MATCHED') return false;
 
       if (!q) return true;
       const req = requestMap.get((item.requestId || '').trim().toUpperCase());
       const prof = req?.userEmail ? profileMap.get(req.userEmail.trim().toLowerCase()) : undefined;
+      const recordedKategoriRows = kategoriRowsByItemId.get(item.id.trim().toUpperCase()) || [];
+      const recordedKategoriText = recordedKategoriRows
+        .map((r) => `${r.kategori} ${r.keterangan} ${r.sumber} ${r.status}`)
+        .join(' ');
       const haystack = [
         item.requestId,
         item.id,
@@ -286,6 +441,8 @@ export const AdminNonBbmVerificationModal: React.FC<AdminNonBbmVerificationModal
         item.tanggalPenggunaan,
         String(item.nominal),
         getEffectiveNonBbmStatus(item),
+        recordedKategoriText,
+        missingKategori ? 'belum ada kategori laporan belum dicek' : '',
         req?.siteId || '',
         req?.userEmail || '',
         prof?.nama || '',
@@ -294,9 +451,13 @@ export const AdminNonBbmVerificationModal: React.FC<AdminNonBbmVerificationModal
         .toLowerCase();
       return haystack.includes(q);
     });
-  }, [allNonBbmItems, activeTab, deferredSearch, requestMap, profileMap]);
+  }, [allNonBbmItems, activeTab, deferredSearch, requestMap, profileMap, kategoriRowsByItemId, isMissingKategoriLaporan]);
 
-  const handleCheckSingleItem = async (item: UsageReportItem) => {
+  const handleCheckSingleItem = async (
+    item: UsageReportItem,
+    options?: { openCategoryPrompt?: boolean }
+  ) => {
+    const shouldPromptCategory = options?.openCategoryPrompt !== false;
     const key = item.id.trim().toUpperCase();
     setCheckingItemIds((prev) => ({ ...prev, [key]: true }));
     setToastMsg(null);
@@ -304,7 +465,9 @@ export const AdminNonBbmVerificationModal: React.FC<AdminNonBbmVerificationModal
       const res = await verifyNonBbmReceiptOnServer(
         {
           itemId: item.id,
+          requestId: item.requestId,
           spreadsheetId: spreadsheetId || SPREADSHEET_ID,
+          syncKategoriLaporan: shouldPromptCategory ? false : true,
           fileId: item.buktiFileId || undefined,
           imageUrl: item.buktiUrl || undefined,
           googleAccessToken: googleToken || undefined,
@@ -358,11 +521,34 @@ export const AdminNonBbmVerificationModal: React.FC<AdminNonBbmVerificationModal
         tollSigStr
       );
 
+      if (!shouldPromptCategory && res.kategoriSynced) {
+        void loadKategoriRows();
+      }
+
       const totalNota = res.evaluation?.totalNota ?? 0;
       setToastMsg({
         type: res.hasTollDuplicate ? 'error' : res.evaluation?.isMatched ? 'success' : 'info',
-        text: `${item.requestId}: ${res.nonBbmVerified} (Total Nota ${formatIDR(totalNota)} vs Input ${formatIDR(item.nominal)})${res.escalated ? ' • Eskalasi Flash' : ' • Flash-Lite'}.`,
+        text: `${item.requestId}: ${res.nonBbmVerified} (Total Nota ${formatIDR(totalNota)} vs Input ${formatIDR(item.nominal)})${res.escalated ? ' • Eskalasi Flash' : ' • Flash-Lite'}${!shouldPromptCategory && res.kategoriSynced ? ' • KategoriLaporan diperbarui' : ''}.`,
       });
+
+      if (shouldPromptCategory) {
+        const aiItems = res.evaluation?.items || res.extracted?.items || [];
+        const existingRecorded = kategoriRowsByItemId.get(key) || [];
+        const expectedNominal = Math.max(0, Math.round(Number(item.nominal) || 0));
+        setEditingKategoriGroup({
+          itemId: item.id,
+          requestUid: item.requestId,
+          tanggal: item.tanggalPenggunaan || '',
+          expectedNominal,
+          originalKeterangan: item.keterangan || '',
+          mode: 'AI_REVIEW',
+          subtitleNote:
+            existingRecorded.length > 0
+              ? 'Item ini sudah memiliki catatan Kategori Laporan sebelumnya. Klik Simpan untuk memperbarui sesuai hasil di bawah, atau Lewati / Batal untuk mempertahankan data sebelumnya.'
+              : 'Anda bisa langsung klik Simpan Hasil AI ke KategoriLaporan, atau sesuaikan kategori/nominal/keterangan terlebih dahulu sebelum menyimpan.',
+          entries: buildAiDraftEntriesForItem(item, aiItems),
+        });
+      }
     } catch (err: any) {
       setToastMsg({
         type: 'error',
@@ -416,7 +602,7 @@ export const AdminNonBbmVerificationModal: React.FC<AdminNonBbmVerificationModal
 
   const handleBatchCheckUnchecked = async () => {
     const targets = allNonBbmItems
-      .filter((it) => classifyNonBbmStatus(it) === 'UNCHECKED')
+      .filter((it) => isUncheckedItem(it))
       .slice(0, 5);
     if (targets.length === 0) {
       setToastMsg({ type: 'info', text: 'Tidak ada nota Non-BBM yang belum dicek.' });
@@ -431,13 +617,14 @@ export const AdminNonBbmVerificationModal: React.FC<AdminNonBbmVerificationModal
     try {
       for (let i = 0; i < targets.length; i++) {
         const item = targets[i];
-        await handleCheckSingleItem(item);
+        await handleCheckSingleItem(item, { openCategoryPrompt: false });
         successCount++;
         setBatchProgress({ done: i + 1, total: targets.length });
         if (i < targets.length - 1) {
           await new Promise((r) => setTimeout(r, 900));
         }
       }
+      await loadKategoriRows();
       setToastMsg({
         type: 'success',
         text: `Selesai mengecek ${successCount} nota Non-BBM secara bertahap.`,
@@ -474,12 +661,15 @@ export const AdminNonBbmVerificationModal: React.FC<AdminNonBbmVerificationModal
           <div className="flex items-center gap-1.5 shrink-0">
             <button
               type="button"
-              onClick={() => void loadServerItems(true)}
-              disabled={isLoadingServer}
+              onClick={() => {
+                void loadServerItems(true);
+                void loadKategoriRows();
+              }}
+              disabled={isLoadingServer || isLoadingKategori}
               className="p-2 rounded-xl bg-white/10 hover:bg-white/20 text-white transition-colors cursor-pointer disabled:opacity-50"
               title="Muat ulang data dari server"
             >
-              <RefreshCw className={`w-4 h-4 ${isLoadingServer ? 'animate-spin' : ''}`} />
+              <RefreshCw className={`w-4 h-4 ${(isLoadingServer || isLoadingKategori) ? 'animate-spin' : ''}`} />
             </button>
             <button
               type="button"
@@ -637,6 +827,48 @@ export const AdminNonBbmVerificationModal: React.FC<AdminNonBbmVerificationModal
                 : parsedSummary?.receiptCount ?? 0;
               const displaySelisih = detail ? detail.selisih : parsedSummary?.selisih ?? 0;
               const isChecking = Boolean(checkingItemIds[itemKey]);
+              const recordedKategoriRows = kategoriRowsByItemId.get(itemKey) || [];
+
+              const openKategoriEditor = () => {
+                const expectedNominal = Math.max(0, Math.round(Number(item.nominal) || 0));
+                if (recordedKategoriRows.length > 0) {
+                  setEditingKategoriGroup({
+                    itemId: item.id,
+                    requestUid: item.requestId,
+                    tanggal: item.tanggalPenggunaan || recordedKategoriRows[0]?.tanggal || '',
+                    expectedNominal,
+                    originalKeterangan: item.keterangan || '',
+                    entries: recordedKategoriRows.map((r, idx) => ({
+                      key: `${r.kategoriId || idx}-${Math.random().toString(36).slice(2, 7)}`,
+                      keterangan: r.keterangan || '',
+                      kategori: r.kategori || STANDARD_EXPENSE_CATEGORIES[0].label,
+                      nominal: String(Math.max(0, Math.round(Number(r.nominal) || 0))),
+                    })),
+                  });
+                  return;
+                }
+
+                if (detail && detail.items.length > 0) {
+                  setEditingKategoriGroup({
+                    itemId: item.id,
+                    requestUid: item.requestId,
+                    tanggal: item.tanggalPenggunaan || '',
+                    expectedNominal,
+                    originalKeterangan: item.keterangan || '',
+                    entries: buildAiDraftEntriesForItem(item, detail.items),
+                  });
+                  return;
+                }
+
+                setEditingKategoriGroup({
+                  itemId: item.id,
+                  requestUid: item.requestId,
+                  tanggal: item.tanggalPenggunaan || '',
+                  expectedNominal,
+                  originalKeterangan: item.keterangan || '',
+                  entries: buildAiDraftEntriesForItem(item, []),
+                });
+              };
 
               return (
                 <div
@@ -685,6 +917,13 @@ export const AdminNonBbmVerificationModal: React.FC<AdminNonBbmVerificationModal
                         )}
                         <span className="break-words">{effectiveStatus || 'Belum Dicek'}</span>
                       </span>
+
+                      {hasLoadedKategori && recordedKategoriRows.length === 0 && Boolean(effectiveStatus) && (
+                        <span className="inline-flex items-center gap-1 text-[9px] font-bold px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 border border-amber-200">
+                          <Clock className="w-2.5 h-2.5 shrink-0" />
+                          <span>Belum Ada Kategori Laporan</span>
+                        </span>
+                      )}
 
                       {detail && (
                         <div className="flex items-center gap-1 text-[9px] font-semibold">
@@ -762,6 +1001,9 @@ export const AdminNonBbmVerificationModal: React.FC<AdminNonBbmVerificationModal
                               <span className="font-semibold text-slate-800">
                                 {idx + 1}. {sub.jenis}
                               </span>
+                              <span className="ml-1.5 inline-flex items-center text-[9px] font-bold bg-teal-50 text-teal-800 border border-teal-200 px-1.5 py-0.5 rounded">
+                                {inferSubItemCategoryLabel(sub, item.keterangan, detail.items.length === 1)}
+                              </span>
                               {sub.tollGate && !sub.jenis.toUpperCase().includes(sub.tollGate.toUpperCase()) && (
                                 <span className="ml-1.5 text-[10px] font-semibold text-indigo-700">
                                   [{sub.tollGate}]
@@ -813,6 +1055,63 @@ export const AdminNonBbmVerificationModal: React.FC<AdminNonBbmVerificationModal
                     </div>
                   )}
 
+                  {/* Recorded KategoriLaporan Status */}
+                  <div className="rounded-xl border border-slate-200/80 bg-slate-50/70 px-3 py-2 space-y-1.5">
+                    <div className="flex flex-wrap items-center justify-between gap-1.5">
+                      <span className="text-[10px] font-bold text-slate-600 uppercase tracking-wide flex items-center gap-1">
+                        <Tags className="w-3 h-3 text-indigo-600" />
+                        <span>Kategori Laporan</span>
+                      </span>
+                      {isLoadingKategori && recordedKategoriRows.length === 0 ? (
+                        <span className="text-[10px] text-slate-400">Memuat kategori...</span>
+                      ) : recordedKategoriRows.length > 0 ? (
+                        <div className="flex items-center gap-1 flex-wrap">
+                          {Array.from(new Set<string>(recordedKategoriRows.map((r) => String(r.sumber || '')))).map((sumber) => (
+                            <span
+                              key={sumber}
+                              className={`text-[9px] font-bold px-1.5 py-0.5 rounded border ${
+                                KATEGORI_SUMBER_BADGE[sumber] || 'bg-slate-100 text-slate-700 border-slate-200'
+                              }`}
+                            >
+                              {KATEGORI_SUMBER_LABEL[sumber] || sumber}
+                            </span>
+                          ))}
+                          {Array.from(new Set<string>(recordedKategoriRows.map((r) => String(r.status || '')))).map((st) => (
+                            <span
+                              key={st}
+                              className={`text-[9px] font-bold px-1.5 py-0.5 rounded border ${
+                                KATEGORI_STATUS_BADGE[st] || 'bg-slate-100 text-slate-700 border-slate-200'
+                              }`}
+                            >
+                              {st}
+                            </span>
+                          ))}
+                        </div>
+                      ) : (
+                        <span className="text-[10px] font-medium text-slate-400">
+                          Belum dicatat di sheet KategoriLaporan
+                        </span>
+                      )}
+                    </div>
+
+                    {recordedKategoriRows.length > 0 && (
+                      <div className="flex flex-wrap gap-1.5">
+                        {recordedKategoriRows.map((kr) => (
+                          <div
+                            key={kr.kategoriId}
+                            className="inline-flex items-center gap-1.5 text-[11px] bg-white border border-slate-200 rounded-lg px-2 py-1"
+                            title={kr.keterangan}
+                          >
+                            <span className="font-bold text-indigo-800">{kr.kategori}</span>
+                            <span className="text-slate-400">·</span>
+                            <span className="text-slate-600 max-w-[160px] truncate">{kr.keterangan}</span>
+                            <span className="font-bold text-slate-900 tabular-nums">{formatIDR(kr.nominal)}</span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
                   {/* Action Buttons */}
                   <div className="flex flex-wrap items-center justify-end gap-2 pt-1 border-t border-slate-100">
                     {onPreviewDocument && (item.buktiUrl || item.buktiFileId) && (
@@ -831,6 +1130,21 @@ export const AdminNonBbmVerificationModal: React.FC<AdminNonBbmVerificationModal
                         <span>Lihat Nota</span>
                       </button>
                     )}
+
+                    <button
+                      type="button"
+                      onClick={openKategoriEditor}
+                      disabled={isChecking || isBatchChecking}
+                      className="px-3 py-1.5 rounded-xl bg-teal-50 hover:bg-teal-100 border border-teal-200 text-teal-800 font-bold text-[11px] flex items-center gap-1.5 cursor-pointer transition-colors disabled:opacity-50"
+                      title={
+                        recordedKategoriRows.length > 0
+                          ? 'Sesuaikan atau pecah kategori di sheet KategoriLaporan'
+                          : 'Catat dan sesuaikan kategori item ini ke sheet KategoriLaporan'
+                      }
+                    >
+                      <Edit3 className="w-3.5 h-3.5" />
+                      <span>{recordedKategoriRows.length > 0 ? 'Sesuaikan Kategori' : 'Catat Kategori'}</span>
+                    </button>
 
                     {cat !== 'MATCHED' && (
                       <button
@@ -874,6 +1188,24 @@ export const AdminNonBbmVerificationModal: React.FC<AdminNonBbmVerificationModal
           )}
         </div>
       </div>
+
+      <KategoriLaporanEditModal
+        editingGroup={editingKategoriGroup}
+        spreadsheetId={spreadsheetId || SPREADSHEET_ID}
+        formatIDR={formatIDR}
+        onClose={() => setEditingKategoriGroup(null)}
+        onSaved={(savedItemId, updatedRows) => {
+          const targetUpper = savedItemId.trim().toUpperCase();
+          setKategoriRows((prev) => [
+            ...prev.filter((r) => (r.itemId || '').trim().toUpperCase() !== targetUpper),
+            ...updatedRows,
+          ]);
+          setToastMsg({
+            type: 'success',
+            text: `Kategori Laporan untuk ${updatedRows[0]?.requestUid || savedItemId} berhasil disimpan ke sheet KategoriLaporan (${updatedRows.length} baris).`,
+          });
+        }}
+      />
     </div>,
     document.body
   );

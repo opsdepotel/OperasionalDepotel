@@ -15,8 +15,10 @@ export interface VerifyNonBbmReceiptClientRequest {
   tanggalInput?: string;
   keteranganInput?: string;
   itemId?: string;
+  requestId?: string;
   spreadsheetId?: string;
   persistToSheet?: boolean;
+  syncKategoriLaporan?: boolean | 'IF_TRACKED';
 }
 
 export interface VerifyNonBbmReceiptClientResult {
@@ -28,6 +30,7 @@ export interface VerifyNonBbmReceiptClientResult {
   hasTollDuplicate?: boolean;
   duplicateTollUids?: string[];
   persistedToSheet?: boolean;
+  kategoriSynced?: boolean;
   modelUsed?: string;
   escalated?: boolean;
   extracted?: ExtractedNonBbmReceiptData;
@@ -164,8 +167,10 @@ export async function verifyNonBbmReceiptOnServer(
         tanggalInput: params.tanggalInput,
         keteranganInput: params.keteranganInput,
         itemId: params.itemId,
+        requestId: params.requestId,
         spreadsheetId: params.spreadsheetId,
         persistToSheet: params.persistToSheet,
+        syncKategoriLaporan: params.syncKategoriLaporan,
       });
 
       const useKeepalive = Boolean(options?.keepalive && serializedBody.length < 58000);
@@ -245,6 +250,7 @@ export async function verifyNonBbmReceiptOnServer(
           ? json.duplicateTollUids
           : evaluation.duplicateTollUids || [],
         persistedToSheet: Boolean(json.persistedToSheet),
+        kategoriSynced: Boolean(json.kategoriSynced),
         modelUsed: json.modelUsed,
         escalated: Boolean(json.escalated),
         extracted,
@@ -317,6 +323,30 @@ export function triggerPostSaveNonBbmVerification(
           res.nonBbmDetail || '',
           res.noTransaksiBBM || undefined
         );
+      }
+
+      if (params.syncKategoriLaporan && params.itemId && params.requestId && !res.kategoriSynced) {
+        const { triggerKategoriLaporanSyncForItem } = await import('./kategoriLaporanClient');
+        triggerKategoriLaporanSyncForItem({
+          spreadsheetId: params.spreadsheetId,
+          mode: 'LAYER1_FALLBACK',
+          onlyIfTracked: params.syncKategoriLaporan === 'IF_TRACKED',
+          item: {
+            id: params.itemId,
+            requestId: params.requestId,
+            tanggalPenggunaan: params.tanggalInput || '',
+            nominal: Number(params.nominalInput) || 0,
+            keterangan: params.keteranganInput || '',
+            buktiUrl: params.imageUrl || '',
+            buktiFileId: params.fileId || '',
+            statusManager: 'PENDING' as any,
+            managerComment: '',
+            statusAdmin: 'PENDING' as any,
+            adminComment: '',
+            updatedAt: '',
+            isBBM: false,
+          },
+        });
       }
     } catch (err) {
       console.warn('[triggerPostSaveNonBbmVerification] Background verification error:', err);

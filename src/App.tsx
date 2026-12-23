@@ -78,6 +78,7 @@ import {
 import { compressTransferReceiptFile } from './lib/imageCompression';
 import { triggerPostSaveBbmVerification } from './lib/bbmReceiptVerifier';
 import { triggerPostSaveNonBbmVerification } from './lib/nonBbmReceiptVerifier';
+import { triggerKategoriLaporanSyncForItem, triggerKategoriLaporanDelete } from './lib/kategoriLaporanClient';
 import { BbmVehicleType } from './lib/bbmReceiptVerificationLogic';
 import { summarizeUidReceiptAiChecks } from './lib/userReceiptAiSummary';
 import { sanitizePlatNomor, buildKnownPlatIndex } from './lib/platNomorUtils';
@@ -1849,6 +1850,41 @@ export default function App() {
         await createUsageItem(currentToken, currentSheetId, finalReportItem);
         await createItemReviewHistory(currentToken, currentSheetId, historyLog);
 
+        if (
+          !finalReportItem.isBBM &&
+          !isBbmDurenSawitRequest(newRequest) &&
+          (finalReportItem.buktiFileId || finalReportItem.buktiUrl || photoFile)
+        ) {
+          triggerPostSaveNonBbmVerification({
+            itemId: finalReportItem.id,
+            requestId: finalReportItem.requestId,
+            spreadsheetId: currentSheetId,
+            syncKategoriLaporan: true,
+            file: photoFile,
+            fileId: finalReportItem.buktiFileId || undefined,
+            imageUrl: finalReportItem.buktiUrl || undefined,
+            googleAccessToken: currentToken !== 'mock_demo_token' ? currentToken : undefined,
+            nominalInput: Number(finalReportItem.nominal) || 0,
+            tanggalInput: finalReportItem.tanggalPenggunaan || '',
+            keteranganInput: finalReportItem.keterangan || '',
+            onVerified: (verifiedStatus, persistedToSheet, nonBbmDetail, noTransaksiBBM) => {
+              handlePostSaveNonBbmVerified(
+                finalReportItem,
+                verifiedStatus,
+                persistedToSheet,
+                nonBbmDetail,
+                noTransaksiBBM
+              );
+            },
+          });
+        } else {
+          triggerKategoriLaporanSyncForItem({
+            item: finalReportItem,
+            spreadsheetId: currentSheetId,
+            mode: finalReportItem.isBBM || isBbmDurenSawitRequest(newRequest) ? 'BBM' : 'AUTO',
+          });
+        }
+
         await removeOfflineTalanganRequest(tReq.id);
         syncedCount++;
       } catch (err) {
@@ -1993,6 +2029,42 @@ export default function App() {
 
         await removeOfflineUsageItem(uItem.id);
         syncedCount++;
+
+        const isBbmTargetReq = Boolean(targetReq && isBbmDurenSawitRequest(targetReq));
+        if (
+          !finalReportItem.isBBM &&
+          !isBbmTargetReq &&
+          (finalReportItem.buktiFileId || finalReportItem.buktiUrl || photoFile)
+        ) {
+          triggerPostSaveNonBbmVerification({
+            itemId: finalReportItem.id,
+            requestId: finalReportItem.requestId,
+            spreadsheetId: currentSheetId,
+            syncKategoriLaporan: true,
+            file: photoFile,
+            fileId: finalReportItem.buktiFileId || undefined,
+            imageUrl: finalReportItem.buktiUrl || undefined,
+            googleAccessToken: currentToken !== 'mock_demo_token' ? currentToken : undefined,
+            nominalInput: Number(finalReportItem.nominal) || 0,
+            tanggalInput: finalReportItem.tanggalPenggunaan || '',
+            keteranganInput: finalReportItem.keterangan || '',
+            onVerified: (verifiedStatus, persistedToSheet, nonBbmDetail, noTransaksiBBM) => {
+              handlePostSaveNonBbmVerified(
+                finalReportItem,
+                verifiedStatus,
+                persistedToSheet,
+                nonBbmDetail,
+                noTransaksiBBM
+              );
+            },
+          });
+        } else {
+          triggerKategoriLaporanSyncForItem({
+            item: finalReportItem,
+            spreadsheetId: currentSheetId,
+            mode: finalReportItem.isBBM || isBbmTargetReq ? 'BBM' : 'AUTO',
+          });
+        }
       } catch (err) {
         console.error('Failed to sync offline usage item:', uItem.id, err);
         break;
@@ -2023,6 +2095,11 @@ export default function App() {
 
         await createBudgetRequest(currentToken, currentSheetId, reqPayload, { skipLock: true });
         await createUsageItem(currentToken, currentSheetId, finalReportItem);
+        triggerKategoriLaporanSyncForItem({
+          item: finalReportItem,
+          spreadsheetId: currentSheetId,
+          mode: 'BBM',
+        });
         await removeOfflineBbmRefill(bbmItem.id);
         syncedCount++;
       } catch (err) {
@@ -2800,6 +2877,11 @@ export default function App() {
               handlePostSaveBbmVerified(savedItem, verifiedStatus, persistedToSheet, noTransaksiBBM);
             },
           });
+          triggerKategoriLaporanSyncForItem({
+            item: savedItem,
+            spreadsheetId,
+            mode: 'BBM',
+          });
         } else if (
           !savedItem.isBBM &&
           !isBbmDurenSawitRequest(savedRequest) &&
@@ -2807,7 +2889,9 @@ export default function App() {
         ) {
           triggerPostSaveNonBbmVerification({
             itemId: savedItem.id,
+            requestId: savedItem.requestId,
             spreadsheetId,
+            syncKategoriLaporan: true,
             file: itemFile,
             fileId: savedItem.buktiFileId || undefined,
             imageUrl: savedItem.buktiUrl || undefined,
@@ -2824,6 +2908,12 @@ export default function App() {
                 noTransaksiBBM
               );
             },
+          });
+        } else {
+          triggerKategoriLaporanSyncForItem({
+            item: savedItem,
+            spreadsheetId,
+            mode: savedItem.isBBM || isBbmDurenSawitRequest(savedRequest) ? 'BBM' : 'AUTO',
           });
         }
       }
@@ -3021,6 +3111,11 @@ export default function App() {
     if (savedItem !== null) {
       setRequests(prev => [req, ...prev]);
       setUsageItems(prev => [...prev, savedItem]);
+      triggerKategoriLaporanSyncForItem({
+        item: savedItem,
+        spreadsheetId: currentSheetId,
+        mode: 'BBM',
+      });
     } else {
       throw new Error('Gagal menyimpan transaksi BBM Duren Sawit. Silakan periksa koneksi atau coba lagi.');
     }
@@ -4092,6 +4187,11 @@ export default function App() {
       }
 
       // 2. Update local state, cached storage, and audit trail after successful deletion
+      triggerKategoriLaporanDelete({
+        itemId,
+        requestUid: targetReq.id,
+        spreadsheetId: currentSheetId,
+      });
       const remainingUsageItems = usageItems.filter(i => i.id !== itemId && i.requestId !== targetReq.id);
       const remainingRequests = requests.filter(r => r.id !== targetReq.id);
       setUsageItems(remainingUsageItems);
@@ -4186,6 +4286,10 @@ export default function App() {
       'Gagal menghapus item penggunaan.'
     );
     if (success !== null) {
+      triggerKategoriLaporanDelete({
+        itemId,
+        spreadsheetId: currentSheetId,
+      });
       setUsageItems(updatedUsageItems);
       safeSetJson('op_app_cached_usage_items', updatedUsageItems, 150);
       if (deleteHistoryLog) {
@@ -5354,6 +5458,10 @@ export default function App() {
       setItemReviewHistories(prev => [historyLog, ...prev]);
       setRequests(prev => prev.map(r => r.id === req.id ? updatedReq : r));
       setCancelConfirmReq(null);
+      triggerKategoriLaporanDelete({
+        requestUid: req.id,
+        spreadsheetId,
+      });
 
       // Trigger Web Push Notification to Manager
       if (!isBbmDurenSawitRequest(req)) {

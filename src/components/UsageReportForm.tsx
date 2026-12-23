@@ -17,6 +17,7 @@ import { PlatNomorSmartInput } from './PlatNomorSmartInput';
 import { BbmVehicleType } from '../lib/bbmReceiptVerificationLogic';
 import { triggerPostSaveBbmVerification } from '../lib/bbmReceiptVerifier';
 import { triggerPostSaveNonBbmVerification } from '../lib/nonBbmReceiptVerifier';
+import { triggerKategoriLaporanSyncForItem } from '../lib/kategoriLaporanClient';
 import {
   classifyNonBbmVerifiedStatus,
   isNonBbmTollDuplicateStatus,
@@ -736,6 +737,13 @@ export const UsageReportForm: React.FC<UsageReportFormProps> = ({
         await onAddItem(newItem);
       }
 
+      const isBbmDurenSawitReq =
+        reqIdUpper.startsWith('BBMDS') ||
+        reqIdUpper.startsWith('BBM_DURENSAWIT') ||
+        reqIdUpper.startsWith('TFDS') ||
+        reqSiteUpper === 'OPT-DUREN SAWIT' ||
+        reqSiteUpper === 'BBM DUREN SAWIT';
+
       if (isBBM && needsPostSaveVerification) {
         triggerPostSaveBbmVerification({
           itemId: savedItemForPostSave.id,
@@ -749,10 +757,18 @@ export const UsageReportForm: React.FC<UsageReportFormProps> = ({
             onPostSaveBbmVerified?.(savedItemForPostSave, verifiedStatus, persistedToSheet, noTransaksiBBM);
           },
         });
+        triggerKategoriLaporanSyncForItem({
+          item: savedItemForPostSave,
+          spreadsheetId: SPREADSHEET_ID,
+          mode: 'BBM',
+          onlyIfTracked: Boolean(editingItem),
+        });
       } else if (!isBBM && needsNonBbmPostSaveVerification) {
         triggerPostSaveNonBbmVerification({
           itemId: savedItemForPostSave.id,
+          requestId: request.id,
           spreadsheetId: SPREADSHEET_ID,
+          syncKategoriLaporan: editingItem ? 'IF_TRACKED' : true,
           file: fileSnapshotForPostSave,
           fileId: finalBuktiFileId || undefined,
           imageUrl: finalBuktiUrl || undefined,
@@ -769,6 +785,13 @@ export const UsageReportForm: React.FC<UsageReportFormProps> = ({
               noTransaksiBBM
             );
           },
+        });
+      } else if (reqSiteUpper !== 'ADJUSTMENT') {
+        triggerKategoriLaporanSyncForItem({
+          item: savedItemForPostSave,
+          spreadsheetId: SPREADSHEET_ID,
+          mode: isBBM || isBbmDurenSawitReq ? 'BBM' : 'AUTO',
+          onlyIfTracked: Boolean(editingItem),
         });
       }
 

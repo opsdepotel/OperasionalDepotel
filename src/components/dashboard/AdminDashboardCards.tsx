@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { lazy, Suspense, useMemo } from 'react';
+import React, { lazy, Suspense, useMemo, useState } from 'react';
 import { BudgetRequest, UsageReportItem, RequestStatus, UserActivity, UserProfile, ItemReviewHistory, Role } from '../../types';
 import {
   isBbmRequest as isBbmRequestUtil,
@@ -31,7 +31,9 @@ import {
   Smartphone,
   TrendingUp,
   Receipt,
-  KeyRound
+  KeyRound,
+  Tags,
+  Layers
 } from 'lucide-react';
 
 const AdminDatabaseToolsCard = lazy(() =>
@@ -42,6 +44,12 @@ const AdminPhotoMigrationCard = lazy(() =>
 );
 const AdminOnlineUsersCard = lazy(() =>
   import('../AdminOnlineUsersCard').then(m => ({ default: m.AdminOnlineUsersCard }))
+);
+const AdminExpenseCategoryTestModal = lazy(() =>
+  import('../AdminExpenseCategoryTestModal').then(m => ({ default: m.AdminExpenseCategoryTestModal }))
+);
+const AdminKategoriLaporanModal = lazy(() =>
+  import('../AdminKategoriLaporanModal').then(m => ({ default: m.AdminKategoriLaporanModal }))
 );
 
 const isBbmUsageItemCommon = (item: UsageReportItem) =>
@@ -162,6 +170,9 @@ export const AdminDashboardCards: React.FC<AdminDashboardCardsProps> = ({
     opBiasaCount,
     todayStr
   } = stats;
+
+  const [isCategoryTestOpen, setIsCategoryTestOpen] = useState(false);
+  const [isKategoriLaporanOpen, setIsKategoriLaporanOpen] = useState(false);
 
   const backupVerificationSummary = useMemo(() => {
     if (!onOpenBackupVerification) return null;
@@ -983,6 +994,104 @@ export const AdminDashboardCards: React.FC<AdminDashboardCardsProps> = ({
             &rarr;
           </div>
         </div>
+      )}
+
+      {/* Kartu Uji Skema Kategori Baku Lapis 1 (Read-Only, 0 Kuota AI) */}
+      <div
+        onClick={() => setIsCategoryTestOpen(true)}
+        className="bg-gradient-to-r from-teal-50/90 via-white to-emerald-50/70 border border-teal-200/90 hover:border-teal-400 rounded-2xl p-4 shadow-sm hover:shadow-md transition-all cursor-pointer flex items-center justify-between gap-3 group"
+        id="administrator-category-layer1-test-card"
+        role="button"
+        tabIndex={0}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            setIsCategoryTestOpen(true);
+          }
+        }}
+      >
+        <div className="flex items-center gap-3.5 min-w-0">
+          <div className="w-10 h-10 rounded-xl bg-teal-600 text-white flex items-center justify-center shrink-0 shadow-md shadow-teal-200/60 group-hover:scale-105 transition-transform">
+            <Tags className="w-5 h-5" />
+          </div>
+          <div className="min-w-0">
+            <div className="flex items-center gap-2 flex-wrap">
+              <h4 className="font-display font-bold text-xs text-slate-900 group-hover:text-teal-900 transition-colors">
+                Uji Skema Kategori Nota (Teks Lapis 1)
+              </h4>
+              <span className="text-[9px] font-bold text-emerald-800 bg-emerald-100 px-2 py-0.5 rounded-md uppercase tracking-wider">
+                Baca Saja · 0 Kuota AI
+              </span>
+            </div>
+            <p className="text-[10px] text-slate-500 mt-0.5">
+              Simulasi pengelompokan {usageItems.length.toLocaleString('id-ID')} item laporan ke 10 kategori baku (BBM, Toll, Parkir, Akses, dll.) tanpa mengubah data yang ada.
+            </p>
+          </div>
+        </div>
+        <div className="w-8 h-8 rounded-xl bg-teal-100/80 text-teal-800 flex items-center justify-center shrink-0 group-hover:translate-x-0.5 transition-transform font-bold text-xs">
+          &rarr;
+        </div>
+      </div>
+
+      {isCategoryTestOpen && (
+        <Suspense fallback={null}>
+          <AdminExpenseCategoryTestModal
+            isOpen={isCategoryTestOpen}
+            onClose={() => setIsCategoryTestOpen(false)}
+            usageItems={usageItems}
+            requests={requests}
+            formatIDR={formatIDR}
+          />
+        </Suspense>
+      )}
+
+      {/* Kartu Rekap Live Sheet KategoriLaporan (Item Baru) */}
+      <div
+        onClick={() => setIsKategoriLaporanOpen(true)}
+        className="bg-gradient-to-r from-indigo-50/90 via-white to-violet-50/70 border border-indigo-200/90 hover:border-indigo-400 rounded-2xl p-4 shadow-sm hover:shadow-md transition-all cursor-pointer flex items-center justify-between gap-3 group"
+        id="administrator-kategori-laporan-card"
+        role="button"
+        tabIndex={0}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            setIsKategoriLaporanOpen(true);
+          }
+        }}
+      >
+        <div className="flex items-center gap-3.5 min-w-0">
+          <div className="w-10 h-10 rounded-xl bg-indigo-600 text-white flex items-center justify-center shrink-0 shadow-md shadow-indigo-200/60 group-hover:scale-105 transition-transform">
+            <Layers className="w-5 h-5" />
+          </div>
+          <div className="min-w-0">
+            <div className="flex items-center gap-2 flex-wrap">
+              <h4 className="font-display font-bold text-xs text-slate-900 group-hover:text-indigo-900 transition-colors">
+                Rekap KategoriLaporan (Item Baru)
+              </h4>
+              <span className="text-[9px] font-bold text-indigo-800 bg-indigo-100 px-2 py-0.5 rounded-md uppercase tracking-wider">
+                Sheet Terpisah · On-Demand
+              </span>
+            </div>
+            <p className="text-[10px] text-slate-500 mt-0.5">
+              Pantau pemecahan kategori item laporan baru, cek status Selisih / Perlu Cek, export CSV, dan koreksi manual.
+            </p>
+          </div>
+        </div>
+        <div className="w-8 h-8 rounded-xl bg-indigo-100/80 text-indigo-800 flex items-center justify-center shrink-0 group-hover:translate-x-0.5 transition-transform font-bold text-xs">
+          &rarr;
+        </div>
+      </div>
+
+      {isKategoriLaporanOpen && (
+        <Suspense fallback={null}>
+          <AdminKategoriLaporanModal
+            isOpen={isKategoriLaporanOpen}
+            onClose={() => setIsKategoriLaporanOpen(false)}
+            spreadsheetId={spreadsheetId}
+            usageItems={usageItems}
+            formatIDR={formatIDR}
+          />
+        </Suspense>
       )}
 
       {/* Kartu Activity User (Log Kegiatan) */}

@@ -77,6 +77,19 @@ export interface UsageReportItem {
   nonBbmDetail?: string;
 }
 
+export interface KategoriLaporanRow {
+  kategoriId: string;
+  itemId: string;
+  requestUid: string;
+  tanggal: string;
+  keterangan: string;
+  nominal: number;
+  kategori: string;
+  sumber: 'AUTO_BBM' | 'AI_FOTO' | 'TEKS_LAPIS_1' | 'MANUAL' | string;
+  status: 'SESUAI' | 'SELISIH' | 'PERLU_CEK' | string;
+  updatedAt: string;
+}
+
 export interface UserProfile {
   userId?: string;
   password?: string;

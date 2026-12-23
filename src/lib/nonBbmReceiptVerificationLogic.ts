@@ -8,9 +8,15 @@
  */
 
 import { normalizeReceiptDateToYmd } from './bbmReceiptVerificationLogic.js';
+import {
+  classifyTextWithRules,
+  compileCategoryRules,
+  normalizeExpenseCategoryCode
+} from './expenseCategoryRules.js';
 
 export interface NonBbmReceiptSubItem {
   jenis: string;
+  kategori?: string;
   tanggal: string;
   tanggalRaw?: string;
   nominal: number;
@@ -259,6 +265,8 @@ export function collectTollSignaturesFromItems(items: NonBbmReceiptSubItem[]): s
   return unique;
 }
 
+const SUB_ITEM_CATEGORY_RULES = compileCategoryRules();
+
 export function sanitizeExtractedNonBbmReceiptData(raw: any): ExtractedNonBbmReceiptData {
   const safe = raw && typeof raw === 'object' ? raw : {};
 
@@ -284,8 +292,21 @@ export function sanitizeExtractedNonBbmReceiptData(raw: any): ExtractedNonBbmRec
       const receiptTime = String(obj.receiptTime || '').trim().slice(0, 16);
       const receiptRef = String(obj.receiptRef || '').trim().slice(0, 30);
 
+      let kategori: string | undefined = isToll
+        ? 'TOLL'
+        : normalizeExpenseCategoryCode(obj.kategori) || undefined;
+      if (!kategori || kategori === 'LAINNYA') {
+        const inferred = classifyTextWithRules(`${jenis} ${catatan}`, SUB_ITEM_CATEGORY_RULES);
+        if (inferred.categories.length === 1) {
+          kategori = inferred.categories[0];
+        } else if (!kategori) {
+          kategori = 'LAINNYA';
+        }
+      }
+
       const subItem: NonBbmReceiptSubItem = {
         jenis,
+        ...(kategori ? { kategori } : {}),
         tanggal,
         ...(tanggalRaw ? { tanggalRaw } : {}),
         nominal,
