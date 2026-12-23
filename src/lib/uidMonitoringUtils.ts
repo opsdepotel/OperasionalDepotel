@@ -1,4 +1,4 @@
-import { BudgetRequest, UsageReportItem, UserProfile, Role, RequestStatus, ItemReviewHistory } from '../types';
+import { BudgetRequest, UsageReportItem, UserProfile, Role, RequestStatus, ItemReviewHistory } from '../types.js';
 
 export const USER_MURNI_MAX_UNREPORTED_UIDS = 0;
 
