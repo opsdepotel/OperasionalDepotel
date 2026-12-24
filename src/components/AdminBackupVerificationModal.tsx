@@ -555,6 +555,7 @@ export const AdminBackupVerificationModal: React.FC<AdminBackupVerificationModal
           isGenset: item.isGenset,
           isMbpUser: isMbp,
           itemId: item.id,
+          requestId: item.requestId,
           spreadsheetId: effectiveSpreadsheetId,
           persistToSheet: true
         },

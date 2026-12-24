@@ -17,12 +17,15 @@ import {
   updateUsageCacheItemInPlace,
   seedLaporanRowAndHeaderCacheFromRows,
   seedLaporanRowNumbersFromColA,
+  setLaporanRowNumberInCache,
   clearLaporanRowNumberCache,
   getCachedLaporanRowNumber,
   getCachedLaporanHeaderIndices,
   setCachedLaporanHeaderIndices,
   getUsageCacheMutationVersion,
+  getFreshUsageCacheItems,
 } from './usageRoutes.js';
+import type { UsageReportItem } from '../types.js';
 import { activityRouter } from './activityRoutes.js';
 import { authRouter } from './authRoutes.js';
 import { kategoriLaporanRouter } from './kategoriLaporanRoutes.js';
@@ -1340,29 +1343,81 @@ interface DuplicateCheckCacheEntry {
   mutationVersion: number;
   laporanRows: any[][];
   cancelledUids: Set<string>;
+  rowIndicesReliable: boolean;
+}
+
+interface DuplicateItemMetadata {
+  requestId?: string;
+  tanggalPenggunaan?: string;
+  nominal?: number;
+  keterangan?: string;
 }
 
 let duplicateCheckMemoryCache: DuplicateCheckCacheEntry | null = null;
-const DUPLICATE_CHECK_CACHE_TTL_MS = 90 * 1000; // 90 seconds in-memory cache for rapid batch AI checks
+const DUPLICATE_CHECK_CACHE_TTL_MS = 90 * 1000; // 90 seconds in-memory cache for rapid batch AI checks (0 extra sync delay)
+const duplicateCheckInFlight = new Map<
+  string,
+  Promise<{ laporanRows: any[][]; cancelledUids: Set<string> } | null>
+>();
+
+function buildCompactLaporanRowsFromUsageItems(items: UsageReportItem[]): any[][] {
+  const header = [
+    'ItemUID',
+    'UID',
+    'TanggalPenggunaan',
+    'Nominal',
+    'Keterangan',
+    'StatusManager',
+    'StatusAdmin',
+    'BBMVerified',
+    'NoTransaksiBBM',
+  ];
+  const rows: any[][] = [header];
+  for (const it of items) {
+    rows.push([
+      it.id,
+      it.requestId,
+      it.tanggalPenggunaan || '',
+      it.nominal || 0,
+      it.keterangan || '',
+      it.statusManager || '',
+      it.statusAdmin || '',
+      it.bbmVerified || it.nonBbmVerified || '',
+      it.noTransaksiBBM || '',
+    ]);
+  }
+  return rows;
+}
 
 function updateDuplicateCheckCacheInPlace(
   spreadsheetId: string,
   itemId: string,
   bbmVerified: string,
   noTransaksiBBM?: string,
-  clearNoTransaksi?: boolean
+  clearNoTransaksi?: boolean,
+  metadata?: DuplicateItemMetadata
 ): void {
   if (!duplicateCheckMemoryCache || duplicateCheckMemoryCache.spreadsheetId !== spreadsheetId) {
     return;
   }
   const rows = duplicateCheckMemoryCache.laporanRows;
-  if (!rows || rows.length <= 1) return;
+  if (!rows || rows.length === 0) return;
 
   const lHeaders = (rows[0] || []).map((h: any) =>
     String(h || '').trim().toLowerCase().replace(/[^a-z0-9]/g, '')
   );
   let itemUidIdx = lHeaders.findIndex((h: string) => h === 'itemuid' || h === 'itemid' || h === 'id');
   if (itemUidIdx === -1) itemUidIdx = 0;
+  let reqUidIdx = lHeaders.findIndex((h: string) => h === 'uid' || h === 'requestid' || h === 'requestuid');
+  if (reqUidIdx === -1) reqUidIdx = 1;
+  let tanggalIdx = lHeaders.findIndex(
+    (h: string) => h === 'tanggalpenggunaan' || h === 'tanggalnota' || h === 'tanggal'
+  );
+  if (tanggalIdx === -1) tanggalIdx = 2;
+  let nominalIdx = lHeaders.findIndex((h: string) => h === 'nominal' || h === 'nominalrp' || h === 'jumlah');
+  if (nominalIdx === -1) nominalIdx = 3;
+  let ketIdx = lHeaders.findIndex((h: string) => h === 'keterangan');
+  if (ketIdx === -1) ketIdx = 4;
   const bbmVerIdx = lHeaders.findIndex(
     (h: string) => h === 'bbmverified' || h === 'verifikasibbm' || h === 'bbmverification'
   );
@@ -1388,10 +1443,148 @@ function updateDuplicateCheckCacheInPlace(
       break;
     }
   }
+
   if (!matched) {
-    // Row wasn't present in cached snapshot (e.g., newly appended item) — invalidate so next duplicate check refreshes cleanly
-    duplicateCheckMemoryCache = null;
+    // Append a synthetic row cleanly so duplicateCheckMemoryCache remains valid and fresh without re-fetching Sheets
+    const syntheticRow: any[] = [];
+    syntheticRow[itemUidIdx] = itemId.trim();
+    syntheticRow[reqUidIdx] = String(metadata?.requestId || '').trim() || itemId.trim();
+    if (metadata?.tanggalPenggunaan !== undefined) syntheticRow[tanggalIdx] = metadata.tanggalPenggunaan;
+    if (metadata?.nominal !== undefined) syntheticRow[nominalIdx] = metadata.nominal;
+    if (metadata?.keterangan !== undefined) syntheticRow[ketIdx] = metadata.keterangan;
+    if (bbmVerIdx !== -1) syntheticRow[bbmVerIdx] = bbmVerified;
+    if (noTransIdx !== -1) {
+      syntheticRow[noTransIdx] = clearNoTransaksi ? '' : (noTransaksiBBM || '');
+    }
+    rows.push(syntheticRow);
+    // Tail synthetic position is not guaranteed to match physical sheet row index
+    duplicateCheckMemoryCache.rowIndicesReliable = false;
   }
+}
+
+async function loadDuplicateCheckSnapshot(
+  targetSpreadsheetId: string,
+  googleAccessToken?: string
+): Promise<{ laporanRows: any[][]; cancelledUids: Set<string> } | null> {
+  const now = Date.now();
+  const currentMutationVersion = getUsageCacheMutationVersion();
+
+  if (
+    duplicateCheckMemoryCache &&
+    duplicateCheckMemoryCache.spreadsheetId === targetSpreadsheetId &&
+    now - duplicateCheckMemoryCache.timestamp < DUPLICATE_CHECK_CACHE_TTL_MS
+  ) {
+    if (duplicateCheckMemoryCache.mutationVersion === currentMutationVersion) {
+      return {
+        laporanRows: duplicateCheckMemoryCache.laporanRows,
+        cancelledUids: duplicateCheckMemoryCache.cancelledUids,
+      };
+    }
+
+    // Usage cache was updated in-place via /api/laporan/patch: rebuild from fresh RAM without re-reading Sheets
+    const freshUsage = getFreshUsageCacheItems(targetSpreadsheetId, DUPLICATE_CHECK_CACHE_TTL_MS);
+    if (freshUsage) {
+      const rebuiltRows = buildCompactLaporanRowsFromUsageItems(freshUsage.items);
+      duplicateCheckMemoryCache = {
+        spreadsheetId: targetSpreadsheetId,
+        timestamp: now,
+        mutationVersion: freshUsage.mutationVersion,
+        laporanRows: rebuiltRows,
+        cancelledUids: duplicateCheckMemoryCache.cancelledUids,
+        rowIndicesReliable: false,
+      };
+      return {
+        laporanRows: rebuiltRows,
+        cancelledUids: duplicateCheckMemoryCache.cancelledUids,
+      };
+    }
+  }
+
+  const existingInFlight = duplicateCheckInFlight.get(targetSpreadsheetId);
+  if (existingInFlight) {
+    return existingInFlight;
+  }
+
+  const fetchPromise = (async () => {
+    try {
+      const activeToken = await resolveActiveSheetsToken(googleAccessToken);
+      if (!activeToken) return null;
+
+      const freshUsage = getFreshUsageCacheItems(targetSpreadsheetId, DUPLICATE_CHECK_CACHE_TTL_MS);
+      let laporanRows: any[][] = [];
+      let pengajuanRows: any[][] = [];
+      let rowIndicesReliable = false;
+
+      if (freshUsage) {
+        // Reuse fresh Laporan data from usageRoutes and fetch ONLY Pengajuan!A:I
+        laporanRows = buildCompactLaporanRowsFromUsageItems(freshUsage.items);
+        const pengajuanRes = await fetch(
+          `https://sheets.googleapis.com/v4/spreadsheets/${targetSpreadsheetId}/values/${encodeURIComponent('Pengajuan!A:I')}`,
+          {
+            headers: { Authorization: `Bearer ${activeToken}` },
+            signal: AbortSignal.timeout(6000),
+          }
+        );
+        if (!pengajuanRes.ok) return null;
+        const pJson = await pengajuanRes.json();
+        pengajuanRows = Array.isArray(pJson?.values) ? pJson.values : [];
+      } else {
+        const batchRes = await fetch(
+          `https://sheets.googleapis.com/v4/spreadsheets/${targetSpreadsheetId}/values:batchGet?ranges=Laporan&ranges=Pengajuan!A:I`,
+          {
+            headers: { Authorization: `Bearer ${activeToken}` },
+            signal: AbortSignal.timeout(6000),
+          }
+        );
+        if (!batchRes.ok) return null;
+
+        const batchJson = await batchRes.json();
+        const valueRanges: any[] = Array.isArray(batchJson?.valueRanges) ? batchJson.valueRanges : [];
+        laporanRows = Array.isArray(valueRanges[0]?.values) ? valueRanges[0].values : [];
+        pengajuanRows = Array.isArray(valueRanges[1]?.values) ? valueRanges[1].values : [];
+        rowIndicesReliable = true;
+      }
+
+      const cancelledUids = new Set<string>();
+      if (pengajuanRows.length > 1) {
+        const pHeaders = (pengajuanRows[0] || []).map((h: any) =>
+          String(h || '').trim().toLowerCase().replace(/[^a-z0-9]/g, '')
+        );
+        let pUidIdx = pHeaders.findIndex((h: string) => h === 'uid' || h === 'requestid');
+        if (pUidIdx === -1) pUidIdx = 0;
+        let pStatusIdx = pHeaders.findIndex((h: string) => h === 'status');
+        if (pStatusIdx === -1) pStatusIdx = 7;
+
+        for (let i = 1; i < pengajuanRows.length; i++) {
+          const pRow = pengajuanRows[i] || [];
+          const pUid = String(pRow[pUidIdx] || '').trim().toUpperCase();
+          const pStatus = String(pRow[pStatusIdx] || '').trim().toUpperCase();
+          if (pUid && pStatus === 'CANCELLED') {
+            cancelledUids.add(pUid);
+          }
+        }
+      }
+
+      duplicateCheckMemoryCache = {
+        spreadsheetId: targetSpreadsheetId,
+        timestamp: Date.now(),
+        mutationVersion: freshUsage ? freshUsage.mutationVersion : currentMutationVersion,
+        laporanRows,
+        cancelledUids,
+        rowIndicesReliable,
+      };
+      if (rowIndicesReliable) {
+        seedLaporanRowAndHeaderCacheFromRows(targetSpreadsheetId, laporanRows);
+      }
+
+      return { laporanRows, cancelledUids };
+    } finally {
+      duplicateCheckInFlight.delete(targetSpreadsheetId);
+    }
+  })();
+
+  duplicateCheckInFlight.set(targetSpreadsheetId, fetchPromise);
+  return fetchPromise;
 }
 
 async function findDuplicateBbmTransactionOnServer(params: {
@@ -1419,65 +1612,9 @@ async function findDuplicateBbmTransactionOnServer(params: {
   if (!targetSpreadsheetId) return null;
 
   try {
-    let laporanRows: any[][] = [];
-    let cancelledUids = new Set<string>();
-    const now = Date.now();
-    const currentMutationVersion = getUsageCacheMutationVersion();
-
-    if (
-      duplicateCheckMemoryCache &&
-      duplicateCheckMemoryCache.spreadsheetId === targetSpreadsheetId &&
-      duplicateCheckMemoryCache.mutationVersion === currentMutationVersion &&
-      now - duplicateCheckMemoryCache.timestamp < DUPLICATE_CHECK_CACHE_TTL_MS
-    ) {
-      laporanRows = duplicateCheckMemoryCache.laporanRows;
-      cancelledUids = duplicateCheckMemoryCache.cancelledUids;
-    } else {
-      const activeToken = await resolveActiveSheetsToken(params.googleAccessToken);
-      if (!activeToken) return null;
-
-      const batchRes = await fetch(
-        `https://sheets.googleapis.com/v4/spreadsheets/${targetSpreadsheetId}/values:batchGet?ranges=Laporan&ranges=Pengajuan!A:I`,
-        {
-          headers: { Authorization: `Bearer ${activeToken}` },
-          signal: AbortSignal.timeout(6000),
-        }
-      );
-      if (!batchRes.ok) return null;
-
-      const batchJson = await batchRes.json();
-      const valueRanges: any[] = Array.isArray(batchJson?.valueRanges) ? batchJson.valueRanges : [];
-      laporanRows = Array.isArray(valueRanges[0]?.values) ? valueRanges[0].values : [];
-      const pengajuanRows: any[][] = Array.isArray(valueRanges[1]?.values) ? valueRanges[1].values : [];
-
-      if (pengajuanRows.length > 1) {
-        const pHeaders = (pengajuanRows[0] || []).map((h: any) =>
-          String(h || '').trim().toLowerCase().replace(/[^a-z0-9]/g, '')
-        );
-        let pUidIdx = pHeaders.findIndex((h: string) => h === 'uid' || h === 'requestid');
-        if (pUidIdx === -1) pUidIdx = 0;
-        let pStatusIdx = pHeaders.findIndex((h: string) => h === 'status');
-        if (pStatusIdx === -1) pStatusIdx = 7;
-
-        for (let i = 1; i < pengajuanRows.length; i++) {
-          const pRow = pengajuanRows[i] || [];
-          const pUid = String(pRow[pUidIdx] || '').trim().toUpperCase();
-          const pStatus = String(pRow[pStatusIdx] || '').trim().toUpperCase();
-          if (pUid && pStatus === 'CANCELLED') {
-            cancelledUids.add(pUid);
-          }
-        }
-      }
-
-      duplicateCheckMemoryCache = {
-        spreadsheetId: targetSpreadsheetId,
-        timestamp: now,
-        mutationVersion: currentMutationVersion,
-        laporanRows,
-        cancelledUids,
-      };
-      seedLaporanRowAndHeaderCacheFromRows(targetSpreadsheetId, laporanRows);
-    }
+    const snapshot = await loadDuplicateCheckSnapshot(targetSpreadsheetId, params.googleAccessToken);
+    if (!snapshot) return null;
+    const { laporanRows, cancelledUids } = snapshot;
 
     if (laporanRows.length <= 1) return null;
 
@@ -1629,65 +1766,9 @@ async function findDuplicateTollReceiptsOnServer(params: {
   if (!targetSpreadsheetId) return [];
 
   try {
-    let laporanRows: any[][] = [];
-    let cancelledUids = new Set<string>();
-    const now = Date.now();
-    const currentMutationVersion = getUsageCacheMutationVersion();
-
-    if (
-      duplicateCheckMemoryCache &&
-      duplicateCheckMemoryCache.spreadsheetId === targetSpreadsheetId &&
-      duplicateCheckMemoryCache.mutationVersion === currentMutationVersion &&
-      now - duplicateCheckMemoryCache.timestamp < DUPLICATE_CHECK_CACHE_TTL_MS
-    ) {
-      laporanRows = duplicateCheckMemoryCache.laporanRows;
-      cancelledUids = duplicateCheckMemoryCache.cancelledUids;
-    } else {
-      const activeToken = await resolveActiveSheetsToken(params.googleAccessToken);
-      if (!activeToken) return [];
-
-      const batchRes = await fetch(
-        `https://sheets.googleapis.com/v4/spreadsheets/${targetSpreadsheetId}/values:batchGet?ranges=Laporan&ranges=Pengajuan!A:I`,
-        {
-          headers: { Authorization: `Bearer ${activeToken}` },
-          signal: AbortSignal.timeout(6000),
-        }
-      );
-      if (!batchRes.ok) return [];
-
-      const batchJson = await batchRes.json();
-      const valueRanges: any[] = Array.isArray(batchJson?.valueRanges) ? batchJson.valueRanges : [];
-      laporanRows = Array.isArray(valueRanges[0]?.values) ? valueRanges[0].values : [];
-      const pengajuanRows: any[][] = Array.isArray(valueRanges[1]?.values) ? valueRanges[1].values : [];
-
-      if (pengajuanRows.length > 1) {
-        const pHeaders = (pengajuanRows[0] || []).map((h: any) =>
-          String(h || '').trim().toLowerCase().replace(/[^a-z0-9]/g, '')
-        );
-        let pUidIdx = pHeaders.findIndex((h: string) => h === 'uid' || h === 'requestid');
-        if (pUidIdx === -1) pUidIdx = 0;
-        let pStatusIdx = pHeaders.findIndex((h: string) => h === 'status');
-        if (pStatusIdx === -1) pStatusIdx = 7;
-
-        for (let i = 1; i < pengajuanRows.length; i++) {
-          const pRow = pengajuanRows[i] || [];
-          const pUid = String(pRow[pUidIdx] || '').trim().toUpperCase();
-          const pStatus = String(pRow[pStatusIdx] || '').trim().toUpperCase();
-          if (pUid && pStatus === 'CANCELLED') {
-            cancelledUids.add(pUid);
-          }
-        }
-      }
-
-      duplicateCheckMemoryCache = {
-        spreadsheetId: targetSpreadsheetId,
-        timestamp: now,
-        mutationVersion: currentMutationVersion,
-        laporanRows,
-        cancelledUids,
-      };
-      seedLaporanRowAndHeaderCacheFromRows(targetSpreadsheetId, laporanRows);
-    }
+    const snapshot = await loadDuplicateCheckSnapshot(targetSpreadsheetId, params.googleAccessToken);
+    if (!snapshot) return [];
+    const { laporanRows, cancelledUids } = snapshot;
 
     if (laporanRows.length <= 1) return [];
 
@@ -1788,12 +1869,6 @@ async function findDuplicateTollReceiptsOnServer(params: {
   }
 }
 
-const laporanBbmHeaderIndexCache = new Map<
-  string,
-  { bbmColIdx: number; noTransColIdx: number; cachedAt: number }
->();
-const LAPORAN_BBM_HEADER_CACHE_TTL_MS = 30 * 60 * 1000;
-
 async function updateLaporanBbmVerifiedOnServer(params: {
   spreadsheetId?: string;
   itemId: string;
@@ -1801,6 +1876,8 @@ async function updateLaporanBbmVerifiedOnServer(params: {
   noTransaksiBBM?: string;
   clearNoTransaksiIfEmpty?: boolean;
   rawNoTransaksiPreserve?: boolean;
+  rowNumberHint?: number;
+  itemMetadata?: DuplicateItemMetadata;
   googleAccessToken?: string;
 }): Promise<boolean> {
   const cleanItemId = String(params.itemId || '').trim();
@@ -1832,24 +1909,11 @@ async function updateLaporanBbmVerifiedOnServer(params: {
     let bbmColIdx = -1;
     let noTransColIdx = -1;
 
-    // 1. Check 30-min cached header indices first (local + shared usageRoutes cache)
-    const cachedHdr = laporanBbmHeaderIndexCache.get(targetSpreadsheetId);
-    if (cachedHdr && Date.now() - cachedHdr.cachedAt < LAPORAN_BBM_HEADER_CACHE_TTL_MS) {
-      bbmColIdx = cachedHdr.bbmColIdx;
-      noTransColIdx = cachedHdr.noTransColIdx;
-    } else {
-      const sharedHdr = getCachedLaporanHeaderIndices(targetSpreadsheetId);
-      if (sharedHdr) {
-        bbmColIdx = sharedHdr.bbmColIdx;
-        noTransColIdx = sharedHdr.noTransColIdx;
-        if (bbmColIdx !== -1 && noTransColIdx !== -1) {
-          laporanBbmHeaderIndexCache.set(targetSpreadsheetId, {
-            bbmColIdx,
-            noTransColIdx,
-            cachedAt: Date.now(),
-          });
-        }
-      }
+    // 1. Check 30-min shared header indices cache first (RAM + /tmp across cold starts)
+    const sharedHdr = getCachedLaporanHeaderIndices(targetSpreadsheetId);
+    if (sharedHdr) {
+      bbmColIdx = sharedHdr.bbmColIdx;
+      noTransColIdx = sharedHdr.noTransColIdx;
     }
 
     // 1b. Check warm shared Laporan row-number cache (seeded from /api/laporan, /api/laporan/patch, and duplicate checks)
@@ -1882,16 +1946,11 @@ async function updateLaporanBbmVerifiedOnServer(params: {
         if (foundBbm !== -1 && foundNoTrans !== -1) {
           bbmColIdx = foundBbm;
           noTransColIdx = foundNoTrans;
-          laporanBbmHeaderIndexCache.set(targetSpreadsheetId, {
-            bbmColIdx,
-            noTransColIdx,
-            cachedAt: Date.now(),
-          });
           setCachedLaporanHeaderIndices(targetSpreadsheetId, bbmColIdx, noTransColIdx);
         }
       }
 
-      if (rowNumber === -1) {
+      if (rowNumber === -1 && duplicateCheckMemoryCache.rowIndicesReliable) {
         for (let i = 1; i < memRows.length; i++) {
           const cellVal = String(memRows[i]?.[0] || '').trim().toUpperCase();
           if (cellVal === targetIdUpper) {
@@ -1903,7 +1962,19 @@ async function updateLaporanBbmVerifiedOnServer(params: {
       }
     }
 
-    // 2b. Verify-Before-Write: if rowNumber came from cache, confirm live Column A actually holds targetIdUpper
+    // 2a. Fallback to client-provided 1-based rowNumberHint for cross-container Vercel requests
+    if (
+      rowNumber === -1 &&
+      typeof params.rowNumberHint === 'number' &&
+      Number.isFinite(params.rowNumberHint) &&
+      params.rowNumberHint >= 2 &&
+      params.rowNumberHint <= 1_000_000
+    ) {
+      rowNumber = Math.floor(params.rowNumberHint);
+      rowFromCache = true;
+    }
+
+    // 2b. Verify-Before-Write: if rowNumber came from cache/hint, confirm live Column A actually holds targetIdUpper
     if (rowFromCache && rowNumber >= 2) {
       try {
         const verifyRes = await fetch(
@@ -1920,12 +1991,9 @@ async function updateLaporanBbmVerifiedOnServer(params: {
             rowNumber = -1;
             rowFromCache = false;
             clearLaporanRowNumberCache(targetSpreadsheetId);
-            if (
-              duplicateCheckMemoryCache &&
-              duplicateCheckMemoryCache.spreadsheetId === targetSpreadsheetId
-            ) {
-              duplicateCheckMemoryCache = null;
-            }
+          } else {
+            // Confirmed live row position — cache it for subsequent operations on this container
+            setLaporanRowNumberInCache(targetSpreadsheetId, cleanItemId, rowNumber);
           }
         } else {
           rowNumber = -1;
@@ -2082,11 +2150,6 @@ async function updateLaporanBbmVerifiedOnServer(params: {
       }
     }
 
-    laporanBbmHeaderIndexCache.set(targetSpreadsheetId, {
-      bbmColIdx,
-      noTransColIdx,
-      cachedAt: Date.now(),
-    });
     setCachedLaporanHeaderIndices(targetSpreadsheetId, bbmColIdx, noTransColIdx);
 
     const colLetter = columnIndexToLetter(bbmColIdx);
@@ -2157,7 +2220,8 @@ async function updateLaporanBbmVerifiedOnServer(params: {
         cleanItemId,
         cleanBbmVerified,
         cleanNoTransaksi || undefined,
-        shouldClearNoTransaksi
+        shouldClearNoTransaksi,
+        params.itemMetadata
       );
       return true;
     }
@@ -2182,9 +2246,11 @@ const handleVerifyBbmReceipt = async (req: express.Request, res: express.Respons
       isGenset,
       isMbpUser,
       itemId,
+      requestId,
       spreadsheetId,
       persistToSheet,
       skipDuplicateCheck,
+      rowNumberHint,
     } = req.body || {};
 
     if (!imageBase64 && !imageUrl && !fileId) {
@@ -2532,12 +2598,24 @@ Pedoman penting pembacaan struk SPBU Indonesia:
 
     let persistedToSheet = false;
     if (persistToSheet && itemId && finalEvaluation.bbmVerified) {
+      const parsedBbmRowHint =
+        typeof rowNumberHint === 'number' && Number.isFinite(rowNumberHint)
+          ? rowNumberHint
+          : typeof rowNumberHint === 'string' && /^\d+$/.test(rowNumberHint.trim())
+            ? parseInt(rowNumberHint.trim(), 10)
+            : undefined;
       persistedToSheet = await updateLaporanBbmVerifiedOnServer({
         spreadsheetId,
         itemId: String(itemId),
         bbmVerified: finalEvaluation.bbmVerified,
         noTransaksiBBM: storedNoTransaksiBbm,
         rawNoTransaksiPreserve: true,
+        rowNumberHint: parsedBbmRowHint,
+        itemMetadata: {
+          requestId: typeof requestId === 'string' ? requestId.trim() : undefined,
+          tanggalPenggunaan: cleanedTanggalInput,
+          nominal: parsedNominalInput,
+        },
         googleAccessToken,
       });
     }
@@ -2679,6 +2757,8 @@ async function updateLaporanNonBbmVerifiedOnServer(params: {
   nonBbmDetail?: string;
   noTransaksiBBM?: string;
   clearNoTransaksiIfEmpty?: boolean;
+  rowNumberHint?: number;
+  itemMetadata?: DuplicateItemMetadata;
   googleAccessToken?: string;
 }): Promise<boolean> {
   const cleanItemId = String(params.itemId || '').trim();
@@ -2696,6 +2776,8 @@ async function updateLaporanNonBbmVerifiedOnServer(params: {
     noTransaksiBBM: cleanTollSigs || undefined,
     clearNoTransaksiIfEmpty: shouldClearTollSigs,
     rawNoTransaksiPreserve: true,
+    rowNumberHint: params.rowNumberHint,
+    itemMetadata: params.itemMetadata,
     googleAccessToken: params.googleAccessToken,
   });
 
@@ -2730,6 +2812,7 @@ const handleVerifyNonBbmReceipt = async (req: express.Request, res: express.Resp
       spreadsheetId,
       persistToSheet,
       syncKategoriLaporan,
+      rowNumberHint,
     } = req.body || {};
 
     const cleanTargetSpreadsheetId =
@@ -3096,6 +3179,12 @@ Pedoman wajib agar pembacaan 100% akurat:
 
     let persistedToSheet = false;
     if (persistToSheet && itemId && finalEvaluation.nonBbmVerified) {
+      const parsedNonBbmRowHint =
+        typeof rowNumberHint === 'number' && Number.isFinite(rowNumberHint)
+          ? rowNumberHint
+          : typeof rowNumberHint === 'string' && /^\d+$/.test(rowNumberHint.trim())
+            ? parseInt(rowNumberHint.trim(), 10)
+            : undefined;
       persistedToSheet = await updateLaporanNonBbmVerifiedOnServer({
         spreadsheetId,
         itemId: String(itemId),
@@ -3103,6 +3192,13 @@ Pedoman wajib agar pembacaan 100% akurat:
         nonBbmDetail: detailJson,
         noTransaksiBBM: tollSignaturesJoined || undefined,
         clearNoTransaksiIfEmpty: shouldClearStaleTollSignatures,
+        rowNumberHint: parsedNonBbmRowHint,
+        itemMetadata: {
+          requestId: cleanRequestId || undefined,
+          tanggalPenggunaan: cleanTanggalInput,
+          nominal: parsedNominalForSync,
+          keterangan: cleanKeteranganInput,
+        },
         googleAccessToken,
       });
     }

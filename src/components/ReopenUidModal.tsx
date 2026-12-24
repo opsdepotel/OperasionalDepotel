@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect, useRef, useDeferredValue } from 'react';
 import { createPortal } from 'react-dom';
 import { BudgetRequest, UserProfile, UsageReportItem, ItemReviewHistory, RequestStatus, ItemStatus, Role } from '../types';
 import { useBackHandler } from '../hooks/useBackHandler';
@@ -9,6 +9,14 @@ import {
   CheckCircle2, Loader2, Copy, Check, Clock, ChevronDown, ChevronUp,
   Paperclip, Eye, ExternalLink, UserCheck, AlertTriangle
 } from 'lucide-react';
+
+const IDR_FORMATTER = new Intl.NumberFormat('id-ID', {
+  style: 'currency',
+  currency: 'IDR',
+  minimumFractionDigits: 0
+});
+const INITIAL_VISIBLE_CARDS = 20;
+const VISIBLE_CARDS_STEP = 20;
 
 interface ReopenUidModalProps {
   isOpen: boolean;
@@ -32,6 +40,10 @@ export const ReopenUidModal: React.FC<ReopenUidModalProps> = ({
   // Input filter User Pemohon starts empty per mandate:
   // "saat pertama kali muncul form Daftar UID CLOSED dengan input text User kosong. Daftar Kartu UID CLOSED baru muncul setelah input text User diisi."
   const [userFilterInput, setUserFilterInput] = useState<string>('');
+  const [selectedUserEmail, setSelectedUserEmail] = useState<string | null>(null);
+  const [isUserDropdownOpen, setIsUserDropdownOpen] = useState<boolean>(false);
+  const [highlightedUserIndex, setHighlightedUserIndex] = useState<number>(0);
+  const [visibleLimit, setVisibleLimit] = useState<number>(INITIAL_VISIBLE_CARDS);
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [confirmingReq, setConfirmingReq] = useState<BudgetRequest | null>(null);
   const [isProcessing, setIsProcessing] = useState<boolean>(false);
@@ -40,6 +52,38 @@ export const ReopenUidModal: React.FC<ReopenUidModalProps> = ({
   const [expandedTimelineReqIds, setExpandedTimelineReqIds] = useState<Record<string, boolean>>({});
   const [expandedReportReqIds, setExpandedReportReqIds] = useState<Record<string, boolean>>({});
   const [previewDocument, setPreviewDocument] = useState<{ url: string; fileId?: string; title: string } | null>(null);
+  const userDropdownContainerRef = useRef<HTMLDivElement | null>(null);
+
+  const deferredUserFilter = useDeferredValue(userFilterInput);
+  const deferredSearchQuery = useDeferredValue(searchQuery);
+
+  // Close user dropdown on outside click
+  useEffect(() => {
+    if (!isUserDropdownOpen) return;
+    const handleClickOutside = (event: MouseEvent) => {
+      if (
+        userDropdownContainerRef.current &&
+        !userDropdownContainerRef.current.contains(event.target as Node)
+      ) {
+        setIsUserDropdownOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleClickOutside);
+    return () => document.removeEventListener('mousedown', handleClickOutside);
+  }, [isUserDropdownOpen]);
+
+  // Reset pagination when filter changes
+  useEffect(() => {
+    setVisibleLimit(INITIAL_VISIBLE_CARDS);
+  }, [selectedUserEmail, deferredUserFilter, deferredSearchQuery]);
+
+  // Reset transient dropdown state when modal closes
+  useEffect(() => {
+    if (!isOpen) {
+      setIsUserDropdownOpen(false);
+      setHighlightedUserIndex(0);
+    }
+  }, [isOpen]);
 
   // Back button handling
   useBackHandler(
@@ -57,11 +101,7 @@ export const ReopenUidModal: React.FC<ReopenUidModalProps> = ({
   );
 
   const formatIDR = (num: any) => {
-    return new Intl.NumberFormat('id-ID', {
-      style: 'currency',
-      currency: 'IDR',
-      minimumFractionDigits: 0
-    }).format(Number(num) || 0);
+    return IDR_FORMATTER.format(Number(num) || 0);
   };
 
   const parseIndonesianDate = (dateStr?: string): Date | null => {
@@ -94,8 +134,7 @@ export const ReopenUidModal: React.FC<ReopenUidModalProps> = ({
     return isNaN(parsed) ? null : new Date(parsed);
   };
 
-  const getClosingDateStr = (req: BudgetRequest): string => {
-    const reqItems = usageItems.filter(i => i.requestId === req.id);
+  const getClosingDateStr = (req: BudgetRequest, reqItems: UsageReportItem[]): string => {
     if (reqItems.length > 0) {
       const dates = reqItems
         .map(i => i.updatedAt)
@@ -114,74 +153,176 @@ export const ReopenUidModal: React.FC<ReopenUidModalProps> = ({
     return req.createdAt ? req.createdAt.split(',')[0] : '-';
   };
 
+  // Pre-index profiles by lowercase email (only when modal is open)
+  const profileByEmail = useMemo(() => {
+    const map = new Map<string, UserProfile>();
+    if (!isOpen) return map;
+    for (let i = 0; i < profiles.length; i++) {
+      const p = profiles[i];
+      const key = (p.email || '').trim().toLowerCase();
+      if (key && !map.has(key)) map.set(key, p);
+    }
+    return map;
+  }, [isOpen, profiles]);
+
   // Filter only CLOSED requests with prefix OP- (UID Pengajuan)
   const closedRequests = useMemo(() => {
+    if (!isOpen) return [];
     return requests.filter(r => r.status === RequestStatus.CLOSED && r.id.startsWith('OP-'));
-  }, [requests]);
+  }, [isOpen, requests]);
 
-  // Extract unique users who have CLOSED requests for suggestions & quick selection
+  // Pre-index closed request IDs for fast lookup slicing
+  const closedRequestIdSet = useMemo(() => {
+    const set = new Set<string>();
+    for (let i = 0; i < closedRequests.length; i++) {
+      set.add(closedRequests[i].id);
+    }
+    return set;
+  }, [closedRequests]);
+
+  // Pre-index usageItems for CLOSED OP- requests: O(M) once instead of O(N*M) per keystroke
+  const itemsByRequestId = useMemo(() => {
+    const map = new Map<string, UsageReportItem[]>();
+    if (!isOpen || closedRequestIdSet.size === 0) return map;
+    for (let i = 0; i < usageItems.length; i++) {
+      const item = usageItems[i];
+      if (!closedRequestIdSet.has(item.requestId)) continue;
+      const list = map.get(item.requestId);
+      if (list) list.push(item);
+      else map.set(item.requestId, [item]);
+    }
+    return map;
+  }, [isOpen, usageItems, closedRequestIdSet]);
+
+  // Pre-index review histories for CLOSED OP- requests (matching requestUid or itemUid)
+  const historiesByRequestId = useMemo(() => {
+    const map = new Map<string, ItemReviewHistory[]>();
+    if (!isOpen || closedRequestIdSet.size === 0) return map;
+    for (let i = 0; i < histories.length; i++) {
+      const h = histories[i];
+      const rUid = h.requestUid;
+      const iUid = h.itemUid;
+      if (rUid && closedRequestIdSet.has(rUid)) {
+        const list = map.get(rUid);
+        if (list) list.push(h);
+        else map.set(rUid, [h]);
+      }
+      if (iUid && iUid !== rUid && closedRequestIdSet.has(iUid)) {
+        const list = map.get(iUid);
+        if (list) list.push(h);
+        else map.set(iUid, [h]);
+      }
+    }
+    return map;
+  }, [isOpen, histories, closedRequestIdSet]);
+
+  // Precompute lowercase searchable metadata once per CLOSED OP- request
+  const indexedClosedRequests = useMemo(() => {
+    if (!isOpen) return [];
+    return closedRequests.map(r => {
+      const emailLower = (r.userEmail || '').trim().toLowerCase();
+      const prof = profileByEmail.get(emailLower);
+      const userSearchText = [
+        emailLower,
+        (prof?.nama || '').toLowerCase(),
+        (prof?.userId || '').toLowerCase(),
+        (prof?.divisi || '').toLowerCase(),
+        (prof?.subDivisi || '').toLowerCase()
+      ].join(' ');
+      const querySearchText = [
+        r.id.toLowerCase(),
+        (r.siteId || '').toLowerCase(),
+        (r.siteName || '').toLowerCase(),
+        (r.keterangan || '').toLowerCase()
+      ].join(' ');
+      return { req: r, emailLower, prof, userSearchText, querySearchText };
+    });
+  }, [isOpen, closedRequests, profileByEmail]);
+
+  // Extract unique users who have CLOSED requests for fast searchable dropdown
   const usersWithClosedRequests = useMemo(() => {
-    const userMap = new Map<string, { email: string; name: string; count: number; divisi?: string }>();
-    closedRequests.forEach(r => {
-      const email = (r.userEmail || '').trim().toLowerCase();
-      if (!email) return;
-      const existing = userMap.get(email);
+    if (!isOpen) return [];
+    const userMap = new Map<
+      string,
+      { email: string; emailLower: string; name: string; count: number; divisi?: string; searchText: string }
+    >();
+    for (let i = 0; i < indexedClosedRequests.length; i++) {
+      const entry = indexedClosedRequests[i];
+      if (!entry.emailLower) continue;
+      const existing = userMap.get(entry.emailLower);
       if (existing) {
         existing.count += 1;
       } else {
-        const prof = profiles.find(p => (p.email || '').trim().toLowerCase() === email);
-        userMap.set(email, {
-          email: r.userEmail,
-          name: prof?.nama || r.userEmail.split('@')[0],
+        const name = entry.prof?.nama || entry.req.userEmail.split('@')[0];
+        const divisi = entry.prof?.divisi || entry.prof?.subDivisi;
+        userMap.set(entry.emailLower, {
+          email: entry.req.userEmail,
+          emailLower: entry.emailLower,
+          name,
           count: 1,
-          divisi: prof?.divisi || prof?.subDivisi
+          divisi,
+          searchText: `${name} ${entry.emailLower} ${entry.prof?.userId || ''} ${divisi || ''}`.toLowerCase()
         });
       }
-    });
-    return Array.from(userMap.values()).sort((a, b) => b.count - a.count);
-  }, [closedRequests, profiles]);
+    }
+    return Array.from(userMap.values()).sort((a, b) => a.name.localeCompare(b.name, 'id'));
+  }, [isOpen, indexedClosedRequests]);
 
-  // Check if user input is filled
-  const isUserFilterFilled = userFilterInput.trim().length > 0;
+  // Filter dropdown suggestions synchronously (tiny list -> instant 60fps feedback)
+  const matchingUserSuggestions = useMemo(() => {
+    const q = userFilterInput.trim().toLowerCase();
+    if (!q || selectedUserEmail) {
+      return usersWithClosedRequests;
+    }
+    return usersWithClosedRequests.filter(u => u.searchText.includes(q));
+  }, [usersWithClosedRequests, userFilterInput, selectedUserEmail]);
+
+  const handleSelectUserOption = (user: { email: string; emailLower: string; name: string }) => {
+    setSelectedUserEmail(user.emailLower);
+    setUserFilterInput(user.name);
+    setIsUserDropdownOpen(false);
+    setHighlightedUserIndex(0);
+  };
+
+  // Check if user input is filled (or a user was selected)
+  const isUserFilterFilled = Boolean(selectedUserEmail) || userFilterInput.trim().length > 0;
+  const isDeferredFilterReady = Boolean(selectedUserEmail) || deferredUserFilter.trim().length > 0;
 
   // Filter requests ONLY when userFilterInput is filled (per mandate to keep system lightweight)
   const filteredClosedRequests = useMemo(() => {
-    if (!isUserFilterFilled) {
+    if (!isOpen || !isDeferredFilterReady) {
       return [];
     }
 
-    const cleanUserFilter = userFilterInput.trim().toLowerCase();
-    const cleanQuery = searchQuery.trim().toLowerCase();
+    const cleanUserFilter = deferredUserFilter.trim().toLowerCase();
+    const cleanQuery = deferredSearchQuery.trim().toLowerCase();
 
-    return closedRequests.filter(r => {
-      const email = (r.userEmail || '').toLowerCase();
-      const prof = profiles.find(p => (p.email || '').toLowerCase() === email);
-      const name = (prof?.nama || '').toLowerCase();
-      const userId = (prof?.userId || '').toLowerCase();
-      const divisi = (prof?.divisi || '').toLowerCase();
+    const results: BudgetRequest[] = [];
+    for (let i = 0; i < indexedClosedRequests.length; i++) {
+      const entry = indexedClosedRequests[i];
 
-      // Check User filter
-      const matchesUser =
-        email.includes(cleanUserFilter) ||
-        name.includes(cleanUserFilter) ||
-        userId.includes(cleanUserFilter) ||
-        divisi.includes(cleanUserFilter);
+      // If user explicitly picked an account from dropdown, match exact email for precision & instant rendering
+      const matchesUser = selectedUserEmail
+        ? entry.emailLower === selectedUserEmail
+        : entry.userSearchText.includes(cleanUserFilter);
 
-      if (!matchesUser) return false;
+      if (!matchesUser) continue;
 
-      // Check secondary search query (UID, Site, Keterangan) if provided
-      if (cleanQuery) {
-        const matchesQuery =
-          r.id.toLowerCase().includes(cleanQuery) ||
-          (r.siteId || '').toLowerCase().includes(cleanQuery) ||
-          (r.siteName || '').toLowerCase().includes(cleanQuery) ||
-          (r.keterangan || '').toLowerCase().includes(cleanQuery);
-        if (!matchesQuery) return false;
-      }
+      if (cleanQuery && !entry.querySearchText.includes(cleanQuery)) continue;
 
-      return true;
-    });
-  }, [closedRequests, isUserFilterFilled, userFilterInput, searchQuery, profiles]);
+      results.push(entry.req);
+    }
+    return results;
+  }, [isOpen, isDeferredFilterReady, indexedClosedRequests, selectedUserEmail, deferredUserFilter, deferredSearchQuery]);
+
+  const visibleClosedRequests = useMemo(
+    () => filteredClosedRequests.slice(0, visibleLimit),
+    [filteredClosedRequests, visibleLimit]
+  );
+  const remainingClosedCount = Math.max(0, filteredClosedRequests.length - visibleClosedRequests.length);
+  const isFilterPending =
+    !selectedUserEmail &&
+    (userFilterInput !== deferredUserFilter || searchQuery !== deferredSearchQuery);
 
   const handleCopyUid = (uid: string, e: React.MouseEvent) => {
     e.stopPropagation();
@@ -260,11 +401,11 @@ export const ReopenUidModal: React.FC<ReopenUidModalProps> = ({
         )}
 
         {/* Filter & Search Bar */}
-        <div className="p-4 sm:p-5 bg-slate-50 border-b border-slate-200 shrink-0">
+        <div className="p-4 sm:p-5 bg-slate-50 border-b border-slate-200 shrink-0 relative z-20">
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             
-            {/* Input Text User */}
-            <div>
+            {/* Input Text User + Instant Searchable Dropdown */}
+            <div ref={userDropdownContainerRef}>
               <label className="block text-[11px] font-bold text-slate-700 mb-1 flex items-center gap-1">
                 <User className="w-3.5 h-3.5 text-amber-600 mr-0.5" />
                 <span>Pilih / Cari User</span>
@@ -273,32 +414,136 @@ export const ReopenUidModal: React.FC<ReopenUidModalProps> = ({
               <div className="relative">
                 <input
                   type="text"
-                  list="closed-users-datalist"
                   value={userFilterInput}
-                  onChange={(e) => setUserFilterInput(e.target.value)}
+                  onFocus={() => setIsUserDropdownOpen(true)}
+                  onChange={(e) => {
+                    const nextVal = e.target.value;
+                    setUserFilterInput(nextVal);
+                    setSelectedUserEmail(null);
+                    setHighlightedUserIndex(0);
+                    setIsUserDropdownOpen(true);
+                  }}
+                  onKeyDown={(e) => {
+                    if (!isUserDropdownOpen && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
+                      setIsUserDropdownOpen(true);
+                      return;
+                    }
+                    if (!isUserDropdownOpen || matchingUserSuggestions.length === 0) return;
+                    if (e.key === 'ArrowDown') {
+                      e.preventDefault();
+                      setHighlightedUserIndex(prev =>
+                        prev < matchingUserSuggestions.length - 1 ? prev + 1 : 0
+                      );
+                    } else if (e.key === 'ArrowUp') {
+                      e.preventDefault();
+                      setHighlightedUserIndex(prev =>
+                        prev > 0 ? prev - 1 : matchingUserSuggestions.length - 1
+                      );
+                    } else if (e.key === 'Enter') {
+                      const picked = matchingUserSuggestions[highlightedUserIndex];
+                      if (picked) {
+                        e.preventDefault();
+                        handleSelectUserOption(picked);
+                      }
+                    } else if (e.key === 'Escape') {
+                      setIsUserDropdownOpen(false);
+                    }
+                  }}
                   placeholder="Ketik nama, email, atau divisi pemohon..."
-                  className="w-full pl-9 pr-8 py-2.5 bg-white border border-slate-300 rounded-xl text-xs text-slate-900 font-medium placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-amber-500 focus:border-amber-500 transition-all shadow-2xs"
+                  className="w-full pl-9 pr-14 py-2.5 bg-white border border-slate-300 rounded-xl text-xs text-slate-900 font-medium placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-amber-500 focus:border-amber-500 transition-all shadow-2xs"
                   id="input-filter-user-closed"
+                  autoComplete="off"
                   autoFocus
+                  role="combobox"
+                  aria-expanded={isUserDropdownOpen}
+                  aria-controls="reopen-user-dropdown-list"
+                  aria-autocomplete="list"
                 />
-                <User className="w-4 h-4 text-slate-400 absolute left-3 top-3" />
-                {userFilterInput && (
+                <User className="w-4 h-4 text-slate-400 absolute left-3 top-3 pointer-events-none" />
+                <div className="absolute right-2 top-2 flex items-center gap-0.5">
+                  {userFilterInput && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setUserFilterInput('');
+                        setSelectedUserEmail(null);
+                        setSearchQuery('');
+                        setHighlightedUserIndex(0);
+                        setIsUserDropdownOpen(true);
+                      }}
+                      className="text-slate-400 hover:text-slate-600 p-1 rounded-md hover:bg-slate-100 cursor-pointer"
+                      title="Hapus filter user"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  )}
                   <button
                     type="button"
-                    onClick={() => setUserFilterInput('')}
-                    className="absolute right-2.5 top-2.5 text-slate-400 hover:text-slate-600 p-0.5 cursor-pointer"
-                    title="Hapus filter user"
+                    onClick={() => setIsUserDropdownOpen(prev => !prev)}
+                    className="text-slate-400 hover:text-slate-600 p-1 rounded-md hover:bg-slate-100 cursor-pointer"
+                    title={isUserDropdownOpen ? 'Tutup daftar user' : 'Buka daftar user'}
+                    tabIndex={-1}
                   >
-                    <X className="w-3.5 h-3.5" />
+                    {isUserDropdownOpen ? (
+                      <ChevronUp className="w-3.5 h-3.5" />
+                    ) : (
+                      <ChevronDown className="w-3.5 h-3.5" />
+                    )}
                   </button>
+                </div>
+
+                {isUserDropdownOpen && (
+                  <div
+                    id="reopen-user-dropdown-list"
+                    role="listbox"
+                    className="absolute left-0 right-0 top-full mt-1.5 bg-white border border-slate-200 rounded-2xl shadow-xl overflow-hidden max-h-60 overflow-y-auto z-30"
+                  >
+                    {matchingUserSuggestions.length === 0 ? (
+                      <div className="px-3.5 py-4 text-center text-xs text-slate-400">
+                        User tidak ditemukan untuk &ldquo;{userFilterInput}&rdquo;
+                      </div>
+                    ) : (
+                      <div className="py-1">
+                        {matchingUserSuggestions.map((u, idx) => {
+                          const isSelected = selectedUserEmail === u.emailLower;
+                          const isHighlighted = idx === highlightedUserIndex;
+                          return (
+                            <button
+                              key={u.emailLower}
+                              type="button"
+                              role="option"
+                              aria-selected={isSelected}
+                              onMouseEnter={() => setHighlightedUserIndex(idx)}
+                              onClick={() => handleSelectUserOption(u)}
+                              className={`w-full px-3 py-2 text-left flex items-center justify-between gap-2 transition-colors cursor-pointer ${
+                                isSelected
+                                  ? 'bg-amber-50 text-amber-900'
+                                  : isHighlighted
+                                    ? 'bg-slate-100 text-slate-900'
+                                    : 'text-slate-700 hover:bg-slate-50'
+                              }`}
+                            >
+                              <div className="min-w-0">
+                                <div className="text-xs font-bold truncate flex items-center gap-1.5">
+                                  <span className="truncate">{u.name}</span>
+                                  {u.divisi && (
+                                    <span className="text-[9px] font-semibold px-1.5 py-0.5 rounded bg-slate-100 text-slate-500 shrink-0">
+                                      {u.divisi}
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="text-[10px] text-slate-500 truncate">{u.email}</div>
+                              </div>
+                              <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-amber-100/80 text-amber-800 border border-amber-200/70 shrink-0 tabular-nums">
+                                {u.count} UID
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
                 )}
-                <datalist id="closed-users-datalist">
-                  {usersWithClosedRequests.map(u => (
-                    <option key={u.email} value={u.name}>
-                      {u.email}
-                    </option>
-                  ))}
-                </datalist>
               </div>
             </div>
 
@@ -370,7 +615,9 @@ export const ReopenUidModal: React.FC<ReopenUidModalProps> = ({
                 type="button"
                 onClick={() => {
                   setUserFilterInput('');
+                  setSelectedUserEmail(null);
                   setSearchQuery('');
+                  setIsUserDropdownOpen(true);
                 }}
                 className="px-3.5 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-semibold cursor-pointer transition-all"
               >
@@ -380,9 +627,15 @@ export const ReopenUidModal: React.FC<ReopenUidModalProps> = ({
           ) : (
             /* CONDITION 3: User filter filled and cards found -> Render reused ROLE USER Kartu CLOSED */
             <>
-              <div className="flex items-center justify-between text-xs text-slate-500 px-1">
-                <span>
-                  Menampilkan <strong>{filteredClosedRequests.length}</strong> kartu UID CLOSED untuk: <strong className="text-slate-800">{userFilterInput}</strong>
+              <div className="flex items-center justify-between text-xs text-slate-500 px-1 gap-2 flex-wrap">
+                <span className="inline-flex items-center gap-1.5 flex-wrap">
+                  <span>
+                    Menampilkan <strong>{visibleClosedRequests.length}</strong>
+                    {remainingClosedCount > 0 ? ` dari ${filteredClosedRequests.length}` : ''} kartu UID CLOSED untuk: <strong className="text-slate-800">{userFilterInput}</strong>
+                  </span>
+                  {isFilterPending && (
+                    <Loader2 className="w-3 h-3 animate-spin text-amber-600 shrink-0" />
+                  )}
                 </span>
                 {searchQuery && (
                   <span className="text-[11px] text-amber-700 font-medium">
@@ -392,29 +645,21 @@ export const ReopenUidModal: React.FC<ReopenUidModalProps> = ({
               </div>
 
               <div className="space-y-3">
-                {filteredClosedRequests.map(req => {
-                  const reqItems = usageItems.filter(i => i.requestId === req.id);
-                  const isReqTalangan = req.id.startsWith('OPT-') || (req.keterangan || '').startsWith('[DANA TALANGAN]');
-
-                  const ditransferAmount = [
-                    RequestStatus.PENDING_APPROVAL,
-                    RequestStatus.APPROVED,
-                    RequestStatus.PARTIALLY_APPROVED,
-                    RequestStatus.PENDING_TALANGAN_TRANSFER,
-                    RequestStatus.PENDING_PENGAJUAN_TRANSFER,
-                    RequestStatus.REJECTED
-                  ].includes(req.status)
-                    ? 0
-                    : req.adminActionAmount || 0;
+                {visibleClosedRequests.map(req => {
+                  const reqItems = itemsByRequestId.get(req.id) || [];
+                  const reqHistories = historiesByRequestId.get(req.id) || [];
 
                   const approvedUsageAmount = reqItems
                     .filter(item => item.statusManager === ItemStatus.APPROVED && item.statusAdmin === ItemStatus.APPROVED)
                     .reduce((sum, item) => sum + (item.nominal || 0), 0);
 
-                  const requesterProfile = profiles.find(p => (p.email || '').toLowerCase() === (req.userEmail || '').toLowerCase());
+                  const requesterProfile = profileByEmail.get((req.userEmail || '').trim().toLowerCase());
                   const requesterName = requesterProfile?.nama || requesterProfile?.userId || req.userEmail;
-                  const finApproved = getFinanceApprovedAmount(req, histories, usageItems);
-                  const closingDateStr = getClosingDateStr(req);
+                  const finApproved = getFinanceApprovedAmount(req, reqHistories, reqItems);
+                  const isTransferBertahap =
+                    req.status === RequestStatus.TRANSFER_BERTAHAP ||
+                    (getTransferBertahap(req, reqHistories, reqItems) && (req.adminActionAmount || 0) > 0);
+                  const closingDateStr = getClosingDateStr(req, reqItems);
 
                   return (
                     <div
@@ -496,7 +741,7 @@ export const ReopenUidModal: React.FC<ReopenUidModalProps> = ({
                       </div>
 
                       {/* Transfer Bertahap Pill */}
-                      {(req.status === RequestStatus.TRANSFER_BERTAHAP || (getTransferBertahap(req, histories, usageItems) && (req.adminActionAmount || 0) > 0)) && (
+                      {isTransferBertahap && (
                         <div className="text-left">
                           <span className="text-[9px] font-bold text-cyan-700 bg-cyan-50 px-2.5 py-1 rounded-md uppercase tracking-wider border border-cyan-200/60 inline-block">
                             Transfer Bertahap
@@ -682,6 +927,18 @@ export const ReopenUidModal: React.FC<ReopenUidModalProps> = ({
                   );
                 })}
               </div>
+
+              {remainingClosedCount > 0 && (
+                <div className="pt-1 flex justify-center">
+                  <button
+                    type="button"
+                    onClick={() => setVisibleLimit(prev => prev + VISIBLE_CARDS_STEP)}
+                    className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-xs rounded-xl border border-slate-200 transition-colors cursor-pointer"
+                  >
+                    Tampilkan {Math.min(VISIBLE_CARDS_STEP, remainingClosedCount)} UID lainnya (sisa {remainingClosedCount})
+                  </button>
+                </div>
+              )}
             </>
           )}
         </div>

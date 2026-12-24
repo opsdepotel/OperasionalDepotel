@@ -3,7 +3,7 @@ import { getServerAccessToken } from '../lib/serverGoogleAuth.js';
 import { readServerConfig } from './expressApp.js';
 import { Role, UserProfile } from '../types.js';
 import { createSessionToken, verifySessionToken } from './sessionToken.js';
-import { invalidateServerRoleCache } from './authMiddleware.js';
+import { invalidateServerRoleCache, seedServerRoleCacheFromUsersRows } from './authMiddleware.js';
 
 export const authRouter = express.Router();
 
@@ -115,11 +115,13 @@ authRouter.post('/login', async (req, res) => {
       const freshValues: any[][] = sheetData.values || [];
 
       if (freshValues.length >= 2) {
+        const now = Date.now();
         usersSheetCache = {
           spreadsheetId,
-          timestamp: Date.now(),
+          timestamp: now,
           values: freshValues
         };
+        seedServerRoleCacheFromUsersRows(freshValues, now);
       }
 
       return { ok: true, values: freshValues };
@@ -399,6 +401,7 @@ authRouter.post('/verify-session', async (req, res) => {
           timestamp: now,
           values
         };
+        seedServerRoleCacheFromUsersRows(values, now);
       }
     } else if (
       usersSheetCache &&

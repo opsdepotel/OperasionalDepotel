@@ -1,4 +1,5 @@
 import { apiFetch } from './apiClient';
+import { getCachedLaporanRowNumberClient } from './googleApi';
 import {
   BbmVehicleType,
   BbmVerificationEvaluation,
@@ -20,8 +21,10 @@ export interface VerifyBbmReceiptClientRequest {
   isGenset?: boolean;
   isMbpUser?: boolean;
   itemId?: string;
+  requestId?: string;
   spreadsheetId?: string;
   persistToSheet?: boolean;
+  rowNumberHint?: number;
 }
 
 export interface VerifyBbmReceiptClientResult {
@@ -158,6 +161,13 @@ export async function verifyBbmReceiptOnServer(
     const timer = setTimeout(() => controller.abort(), timeoutMs);
 
     try {
+      const resolvedRowHint =
+        typeof params.rowNumberHint === 'number' &&
+        Number.isFinite(params.rowNumberHint) &&
+        params.rowNumberHint >= 2
+          ? Math.floor(params.rowNumberHint)
+          : getCachedLaporanRowNumberClient(params.spreadsheetId, params.itemId);
+
       const serializedBody = JSON.stringify({
         imageBase64,
         imageUrl: params.imageUrl,
@@ -170,8 +180,10 @@ export async function verifyBbmReceiptOnServer(
         isGenset: params.isGenset,
         isMbpUser: params.isMbpUser,
         itemId: params.itemId,
+        requestId: params.requestId,
         spreadsheetId: params.spreadsheetId,
         persistToSheet: params.persistToSheet,
+        ...(resolvedRowHint ? { rowNumberHint: resolvedRowHint } : {}),
       });
 
       // Browsers cap fetch keepalive payloads at 64 KiB; enable keepalive safely only when payload is small

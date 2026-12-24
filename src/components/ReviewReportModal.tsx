@@ -3,25 +3,137 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { createPortal } from 'react-dom';
 import { useBackHandler } from '../hooks/useBackHandler';
-import { BudgetRequest, UsageReportItem, Role, ItemStatus, RequestStatus, UserActivity, UserProfile, ItemReviewHistory } from '../types';
+import { BudgetRequest, UsageReportItem, Role, ItemStatus, RequestStatus, UserActivity, UserProfile, ItemReviewHistory, KategoriLaporanRow } from '../types';
 import { ItemHistoryModal } from './ItemHistoryModal';
 import { ReviewBbmActivityModal } from './ReviewBbmActivityModal';
+import { KategoriLaporanEditModal, KategoriEditGroupState } from './KategoriLaporanEditModal';
 import { ZoomableImage } from './ZoomableImage';
 import { FormProgressOverlay } from './FormProgressOverlay';
-import { parseNumericValue } from '../lib/googleApi';
+import { parseNumericValue, SPREADSHEET_ID } from '../lib/googleApi';
+import { fetchKategoriLaporanRows } from '../lib/kategoriLaporanClient';
 import { buildKnownPlatIndex, sanitizePlatNomor } from '../lib/platNomorUtils';
 import {
   classifyNonBbmVerifiedStatus,
   isNonBbmTollDuplicateStatus,
+  parseNonBbmDetail,
 } from '../lib/nonBbmReceiptVerificationLogic';
+import {
+  CATEGORY_MAP,
+  STANDARD_EXPENSE_CATEGORIES,
+  classifyTextWithRules,
+  compileCategoryRules,
+  getExpenseCategoryLabel,
+  normalizeExpenseCategoryCode,
+} from '../lib/expenseCategoryRules';
 import {
   Shield, ShieldCheck, Check, X, AlertCircle, Info, ExternalLink,
   MessageSquare, Send, CheckCircle2, AlertTriangle, HelpCircle, Eye,
-  Compass, ClipboardList, MapPin, Fuel, Camera, History, Calendar, Car, Clock
+  Compass, ClipboardList, MapPin, Fuel, Camera, History, Calendar, Car, Clock,
+  Edit3, Tags
 } from 'lucide-react';
+
+const FINANCE_LAYER1_RULES = compileCategoryRules();
+
+const FINANCE_KATEGORI_SUMBER_LABEL: Record<string, string> = {
+  AUTO_BBM: 'Auto BBM',
+  AI_FOTO: 'AI Foto',
+  TEKS_LAPIS_1: 'Teks Lapis 1',
+  MANUAL: 'Manual',
+};
+
+const FINANCE_KATEGORI_SUMBER_BADGE: Record<string, string> = {
+  AUTO_BBM: 'bg-amber-50 text-amber-800 border-amber-200',
+  AI_FOTO: 'bg-indigo-50 text-indigo-800 border-indigo-200',
+  TEKS_LAPIS_1: 'bg-teal-50 text-teal-800 border-teal-200',
+  MANUAL: 'bg-violet-50 text-violet-800 border-violet-200',
+};
+
+const FINANCE_KATEGORI_STATUS_BADGE: Record<string, string> = {
+  SESUAI: 'bg-emerald-50 text-emerald-800 border-emerald-200',
+  SELISIH: 'bg-rose-50 text-rose-800 border-rose-200',
+  PERLU_CEK: 'bg-amber-50 text-amber-800 border-amber-200',
+};
+
+function inferFinanceSubItemCategoryLabel(
+  sub: { jenis?: string; kategori?: string; catatan?: string; isToll?: boolean },
+  parentKeterangan?: string,
+  isSingleSubItem?: boolean
+): string {
+  if (sub.isToll) return CATEGORY_MAP.TOLL.label;
+  let code = normalizeExpenseCategoryCode(sub.kategori);
+  if (!code || code === 'LAINNYA') {
+    const subMatch = classifyTextWithRules(
+      `${sub.jenis || ''} ${sub.catatan || ''}`.trim(),
+      FINANCE_LAYER1_RULES
+    );
+    if (subMatch.categories.length === 1) {
+      code = subMatch.categories[0];
+    } else if (isSingleSubItem && parentKeterangan) {
+      const parentMatch = classifyTextWithRules(parentKeterangan, FINANCE_LAYER1_RULES);
+      if (parentMatch.categories.length === 1) {
+        code = parentMatch.categories[0];
+      }
+    }
+  }
+  return getExpenseCategoryLabel(code || 'LAINNYA');
+}
+
+function buildFinanceKategoriDraftEntries(item: UsageReportItem) {
+  const expectedNominal = Math.max(0, Math.round(Number(item.nominal) || 0));
+
+  if (item.isBBM) {
+    return [
+      {
+        key: `bbm-${Date.now()}`,
+        keterangan:
+          String(item.keterangan || '').trim() ||
+          (item.isGenset ? 'Pengisian BBM Genset' : 'Pengisian BBM Kendaraan'),
+        kategori: CATEGORY_MAP.BBM.label,
+        nominal: String(expectedNominal),
+      },
+    ];
+  }
+
+  const parsedDetail = parseNonBbmDetail(item.nonBbmDetail);
+  const validSubItems = (parsedDetail?.items || []).filter(
+    (sub) => !sub.isPartialEdge && (Number(sub.nominal) || 0) > 0
+  );
+
+  if (validSubItems.length > 0) {
+    const entries = validSubItems.map((sub, idx, arr) => ({
+      key: `fin-ai-${idx}-${Math.random().toString(36).slice(2, 7)}`,
+      keterangan: String(sub.jenis || '').trim() || item.keterangan || '-',
+      kategori: inferFinanceSubItemCategoryLabel(sub, item.keterangan, arr.length === 1),
+      nominal: String(Math.max(0, Math.round(Number(sub.nominal) || 0))),
+    }));
+    const sumAi = entries.reduce((s, e) => s + (Number(e.nominal) || 0), 0);
+    const diff = expectedNominal - sumAi;
+    if (expectedNominal > 0 && diff > 100) {
+      entries.push({
+        key: `fin-ai-diff-${Math.random().toString(36).slice(2, 7)}`,
+        keterangan: `Selisih belum terbaca (${item.keterangan || '-'})`,
+        kategori: 'Lainnya',
+        nominal: String(diff),
+      });
+    }
+    return entries;
+  }
+
+  const l1Match = classifyTextWithRules(item.keterangan || '', FINANCE_LAYER1_RULES);
+  const guessedKat =
+    l1Match.categories.length === 1 ? CATEGORY_MAP[l1Match.categories[0]].label : 'Lainnya';
+  return [
+    {
+      key: `fin-manual-${Date.now()}`,
+      keterangan: item.keterangan || '-',
+      kategori: guessedKat,
+      nominal: String(expectedNominal),
+    },
+  ];
+}
 
 // Helper to parse coordinate string and calculate Haversine distance
 function parseCoords(coordStr: string): { lat: number; lng: number } | null {
@@ -148,6 +260,73 @@ export const ReviewReportModal: React.FC<ReviewReportModalProps> = ({
   const [previewActivityPhoto, setPreviewActivityPhoto] = useState<{ url: string; fileId?: string; title: string } | null>(null);
   const [historyModalItem, setHistoryModalItem] = useState<UsageReportItem | null>(null);
   const [reviewBbmItem, setReviewBbmItem] = useState<UsageReportItem | null>(null);
+
+  // Role FINANCE only: cached KategoriLaporan rows + editor modal state
+  const [financeKategoriRows, setFinanceKategoriRows] = useState<KategoriLaporanRow[]>([]);
+  const [isLoadingFinanceKategori, setIsLoadingFinanceKategori] = useState(false);
+  const [editingFinanceKategoriGroup, setEditingFinanceKategoriGroup] = useState<KategoriEditGroupState | null>(null);
+  const [financeKategoriNotice, setFinanceKategoriNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (role !== Role.FINANCE) return;
+    let active = true;
+    setIsLoadingFinanceKategori(true);
+    fetchKategoriLaporanRows(SPREADSHEET_ID)
+      .then((rows) => {
+        if (active) setFinanceKategoriRows(rows);
+      })
+      .catch((err) => {
+        console.warn('[ReviewReportModal] Failed to load KategoriLaporan for Finance:', err);
+      })
+      .finally(() => {
+        if (active) setIsLoadingFinanceKategori(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [role, request.id]);
+
+  const financeKategoriRowsByItemId = useMemo(() => {
+    const map = new Map<string, KategoriLaporanRow[]>();
+    if (role !== Role.FINANCE) return map;
+    for (const row of financeKategoriRows) {
+      const key = String(row.itemId || '').trim().toUpperCase();
+      if (!key) continue;
+      const list = map.get(key);
+      if (list) list.push(row);
+      else map.set(key, [row]);
+    }
+    return map;
+  }, [role, financeKategoriRows]);
+
+  const openFinanceKategoriEditor = (item: UsageReportItem, recordedRows: KategoriLaporanRow[]) => {
+    const expectedNominal = Math.max(0, Math.round(Number(item.nominal) || 0));
+    if (recordedRows.length > 0) {
+      setEditingFinanceKategoriGroup({
+        itemId: item.id,
+        requestUid: item.requestId,
+        tanggal: item.tanggalPenggunaan || recordedRows[0]?.tanggal || '',
+        expectedNominal,
+        originalKeterangan: item.keterangan || '',
+        entries: recordedRows.map((r, idx) => ({
+          key: `${r.kategoriId || idx}-${Math.random().toString(36).slice(2, 7)}`,
+          keterangan: r.keterangan || '',
+          kategori: r.kategori || STANDARD_EXPENSE_CATEGORIES[0].label,
+          nominal: String(Math.max(0, Math.round(Number(r.nominal) || 0))),
+        })),
+      });
+      return;
+    }
+
+    setEditingFinanceKategoriGroup({
+      itemId: item.id,
+      requestUid: item.requestId,
+      tanggal: item.tanggalPenggunaan || '',
+      expectedNominal,
+      originalKeterangan: item.keterangan || '',
+      entries: buildFinanceKategoriDraftEntries(item),
+    });
+  };
 
   useEffect(() => {
     if (viewingActivityItem) {
@@ -327,6 +506,23 @@ export const ReviewReportModal: React.FC<ReviewReportModalProps> = ({
         <p><strong>Dana Ditransfer:</strong> <span className="text-blue-600 font-bold">{formatIDR(request.adminActionAmount)}</span> | <strong>Total Laporan:</strong> <span className="text-slate-800 font-bold">{formatIDR(totalReported)}</span></p>
       </div>
 
+      {role === Role.FINANCE && financeKategoriNotice && (
+        <div className="bg-emerald-50 border border-emerald-200 text-emerald-800 rounded-xl p-2.5 text-xs flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+            <span>{financeKategoriNotice}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setFinanceKategoriNotice(null)}
+            className="text-emerald-700 hover:text-emerald-900 p-0.5 rounded cursor-pointer shrink-0"
+            aria-label="Tutup notifikasi"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
       {error && (
         <div className="bg-red-50 border border-red-100 text-red-600 rounded-xl p-3 text-xs flex items-start gap-2">
           <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
@@ -335,7 +531,7 @@ export const ReviewReportModal: React.FC<ReviewReportModalProps> = ({
       )}
 
       {/* Item List with Review Actions */}
-      <div className="space-y-4 max-h-[300px] overflow-y-auto pr-1">
+      <div className="space-y-4 max-h-[340px] sm:max-h-[420px] overflow-y-auto pr-1">
         {currentItems.map((item, idx) => {
           const decision = decisions[item.id] || { status: ItemStatus.PENDING, comment: '' };
 
@@ -458,6 +654,104 @@ export const ReviewReportModal: React.FC<ReviewReportModalProps> = ({
                   {item.managerComment && <p className="italic text-slate-400 mt-0.5">"{item.managerComment}"</p>}
                 </div>
               )}
+
+              {/* Role FINANCE: KategoriLaporan Badge & Adjustment Trigger */}
+              {role === Role.FINANCE && !(item as any).isOfflineDraft && (() => {
+                const recordedKategoriRows =
+                  financeKategoriRowsByItemId.get(item.id.trim().toUpperCase()) || [];
+                return (
+                  <div className="rounded-xl border border-slate-200/80 bg-slate-50/70 px-3 py-2 space-y-1.5">
+                    <div className="flex flex-wrap items-center justify-between gap-1.5">
+                      <span className="text-[10px] font-bold text-slate-600 uppercase tracking-wide flex items-center gap-1">
+                        <Tags className="w-3 h-3 text-indigo-600 shrink-0" />
+                        <span>Kategori Laporan</span>
+                      </span>
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        {isLoadingFinanceKategori && recordedKategoriRows.length === 0 ? (
+                          <span className="text-[10px] text-slate-400">Memuat kategori...</span>
+                        ) : recordedKategoriRows.length > 0 ? (
+                          <>
+                            {Array.from(
+                              new Set<string>(
+                                recordedKategoriRows.map((r) => String(r.sumber || ''))
+                              )
+                            ).map((sumber) => (
+                              <span
+                                key={sumber}
+                                className={`text-[9px] font-bold px-1.5 py-0.5 rounded border ${
+                                  FINANCE_KATEGORI_SUMBER_BADGE[sumber] ||
+                                  'bg-slate-100 text-slate-700 border-slate-200'
+                                }`}
+                              >
+                                {FINANCE_KATEGORI_SUMBER_LABEL[sumber] || sumber}
+                              </span>
+                            ))}
+                            {Array.from(
+                              new Set<string>(
+                                recordedKategoriRows.map((r) => String(r.status || ''))
+                              )
+                            ).map((st) => (
+                              <span
+                                key={st}
+                                className={`text-[9px] font-bold px-1.5 py-0.5 rounded border ${
+                                  FINANCE_KATEGORI_STATUS_BADGE[st] ||
+                                  'bg-slate-100 text-slate-700 border-slate-200'
+                                }`}
+                              >
+                                {st}
+                              </span>
+                            ))}
+                          </>
+                        ) : (
+                          <span className="text-[10px] font-medium text-slate-400">
+                            Belum dicatat di sheet KategoriLaporan
+                          </span>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => openFinanceKategoriEditor(item, recordedKategoriRows)}
+                          className="px-2.5 py-1 rounded-lg bg-teal-50 hover:bg-teal-100 border border-teal-200 text-teal-800 font-bold text-[10px] inline-flex items-center gap-1 cursor-pointer transition-colors"
+                          title={
+                            recordedKategoriRows.length > 0
+                              ? 'Sesuaikan atau pecah kategori di sheet KategoriLaporan'
+                              : 'Catat dan sesuaikan kategori item ini ke sheet KategoriLaporan'
+                          }
+                        >
+                          <Edit3 className="w-3 h-3 shrink-0" />
+                          <span>
+                            {recordedKategoriRows.length > 0
+                              ? 'Sesuaikan Kategori'
+                              : 'Catat Kategori'}
+                          </span>
+                        </button>
+                      </div>
+                    </div>
+
+                    {recordedKategoriRows.length > 0 && (
+                      <div className="flex flex-wrap gap-1.5">
+                        {recordedKategoriRows.map((kr) => (
+                          <div
+                            key={kr.kategoriId}
+                            className="inline-flex items-center gap-1.5 text-[11px] bg-white border border-slate-200 rounded-lg px-2 py-1 max-w-full"
+                            title={kr.keterangan}
+                          >
+                            <span className="font-bold text-indigo-800 shrink-0">
+                              {kr.kategori}
+                            </span>
+                            <span className="text-slate-400">·</span>
+                            <span className="text-slate-600 max-w-[160px] truncate">
+                              {kr.keterangan}
+                            </span>
+                            <span className="font-bold text-slate-900 tabular-nums shrink-0">
+                              {formatIDR(kr.nominal)}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
 
               {/* Buttons as a single bar under the status bar for both ADMIN and MANAGER */}
               <div className="flex gap-2 flex-wrap">
@@ -1259,6 +1553,26 @@ export const ReviewReportModal: React.FC<ReviewReportModalProps> = ({
           allRequests={requests}
           activities={activities}
           profiles={profiles}
+        />
+      )}
+
+      {/* Role FINANCE: KategoriLaporan Manual Edit / Split Modal */}
+      {role === Role.FINANCE && (
+        <KategoriLaporanEditModal
+          editingGroup={editingFinanceKategoriGroup}
+          spreadsheetId={SPREADSHEET_ID}
+          formatIDR={formatIDR}
+          onClose={() => setEditingFinanceKategoriGroup(null)}
+          onSaved={(savedItemId, updatedRows) => {
+            const savedUpper = savedItemId.trim().toUpperCase();
+            setFinanceKategoriRows((prev) => [
+              ...prev.filter((r) => String(r.itemId || '').trim().toUpperCase() !== savedUpper),
+              ...updatedRows,
+            ]);
+            setFinanceKategoriNotice(
+              `Kategori Laporan untuk item ${savedItemId} berhasil disimpan (${updatedRows.length} baris).`
+            );
+          }}
         />
       )}
       </div>

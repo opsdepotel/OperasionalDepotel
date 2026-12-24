@@ -39,9 +39,6 @@ import {
 const AdminDatabaseToolsCard = lazy(() =>
   import('../AdminDatabaseToolsCard').then(m => ({ default: m.AdminDatabaseToolsCard }))
 );
-const AdminPhotoMigrationCard = lazy(() =>
-  import('../AdminPhotoMigrationCard').then(m => ({ default: m.AdminPhotoMigrationCard }))
-);
 const AdminOnlineUsersCard = lazy(() =>
   import('../AdminOnlineUsersCard').then(m => ({ default: m.AdminOnlineUsersCard }))
 );
@@ -555,11 +552,6 @@ export const AdminDashboardCards: React.FC<AdminDashboardCardsProps> = ({
           adminEmail={email}
           onConfigUpdated={onConfigUpdated}
         />
-      </Suspense>
-
-      {/* Administrator Kartu Migrasi Kepemilikan Foto Google Drive */}
-      <Suspense fallback={null}>
-        <AdminPhotoMigrationCard token={token} adminEmail={email} />
       </Suspense>
 
       {/* Administrator Kartu Manual Activity Report (Input Kegiatan Susulan) */}

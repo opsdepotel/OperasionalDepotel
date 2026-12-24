@@ -58,7 +58,17 @@ kategoriLaporanRouter.get(
   async (req, res) => {
     try {
       const spreadsheetId = resolveSafeSpreadsheetId(req.query.spreadsheetId);
-      const rows = await listKategoriLaporanRows(spreadsheetId);
+      const forceRefresh =
+        String(req.query.forceRefresh || '').trim().toLowerCase() === 'true' ||
+        req.headers['cache-control'] === 'no-cache';
+      const filterRequestUid =
+        typeof req.query.requestUid === 'string' ? req.query.requestUid.trim().toUpperCase() : '';
+
+      const allRows = await listKategoriLaporanRows(spreadsheetId, { forceRefresh });
+      const rows = filterRequestUid
+        ? allRows.filter((r) => String(r.requestUid || '').trim().toUpperCase() === filterRequestUid)
+        : allRows;
+
       res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
       return res.json({
         success: true,

@@ -277,10 +277,12 @@ export const AdminNonBbmVerificationModal: React.FC<AdminNonBbmVerificationModal
     [spreadsheetId]
   );
 
-  const loadKategoriRows = useCallback(async () => {
+  const loadKategoriRows = useCallback(async (forceRefresh = false) => {
     setIsLoadingKategori(true);
     try {
-      const fetched = await fetchKategoriLaporanRows(spreadsheetId || SPREADSHEET_ID);
+      const fetched = await fetchKategoriLaporanRows(spreadsheetId || SPREADSHEET_ID, {
+        forceRefresh,
+      });
       setKategoriRows(fetched);
       setHasLoadedKategori(true);
     } catch (err) {
@@ -293,7 +295,7 @@ export const AdminNonBbmVerificationModal: React.FC<AdminNonBbmVerificationModal
   useEffect(() => {
     if (isOpen) {
       void loadServerItems(false);
-      void loadKategoriRows();
+      void loadKategoriRows(false);
     }
   }, [isOpen, loadServerItems, loadKategoriRows]);
 
@@ -624,7 +626,7 @@ export const AdminNonBbmVerificationModal: React.FC<AdminNonBbmVerificationModal
           await new Promise((r) => setTimeout(r, 900));
         }
       }
-      await loadKategoriRows();
+      await loadKategoriRows(true);
       setToastMsg({
         type: 'success',
         text: `Selesai mengecek ${successCount} nota Non-BBM secara bertahap.`,
@@ -663,7 +665,7 @@ export const AdminNonBbmVerificationModal: React.FC<AdminNonBbmVerificationModal
               type="button"
               onClick={() => {
                 void loadServerItems(true);
-                void loadKategoriRows();
+                void loadKategoriRows(true);
               }}
               disabled={isLoadingServer || isLoadingKategori}
               className="p-2 rounded-xl bg-white/10 hover:bg-white/20 text-white transition-colors cursor-pointer disabled:opacity-50"

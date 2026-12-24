@@ -94,11 +94,11 @@ export const AdminKategoriLaporanModal: React.FC<AdminKategoriLaporanModalProps>
 
   useBackHandler(isOpen && !editingGroup, onClose, 'admin-kategori-laporan-modal');
 
-  const loadRows = useCallback(async () => {
+  const loadRows = useCallback(async (forceRefresh = false) => {
     setIsLoading(true);
     setLoadError(null);
     try {
-      const data = await fetchKategoriLaporanRows(spreadsheetId || undefined);
+      const data = await fetchKategoriLaporanRows(spreadsheetId || undefined, { forceRefresh });
       setRows(data);
     } catch (err: any) {
       setLoadError(err?.message || 'Gagal memuat sheet KategoriLaporan.');
@@ -109,7 +109,7 @@ export const AdminKategoriLaporanModal: React.FC<AdminKategoriLaporanModalProps>
 
   useEffect(() => {
     if (isOpen) {
-      void loadRows();
+      void loadRows(false);
     }
   }, [isOpen, loadRows]);
 
@@ -287,7 +287,7 @@ export const AdminKategoriLaporanModal: React.FC<AdminKategoriLaporanModalProps>
           <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
-              onClick={() => void loadRows()}
+              onClick={() => void loadRows(true)}
               disabled={isLoading}
               className="px-3 py-1.5 rounded-xl bg-white/10 hover:bg-white/20 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
               title="Muat ulang dari Google Sheets"

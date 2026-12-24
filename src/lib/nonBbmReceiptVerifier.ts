@@ -1,4 +1,5 @@
 import { apiFetch } from './apiClient';
+import { getCachedLaporanRowNumberClient } from './googleApi';
 import {
   ExtractedNonBbmReceiptData,
   NonBbmVerificationEvaluation,
@@ -19,6 +20,7 @@ export interface VerifyNonBbmReceiptClientRequest {
   spreadsheetId?: string;
   persistToSheet?: boolean;
   syncKategoriLaporan?: boolean | 'IF_TRACKED';
+  rowNumberHint?: number;
 }
 
 export interface VerifyNonBbmReceiptClientResult {
@@ -158,6 +160,13 @@ export async function verifyNonBbmReceiptOnServer(
     const timer = setTimeout(() => controller.abort(), timeoutMs);
 
     try {
+      const resolvedRowHint =
+        typeof params.rowNumberHint === 'number' &&
+        Number.isFinite(params.rowNumberHint) &&
+        params.rowNumberHint >= 2
+          ? Math.floor(params.rowNumberHint)
+          : getCachedLaporanRowNumberClient(params.spreadsheetId, params.itemId);
+
       const serializedBody = JSON.stringify({
         imageBase64,
         imageUrl: params.imageUrl,
@@ -171,6 +180,7 @@ export async function verifyNonBbmReceiptOnServer(
         spreadsheetId: params.spreadsheetId,
         persistToSheet: params.persistToSheet,
         syncKategoriLaporan: params.syncKategoriLaporan,
+        ...(resolvedRowHint ? { rowNumberHint: resolvedRowHint } : {}),
       });
 
       const useKeepalive = Boolean(options?.keepalive && serializedBody.length < 58000);

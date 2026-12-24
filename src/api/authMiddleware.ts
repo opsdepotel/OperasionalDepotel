@@ -150,10 +150,36 @@ export function invalidateServerRoleCache(email?: string) {
 function parseRoleValue(rawRole: string): Role {
   const upper = String(rawRole || '').trim().toUpperCase();
   if (upper === 'ADMINISTRATOR' || upper === 'ADMIN') return Role.ADMINISTRATOR;
-  if (upper === 'FINANCE') return Role.FINANCE;
+  if (upper === 'FINANCE' || upper === 'KEUANGAN') return Role.FINANCE;
   if (upper === 'MANAGER') return Role.MANAGER;
   if (upper === 'DIREKTUR' || upper === 'DIRECTOR') return Role.DIREKTUR;
   return Role.USER;
+}
+
+/**
+ * Seeds the server-side role cache directly from an already-fetched Users sheet row matrix,
+ * eliminating duplicate Users!A1:N reads after /api/auth/login or /api/auth/verify-session.
+ */
+export function seedServerRoleCacheFromUsersRows(rows: any[][], cachedAt = Date.now()): void {
+  if (!Array.isArray(rows) || rows.length <= 1) return;
+  const headers = (rows[0] || []).map((h: any) =>
+    String(h || '').trim().toLowerCase().replace(/[^a-z0-9]/g, '')
+  );
+  const emailIdx = headers.findIndex((h: string) => h === 'email');
+  const roleIdx = headers.findIndex((h: string) => h === 'role' || h === 'peran' || h === 'jabatan');
+  const targetEmailCol = emailIdx >= 0 ? emailIdx : 3; // Default column D
+  const targetRoleCol = roleIdx >= 0 ? roleIdx : 4;   // Default column E
+
+  roleCache.clear();
+  for (let i = 1; i < rows.length; i++) {
+    const row = rows[i];
+    if (!Array.isArray(row)) continue;
+    const rowEmail = String(row[targetEmailCol] || '').trim().toLowerCase();
+    if (!rowEmail) continue;
+    const resolvedRole = parseRoleValue(row[targetRoleCol]);
+    roleCache.set(rowEmail, { role: resolvedRole, cachedAt });
+  }
+  roleTableCachedAt = cachedAt;
 }
 
 async function refreshAllRolesFromSheets(): Promise<void> {
@@ -177,23 +203,8 @@ async function refreshAllRolesFromSheets(): Promise<void> {
       if (res.ok) {
         const data = await res.json();
         const rows = (data.values as any[][]) || [];
-        const fetchedAt = Date.now();
         if (rows.length > 1) {
-          const headers = rows[0].map((h: any) => String(h || '').trim().toLowerCase());
-          const emailIdx = headers.findIndex((h: string) => h === 'email');
-          const roleIdx = headers.findIndex((h: string) => h === 'role');
-          const targetEmailCol = emailIdx >= 0 ? emailIdx : 3; // Default column D
-          const targetRoleCol = roleIdx >= 0 ? roleIdx : 4;   // Default column E
-
-          roleCache.clear();
-          for (let i = 1; i < rows.length; i++) {
-            const row = rows[i];
-            const rowEmail = String(row[targetEmailCol] || '').trim().toLowerCase();
-            if (!rowEmail) continue;
-            const resolvedRole = parseRoleValue(row[targetRoleCol]);
-            roleCache.set(rowEmail, { role: resolvedRole, cachedAt: fetchedAt });
-          }
-          roleTableCachedAt = fetchedAt;
+          seedServerRoleCacheFromUsersRows(rows, Date.now());
         }
       }
     } catch (err) {

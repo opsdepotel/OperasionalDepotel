@@ -22,12 +22,10 @@ import {
   Clock,
   ShieldAlert,
   Image as ImageIcon,
-  Link2,
-  UserCheck
+  Link2
 } from 'lucide-react';
 import { AdminBackupCard } from './AdminBackupCard';
-import { AdminTransferOwnershipModal } from './AdminTransferOwnershipModal';
-import { TRANSFER_DEFAULT_FOLDER_ID } from '../lib/driveOwnershipTransfer';
+import { AdminPhotoMigrationCard } from './AdminPhotoMigrationCard';
 import {
   getBackupHistory,
   formatBackupTimestamp,
@@ -63,7 +61,6 @@ export const AdminDatabaseToolsCard: React.FC<AdminDatabaseToolsCardProps> = ({
   const [isBackupModalOpen, setIsBackupModalOpen] = useState(false);
   const [isSwitchModalOpen, setIsSwitchModalOpen] = useState(false);
   const [isStatusInfoModalOpen, setIsStatusInfoModalOpen] = useState(false);
-  const [isTransferModalOpen, setIsTransferModalOpen] = useState(false);
 
   // Server Config State
   const [serverConfig, setServerConfig] = useState<GlobalAppConfigResponse | null>(null);
@@ -248,16 +245,6 @@ export const AdminDatabaseToolsCard: React.FC<AdminDatabaseToolsCardProps> = ({
           >
             <HardDriveDownload className="w-3.5 h-3.5" />
             <span>Backup Database</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setIsTransferModalOpen(true)}
-            className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-full text-xs font-bold transition-all cursor-pointer border border-indigo-300/80 bg-indigo-50 text-indigo-800 hover:bg-indigo-600 hover:text-white hover:border-indigo-600 shadow-2xs"
-            id="badge-tools-db-transfer-ownership"
-          >
-            <UserCheck className="w-3.5 h-3.5" />
-            <span>Transfer Kepemilikan</span>
           </button>
 
           <button
@@ -464,6 +451,13 @@ export const AdminDatabaseToolsCard: React.FC<AdminDatabaseToolsCardProps> = ({
           </div>
         )}
       </div>
+
+      {/* Bagian Audit Data Google Drive (Migrasi Kepemilikan Foto) terintegrasi di dalam Tools Database */}
+      <AdminPhotoMigrationCard
+        token={token}
+        adminEmail={adminEmail}
+        embedded={true}
+      />
 
       {/* Form Modal Backup Database */}
       <AdminBackupCard
@@ -1014,12 +1008,6 @@ export const AdminDatabaseToolsCard: React.FC<AdminDatabaseToolsCardProps> = ({
           </div>,
           document.body
         )}
-
-      <AdminTransferOwnershipModal
-        isOpen={isTransferModalOpen}
-        onClose={() => setIsTransferModalOpen(false)}
-        defaultFolderId={TRANSFER_DEFAULT_FOLDER_ID}
-      />
     </div>
   );
 };

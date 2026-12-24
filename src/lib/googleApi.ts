@@ -3364,6 +3364,19 @@ function getCachedSheetRowIndex(
   return typeof idx === 'number' && idx >= 1 ? idx : -1;
 }
 
+/**
+ * Returns the 1-based Google Sheets row number for an ItemUID from the warm client index cache,
+ * converting GoogleApi's 0-based row index (+1). Returns undefined when not cached.
+ */
+export function getCachedLaporanRowNumberClient(
+  spreadsheetId: string | undefined,
+  itemId: string | undefined
+): number | undefined {
+  if (!spreadsheetId || !itemId) return undefined;
+  const idx0Based = getCachedSheetRowIndex(spreadsheetId, 'Laporan', itemId);
+  return idx0Based >= 1 ? idx0Based + 1 : undefined;
+}
+
 function setCachedSheetRowIndex(
   spreadsheetId: string,
   sheetName: string,

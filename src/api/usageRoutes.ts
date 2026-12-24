@@ -1,4 +1,7 @@
 import express from 'express';
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
 import { getServerAccessToken } from '../lib/serverGoogleAuth.js';
 import { readServerConfig } from './expressApp.js';
 import { requireFirebaseAuth, resolveUserRole } from './authMiddleware.js';
@@ -28,6 +31,42 @@ const laporanHeaderIndicesCache = new Map<
   string,
   { bbmColIdx: number; noTransColIdx: number; cachedAt: number }
 >();
+const LAPORAN_HEADERS_TMP_FILE = path.join(os.tmpdir(), 'dioms_laporan_headers_v1.json');
+
+function loadLaporanHeadersFromTmp(
+  spreadsheetId: string
+): { bbmColIdx: number; noTransColIdx: number; cachedAt: number } | null {
+  try {
+    if (!fs.existsSync(LAPORAN_HEADERS_TMP_FILE)) return null;
+    const raw = fs.readFileSync(LAPORAN_HEADERS_TMP_FILE, 'utf-8');
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return null;
+    const entry = parsed[spreadsheetId];
+    if (
+      entry &&
+      typeof entry.bbmColIdx === 'number' &&
+      typeof entry.noTransColIdx === 'number' &&
+      typeof entry.cachedAt === 'number' &&
+      Date.now() - entry.cachedAt < LAPORAN_HEADER_INDICES_TTL_MS
+    ) {
+      return entry;
+    }
+  } catch {}
+  return null;
+}
+
+function persistLaporanHeadersToTmp(): void {
+  try {
+    const now = Date.now();
+    const out: Record<string, { bbmColIdx: number; noTransColIdx: number; cachedAt: number }> = {};
+    for (const [sid, entry] of laporanHeaderIndicesCache.entries()) {
+      if (now - entry.cachedAt < LAPORAN_HEADER_INDICES_TTL_MS) {
+        out[sid] = entry;
+      }
+    }
+    fs.writeFileSync(LAPORAN_HEADERS_TMP_FILE, JSON.stringify(out), 'utf-8');
+  } catch {}
+}
 
 export function parseRowNumberFromUpdatedRange(updatedRange?: unknown): number {
   if (typeof updatedRange !== 'string' || !updatedRange || updatedRange.length > 200) return -1;
@@ -56,11 +95,18 @@ export function seedLaporanRowAndHeaderCacheFromRows(spreadsheetId: string, rows
 
   if (bbmIdx !== -1 || noTransIdx !== -1) {
     const existingHdr = laporanHeaderIndicesCache.get(spreadsheetId);
+    const nextBbm = bbmIdx !== -1 ? bbmIdx : (existingHdr?.bbmColIdx ?? -1);
+    const nextNoTrans = noTransIdx !== -1 ? noTransIdx : (existingHdr?.noTransColIdx ?? -1);
+    const indicesChanged =
+      !existingHdr || existingHdr.bbmColIdx !== nextBbm || existingHdr.noTransColIdx !== nextNoTrans;
     laporanHeaderIndicesCache.set(spreadsheetId, {
-      bbmColIdx: bbmIdx !== -1 ? bbmIdx : (existingHdr?.bbmColIdx ?? -1),
-      noTransColIdx: noTransIdx !== -1 ? noTransIdx : (existingHdr?.noTransColIdx ?? -1),
+      bbmColIdx: nextBbm,
+      noTransColIdx: nextNoTrans,
       cachedAt: now
     });
+    if (indicesChanged && nextBbm !== -1 && nextNoTrans !== -1) {
+      persistLaporanHeadersToTmp();
+    }
   }
 
   const itemUidIdx =
@@ -151,9 +197,15 @@ export function getCachedLaporanHeaderIndices(
   spreadsheetId: string
 ): { bbmColIdx: number; noTransColIdx: number } | null {
   if (!spreadsheetId) return null;
-  const entry = laporanHeaderIndicesCache.get(spreadsheetId);
+  let entry = laporanHeaderIndicesCache.get(spreadsheetId);
   if (!entry || Date.now() - entry.cachedAt >= LAPORAN_HEADER_INDICES_TTL_MS) {
-    return null;
+    const fromTmp = loadLaporanHeadersFromTmp(spreadsheetId);
+    if (fromTmp) {
+      laporanHeaderIndicesCache.set(spreadsheetId, fromTmp);
+      entry = fromTmp;
+    } else {
+      return null;
+    }
   }
   return { bbmColIdx: entry.bbmColIdx, noTransColIdx: entry.noTransColIdx };
 }
@@ -164,11 +216,17 @@ export function setCachedLaporanHeaderIndices(
   noTransColIdx: number
 ): void {
   if (!spreadsheetId) return;
+  const existing = laporanHeaderIndicesCache.get(spreadsheetId);
+  const changed =
+    !existing || existing.bbmColIdx !== bbmColIdx || existing.noTransColIdx !== noTransColIdx;
   laporanHeaderIndicesCache.set(spreadsheetId, {
     bbmColIdx,
     noTransColIdx,
     cachedAt: Date.now()
   });
+  if (changed && bbmColIdx !== -1 && noTransColIdx !== -1) {
+    persistLaporanHeadersToTmp();
+  }
 }
 
 let usageCacheMutationVersion = 0;
@@ -181,11 +239,28 @@ export function bumpUsageCacheMutationVersion(): void {
   usageCacheMutationVersion++;
 }
 
+export function getFreshUsageCacheItems(
+  spreadsheetId: string,
+  maxAgeMs: number
+): { items: UsageReportItem[]; mutationVersion: number } | null {
+  if (!cache || !spreadsheetId || cache.spreadsheetId !== spreadsheetId) return null;
+  if (Date.now() - cache.timestamp >= maxAgeMs) return null;
+  return {
+    items: cache.all,
+    mutationVersion: usageCacheMutationVersion
+  };
+}
+
 export function invalidateUsageCache(): void {
   usageCacheMutationVersion++;
   cache = null;
   laporanRowNumberCache.clear();
   laporanHeaderIndicesCache.clear();
+  try {
+    if (fs.existsSync(LAPORAN_HEADERS_TMP_FILE)) {
+      fs.unlinkSync(LAPORAN_HEADERS_TMP_FILE);
+    }
+  } catch {}
 }
 
 export function updateUsageCacheItemInPlace(
