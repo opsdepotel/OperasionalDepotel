@@ -198,6 +198,7 @@ async function uploadPhotoToDrive(
     }
 
     let createdFile;
+    let uploadedToParentFolder = Boolean(folderId);
     try {
       const s1 = new stream.PassThrough();
       s1.end(photo.buffer);
@@ -209,6 +210,7 @@ async function uploadPhotoToDrive(
       });
     } catch (parentErr: any) {
       console.warn('[ActivityAPI] Drive upload with folder failed, trying Drive root:', parentErr?.message || parentErr);
+      uploadedToParentFolder = false;
       delete metadata.parents;
       const s2 = new stream.PassThrough();
       s2.end(photo.buffer);
@@ -226,16 +228,19 @@ async function uploadPhotoToDrive(
     }
     const viewUrl = createdFile.data.webViewLink || `https://drive.google.com/file/d/${fileId}/view`;
 
-    // Return permission promise so caller can await it in parallel with Sheets append
-    const permissionPromise = drive.permissions
-      .create({
-        fileId,
-        supportsAllDrives: true,
-        requestBody: { role: 'reader', type: 'anyone' }
-      })
-      .catch((permErr: any) => {
-        console.warn('[ActivityAPI] Could not set public permission on Drive file:', permErr?.message || permErr);
-      });
+    // Active parent folder already grants public reader inheritance (anyone: reader).
+    // Only set per-file permission if upload fell back to Drive root (saves 1 Drive API call per upload).
+    const permissionPromise: Promise<unknown> = uploadedToParentFolder
+      ? Promise.resolve()
+      : drive.permissions
+          .create({
+            fileId,
+            supportsAllDrives: true,
+            requestBody: { role: 'reader', type: 'anyone' }
+          })
+          .catch((permErr: any) => {
+            console.warn('[ActivityAPI] Could not set public permission on Drive file:', permErr?.message || permErr);
+          });
 
     return { fileId, viewUrl, driveClient: drive, permissionPromise };
   };

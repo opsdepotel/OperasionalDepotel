@@ -51,6 +51,9 @@ interface AdminPhotoMigrationCardProps {
   token?: string | null;
   adminEmail?: string;
   embedded?: boolean;
+  isOpen?: boolean;
+  onClose?: () => void;
+  hideCardPreview?: boolean;
 }
 
 const STORAGE_KEY_MIGRATION_PROGRESS = 'op_app_photo_migration_progress_v2';
@@ -58,11 +61,20 @@ const STORAGE_KEY_MIGRATION_PROGRESS = 'op_app_photo_migration_progress_v2';
 export const AdminPhotoMigrationCard: React.FC<AdminPhotoMigrationCardProps> = ({
   token,
   adminEmail = 'tjatur.sadono@gmail.com',
-  embedded = false
+  embedded = false,
+  isOpen,
+  onClose,
+  hideCardPreview = false
 }) => {
-  const [isModalOpen, setIsModalOpen] = useState(false);
-  useBackHandler(isModalOpen, () => {
-    if (!isRunning && !isArchivingOrphans) setIsModalOpen(false);
+  const [internalModalOpen, setInternalModalOpen] = useState(false);
+  const modalOpen = isOpen !== undefined ? isOpen : internalModalOpen;
+  const closeModal = () => {
+    if (onClose) onClose();
+    else setInternalModalOpen(false);
+  };
+
+  useBackHandler(modalOpen, () => {
+    if (!isRunning && !isArchivingOrphans) closeModal();
   }, 'adminPhotoMigrationModal');
 
   // Shared Backup Data Cadangan folder state (1RZHDhcGEdrEu1S1OJh24Za1qkxfU-1kE)
@@ -73,8 +85,10 @@ export const AdminPhotoMigrationCard: React.FC<AdminPhotoMigrationCardProps> = (
   const [scanResult, setScanResult] = useState<MigrationScanResult | null>(null);
   const [scanError, setScanError] = useState<string | null>(null);
 
-  // Resolve shared Backup Data Cadangan folder metadata when token is available
+  // Resolve shared Backup Data Cadangan folder metadata when visible/opened and token is available
   useEffect(() => {
+    if (!modalOpen && hideCardPreview) return;
+    if (depotelArchiveFolder) return;
     if (token && token !== 'mock_demo_token') {
       ensureDepotelArchiveFolder(token)
         .then((folder) => {
@@ -84,7 +98,7 @@ export const AdminPhotoMigrationCard: React.FC<AdminPhotoMigrationCardProps> = (
           console.warn('Could not load backup folder metadata:', err);
         });
     }
-  }, [token]);
+  }, [token, modalOpen, hideCardPreview, depotelArchiveFolder]);
 
   // Migration process state (Active DB files)
   const [isRunning, setIsRunning] = useState(false);
@@ -879,87 +893,89 @@ export const AdminPhotoMigrationCard: React.FC<AdminPhotoMigrationCardProps> = (
 
   return (
     <>
-      {/* Administrator Card on Dashboard (or Embedded Section inside Tools Database) */}
-      <div
-        className={
-          embedded
-            ? 'mt-4 pt-3.5 border-t border-slate-200/80'
-            : ''
-        }
-      >
+      {/* Administrator Card on Dashboard (hidden when triggered directly from Tools Database button) */}
+      {!hideCardPreview && (
         <div
           className={
             embedded
-              ? 'bg-gradient-to-br from-blue-50/60 via-white to-indigo-50/50 rounded-xl border border-blue-200/80 p-3.5 sm:p-4 space-y-3 group'
-              : 'bg-gradient-to-br from-white via-blue-50/40 to-indigo-50/60 rounded-3xl border border-blue-200/80 shadow-md p-5 sm:p-6 space-y-4 hover:shadow-lg transition-all relative overflow-hidden group'
+              ? 'mt-4 pt-3.5 border-t border-slate-200/80'
+              : ''
           }
-          id="admin-photo-migration-card"
         >
-          <div className="flex items-start justify-between gap-4">
-            <div className="flex items-center gap-3">
-              <div
-                className={
-                  embedded
-                    ? 'w-10 h-10 rounded-xl bg-gradient-to-tr from-blue-600 to-indigo-600 text-white flex items-center justify-center shadow-sm shadow-blue-200 group-hover:scale-105 transition-transform shrink-0'
-                    : 'w-12 h-12 rounded-2xl bg-gradient-to-tr from-blue-600 to-indigo-600 text-white flex items-center justify-center shadow-md shadow-blue-200 group-hover:scale-105 transition-transform shrink-0'
-                }
-              >
-                <HardDriveDownload className={embedded ? 'w-5 h-5' : 'w-6 h-6'} />
-              </div>
-              <div>
-                <div className="flex items-center gap-2 flex-wrap">
-                  <h3 className={embedded ? 'font-bold text-slate-900 text-sm' : 'font-bold text-slate-900 text-sm sm:text-base'}>
-                    Audit data Google Drive
-                  </h3>
-                </div>
-                <p className="text-xs text-slate-500 mt-0.5">
-                  Duplikasi foto ke <strong className="text-slate-800">tjatur.sadono@gmail.com</strong> (folder aktif), perbarui database (utama & cadangan), & arsipkan foto lama/yatim ke Backup Data Cadangan.
-                </p>
-              </div>
-            </div>
-          </div>
-
-          {/* Progress teaser if previously scanned or started */}
-          {totalDbFiles > 0 && (
-            <div className="bg-white/90 border border-blue-100 rounded-xl p-3 space-y-2">
-              <div className="flex justify-between items-center gap-2 text-xs flex-wrap">
-                <span className="font-medium text-slate-600 flex items-center gap-1.5">
-                  <FileImage className="w-4 h-4 text-indigo-500 shrink-0" />
-                  <span>Foto Aktif Database: <strong>{processedDbFiles.toLocaleString()}</strong> dari <strong>{totalDbFiles.toLocaleString()}</strong> ({progressPercent}%)</span>
-                </span>
-                <span className="text-[11px] font-bold text-emerald-600">
-                  {migratedCount} selesai dialihkan
-                </span>
-              </div>
-              <div className="w-full h-2 bg-slate-100 rounded-full overflow-hidden">
+          <div
+            className={
+              embedded
+                ? 'bg-gradient-to-br from-blue-50/60 via-white to-indigo-50/50 rounded-xl border border-blue-200/80 p-3.5 sm:p-4 space-y-3 group'
+                : 'bg-gradient-to-br from-white via-blue-50/40 to-indigo-50/60 rounded-3xl border border-blue-200/80 shadow-md p-5 sm:p-6 space-y-4 hover:shadow-lg transition-all relative overflow-hidden group'
+            }
+            id="admin-photo-migration-card"
+          >
+            <div className="flex items-start justify-between gap-4">
+              <div className="flex items-center gap-3">
                 <div
-                  className="h-full bg-gradient-to-r from-blue-500 to-indigo-600 transition-all duration-300 rounded-full"
-                  style={{ width: `${progressPercent}%` }}
-                />
+                  className={
+                    embedded
+                      ? 'w-10 h-10 rounded-xl bg-gradient-to-tr from-blue-600 to-indigo-600 text-white flex items-center justify-center shadow-sm shadow-blue-200 group-hover:scale-105 transition-transform shrink-0'
+                      : 'w-12 h-12 rounded-2xl bg-gradient-to-tr from-blue-600 to-indigo-600 text-white flex items-center justify-center shadow-md shadow-blue-200 group-hover:scale-105 transition-transform shrink-0'
+                  }
+                >
+                  <HardDriveDownload className={embedded ? 'w-5 h-5' : 'w-6 h-6'} />
+                </div>
+                <div>
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <h3 className={embedded ? 'font-bold text-slate-900 text-sm' : 'font-bold text-slate-900 text-sm sm:text-base'}>
+                      Audit data Google Drive
+                    </h3>
+                  </div>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    Duplikasi foto ke <strong className="text-slate-800">tjatur.sadono@gmail.com</strong> (folder aktif), perbarui database (utama & cadangan), & arsipkan foto lama/yatim ke Backup Data Cadangan.
+                  </p>
+                </div>
               </div>
             </div>
-          )}
 
-          <div className="flex items-center justify-between pt-0.5 flex-wrap gap-3">
-            <div className="text-[11px] text-slate-500 flex items-center gap-1.5">
-              <ShieldCheck className="w-4 h-4 text-emerald-600 shrink-0" />
-              <span>Folder aktif tetap digunakan. Foto lama & foto yatim dialihkan ke backup.</span>
+            {/* Progress teaser if previously scanned or started */}
+            {totalDbFiles > 0 && (
+              <div className="bg-white/90 border border-blue-100 rounded-xl p-3 space-y-2">
+                <div className="flex justify-between items-center gap-2 text-xs flex-wrap">
+                  <span className="font-medium text-slate-600 flex items-center gap-1.5">
+                    <FileImage className="w-4 h-4 text-indigo-500 shrink-0" />
+                    <span>Foto Aktif Database: <strong>{processedDbFiles.toLocaleString()}</strong> dari <strong>{totalDbFiles.toLocaleString()}</strong> ({progressPercent}%)</span>
+                  </span>
+                  <span className="text-[11px] font-bold text-emerald-600">
+                    {migratedCount} selesai dialihkan
+                  </span>
+                </div>
+                <div className="w-full h-2 bg-slate-100 rounded-full overflow-hidden">
+                  <div
+                    className="h-full bg-gradient-to-r from-blue-500 to-indigo-600 transition-all duration-300 rounded-full"
+                    style={{ width: `${progressPercent}%` }}
+                  />
+                </div>
+              </div>
+            )}
+
+            <div className="flex items-center justify-between pt-0.5 flex-wrap gap-3">
+              <div className="text-[11px] text-slate-500 flex items-center gap-1.5">
+                <ShieldCheck className="w-4 h-4 text-emerald-600 shrink-0" />
+                <span>Folder aktif tetap digunakan. Foto lama & foto yatim dialihkan ke backup.</span>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => setInternalModalOpen(true)}
+                className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold transition-all shadow-md shadow-indigo-100 flex items-center gap-2 cursor-pointer active:scale-95 ml-auto"
+              >
+                <span>Migrasi Foto</span>
+                <ArrowRight className="w-4 h-4" />
+              </button>
             </div>
-
-            <button
-              type="button"
-              onClick={() => setIsModalOpen(true)}
-              className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold transition-all shadow-md shadow-indigo-100 flex items-center gap-2 cursor-pointer active:scale-95 ml-auto"
-            >
-              <span>Buka Panel Migrasi Foto</span>
-              <ArrowRight className="w-4 h-4" />
-            </button>
           </div>
         </div>
-      </div>
+      )}
 
       {/* Modal Dialog */}
-      {isModalOpen && createPortal(
+      {modalOpen && createPortal(
         <div className="fixed inset-0 z-[100000] bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4 animate-fade-in overflow-y-auto">
           <div className="bg-white rounded-3xl border border-slate-200 shadow-2xl p-5 sm:p-6 max-w-2xl w-full my-auto space-y-5 animate-in zoom-in-95 duration-150 relative max-h-[92vh] flex flex-col">
             
@@ -981,7 +997,7 @@ export const AdminPhotoMigrationCard: React.FC<AdminPhotoMigrationCardProps> = (
               <button
                 type="button"
                 disabled={isRunning || isArchivingOrphans}
-                onClick={() => setIsModalOpen(false)}
+                onClick={closeModal}
                 className="p-1.5 text-slate-400 hover:text-slate-600 hover:bg-slate-100 rounded-lg transition-all cursor-pointer disabled:opacity-40"
               >
                 <X className="w-5 h-5" />
@@ -1529,7 +1545,7 @@ export const AdminPhotoMigrationCard: React.FC<AdminPhotoMigrationCardProps> = (
               <button
                 type="button"
                 disabled={isRunning || isArchivingOrphans}
-                onClick={() => setIsModalOpen(false)}
+                onClick={closeModal}
                 className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-bold transition-all cursor-pointer disabled:opacity-50"
               >
                 Tutup

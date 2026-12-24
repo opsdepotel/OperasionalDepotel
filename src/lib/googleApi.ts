@@ -1638,21 +1638,24 @@ export async function uploadReceiptFile(
       const uploadData = await uploadRes.json();
       const fileId = uploadData.id;
 
-      // Set reader permissions so anyone can view (Manager and Admin can review)
-      try {
-        await fetch(`https://www.googleapis.com/drive/v3/files/${fileId}/permissions?supportsAllDrives=true`, {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${token}`,
-            'Content-Type': 'application/json'
-          },
-          body: JSON.stringify({
-            role: 'reader',
-            type: 'anyone'
-          })
-        });
-      } catch (permErr) {
-        console.warn('Could not set public permission on Drive file:', permErr);
+      // Active Drive folder already grants public reader inheritance (anyone: reader).
+      // Only set per-file permission if uploaded without a parent folder (saves 1 Drive API call per upload).
+      if (fileId && !targetFolderId) {
+        try {
+          await fetch(`https://www.googleapis.com/drive/v3/files/${fileId}/permissions?supportsAllDrives=true`, {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${token}`,
+              'Content-Type': 'application/json'
+            },
+            body: JSON.stringify({
+              role: 'reader',
+              type: 'anyone'
+            })
+          });
+        } catch (permErr) {
+          console.warn('Could not set public permission on Drive file:', permErr);
+        }
       }
 
       // Reuse webViewLink already returned by upload response (saves 1 Drive API call per upload)

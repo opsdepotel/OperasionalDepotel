@@ -22,8 +22,10 @@ import {
   Clock,
   ShieldAlert,
   Image as ImageIcon,
-  Link2
+  Link2,
+  Eye
 } from 'lucide-react';
+import { useBackHandler } from '../hooks/useBackHandler';
 import { AdminBackupCard } from './AdminBackupCard';
 import { AdminPhotoMigrationCard } from './AdminPhotoMigrationCard';
 import {
@@ -60,7 +62,15 @@ export const AdminDatabaseToolsCard: React.FC<AdminDatabaseToolsCardProps> = ({
   // Modal States
   const [isBackupModalOpen, setIsBackupModalOpen] = useState(false);
   const [isSwitchModalOpen, setIsSwitchModalOpen] = useState(false);
+  const [isPhotoMigrationModalOpen, setIsPhotoMigrationModalOpen] = useState(false);
   const [isStatusInfoModalOpen, setIsStatusInfoModalOpen] = useState(false);
+  const [isLastBackupDetailModalOpen, setIsLastBackupDetailModalOpen] = useState(false);
+
+  useBackHandler(
+    isLastBackupDetailModalOpen,
+    () => setIsLastBackupDetailModalOpen(false),
+    'admin-last-backup-detail-modal'
+  );
 
   // Server Config State
   const [serverConfig, setServerConfig] = useState<GlobalAppConfigResponse | null>(null);
@@ -259,6 +269,16 @@ export const AdminDatabaseToolsCard: React.FC<AdminDatabaseToolsCardProps> = ({
 
           <button
             type="button"
+            onClick={() => setIsPhotoMigrationModalOpen(true)}
+            className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-full text-xs font-bold transition-all cursor-pointer border border-indigo-300/80 bg-indigo-50 text-indigo-800 hover:bg-indigo-600 hover:text-white hover:border-indigo-600 shadow-2xs"
+            id="badge-tools-db-photo-migration"
+          >
+            <ImageIcon className="w-3.5 h-3.5" />
+            <span>Migrasi Foto</span>
+          </button>
+
+          <button
+            type="button"
             onClick={() => setIsStatusInfoModalOpen(true)}
             className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-full text-xs font-bold transition-all cursor-pointer border border-blue-300/80 bg-blue-50 text-blue-800 hover:bg-blue-600 hover:text-white hover:border-blue-600 shadow-2xs"
             id="badge-tools-db-status-ref"
@@ -269,23 +289,22 @@ export const AdminDatabaseToolsCard: React.FC<AdminDatabaseToolsCardProps> = ({
         </div>
       </div>
 
-      {/* Ringkasan Hasil Backup Terakhir (Otomatis Semalam / Manual) langsung di Dashboard */}
+      {/* Ringkasan Ringkas Hasil Backup Terakhir (hanya tanggal & waktu + tombol Lihat Detail) */}
       <div className="mt-4 pt-3.5 border-t border-slate-200/80" id="admin-dashboard-last-backup-summary">
         {isLoadingMirrorStatus && !mirrorStatus ? (
           <div className="flex items-center gap-2 text-xs text-slate-500 py-1.5">
             <Loader2 className="w-3.5 h-3.5 animate-spin text-emerald-600" />
-            <span>Memuat hasil backup terakhir dari server...</span>
+            <span>Memuat tanggal backup terakhir...</span>
           </div>
         ) : mirrorStatus?.lastBackup ? (
           (() => {
             const lb = mirrorStatus.lastBackup;
             const isBlocked = lb.status === 'SAFETY_BLOCKED';
             const isPartial = lb.status === 'PARTIAL' || lb.remainingPhotos > 0 || lb.failedPhotos > 0;
-            const totalInDrive = lb.alreadyPresentPhotos + lb.copiedPhotos;
 
             return (
               <div
-                className={`p-3.5 rounded-xl border transition-all space-y-2.5 ${
+                className={`px-3.5 py-2.5 rounded-xl border transition-all flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 ${
                   isBlocked
                     ? 'bg-rose-50/70 border-rose-200'
                     : isPartial
@@ -293,141 +312,43 @@ export const AdminDatabaseToolsCard: React.FC<AdminDatabaseToolsCardProps> = ({
                       : 'bg-emerald-50/50 border-emerald-200/80'
                 }`}
               >
-                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                  <div className="flex items-center gap-2 flex-wrap">
-                    {isBlocked ? (
-                      <ShieldAlert className="w-4 h-4 text-rose-600 shrink-0" />
-                    ) : isPartial ? (
-                      <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
-                    ) : (
-                      <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
-                    )}
-                    <span className="text-xs font-bold text-slate-800">
-                      Hasil Backup Terakhir
-                    </span>
-                    <span
-                      className={`text-[10px] font-bold px-2 py-0.5 rounded-md border uppercase ${
-                        isBlocked
-                          ? 'bg-rose-100 text-rose-800 border-rose-300'
-                          : isPartial
-                            ? 'bg-amber-100 text-amber-800 border-amber-300'
-                            : 'bg-emerald-100 text-emerald-800 border-emerald-300'
-                      }`}
-                    >
-                      {isBlocked ? 'Safety Guard Aktif' : isPartial ? 'Sebagian / Ada Sisa' : 'Berhasil'}
-                    </span>
-                    <span
-                      className={`text-[10px] font-bold px-2 py-0.5 rounded-md border inline-flex items-center gap-1 ${
-                        lb.mode === 'SCHEDULED'
-                          ? 'bg-indigo-50 text-indigo-700 border-indigo-200'
-                          : 'bg-slate-100 text-slate-700 border-slate-200'
-                      }`}
-                    >
-                      <Clock className="w-3 h-3" />
-                      {lb.mode === 'SCHEDULED' ? 'Otomatis 00:00 WIB' : 'Manual'}
-                    </span>
-                  </div>
-
-                  <div className="flex items-center gap-2 flex-wrap">
-                    <span className="text-[11px] font-semibold text-slate-600">
-                      {formatBackupTimestamp(lb.timestamp)}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => void loadMirrorStatus(true)}
-                      disabled={isLoadingMirrorStatus}
-                      className="p-1.5 rounded-lg bg-white hover:bg-slate-100 border border-slate-200 text-slate-600 transition-colors cursor-pointer disabled:opacity-50"
-                      title="Segarkan hasil backup terakhir"
-                    >
-                      <RefreshCw className={`w-3.5 h-3.5 ${isLoadingMirrorStatus ? 'animate-spin' : ''}`} />
-                    </button>
-                    {mirrorStatus.mirrorSheet?.webViewLink && (
-                      <a
-                        href={mirrorStatus.mirrorSheet.webViewLink}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="px-2.5 py-1 rounded-lg bg-white hover:bg-emerald-600 hover:text-white border border-emerald-200 text-emerald-800 text-[11px] font-bold inline-flex items-center gap-1 transition-colors"
-                      >
-                        <FileSpreadsheet className="w-3 h-3" />
-                        <span>Buka Sheet Backup</span>
-                        <ExternalLink className="w-3 h-3" />
-                      </a>
-                    )}
-                  </div>
+                <div className="flex items-center gap-2 flex-wrap min-w-0">
+                  {isBlocked ? (
+                    <ShieldAlert className="w-4 h-4 text-rose-600 shrink-0" />
+                  ) : isPartial ? (
+                    <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+                  ) : (
+                    <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                  )}
+                  <span className="text-xs font-bold text-slate-800">
+                    Hasil Backup Terakhir:
+                  </span>
+                  <span className="text-xs font-semibold text-slate-700 inline-flex items-center gap-1">
+                    <Clock className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                    <span>{formatBackupTimestamp(lb.timestamp)}</span>
+                  </span>
                 </div>
 
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
-                  <div className="bg-white/90 px-2.5 py-2 rounded-lg border border-slate-200/70">
-                    <span className="text-[10px] font-bold text-slate-400 uppercase block">Sheet Mirror</span>
-                    <span className="font-bold text-slate-800 block mt-0.5">
-                      {lb.syncedTabs} tab disinkronkan
-                    </span>
-                    <span
-                      className="text-[10px] text-slate-500 truncate block"
-                      title={mirrorStatus.mirrorSheet?.name || '[BACKUP]'}
-                    >
-                      {mirrorStatus.mirrorSheet?.name || '1-on-1 Mirror'}
-                    </span>
-                  </div>
-
-                  <div className="bg-white/90 px-2.5 py-2 rounded-lg border border-slate-200/70">
-                    <span className="text-[10px] font-bold text-slate-400 uppercase flex items-center gap-1">
-                      <ImageIcon className="w-3 h-3 text-teal-600" />
-                      Foto Disalin
-                    </span>
-                    <span className="font-bold text-emerald-700 block mt-0.5">
-                      +{lb.copiedPhotos} foto baru
-                    </span>
-                    <span className="text-[10px] text-slate-500 block">
-                      Total {totalInDrive} foto di cadangan
-                    </span>
-                  </div>
-
-                  <div className="bg-white/90 px-2.5 py-2 rounded-lg border border-slate-200/70">
-                    <span className="text-[10px] font-bold text-slate-400 uppercase flex items-center gap-1">
-                      <Link2 className="w-3 h-3 text-indigo-600" />
-                      Link Foto Sheet
-                    </span>
-                    <span className="font-bold text-slate-800 block mt-0.5">
-                      {lb.replacedLinks} tautan
-                    </span>
-                    <span className="text-[10px] text-slate-500 block">
-                      Terhubung ke Drive Backup
-                    </span>
-                  </div>
-
-                  <div className="bg-white/90 px-2.5 py-2 rounded-lg border border-slate-200/70">
-                    <span className="text-[10px] font-bold text-slate-400 uppercase block">Kelengkapan</span>
-                    {isBlocked ? (
-                      <>
-                        <span className="font-bold text-rose-700 block mt-0.5">Penimpaan Ditahan</span>
-                        <span className="text-[10px] text-rose-600 block">Backup lama tetap aman</span>
-                      </>
-                    ) : lb.remainingPhotos > 0 || lb.failedPhotos > 0 ? (
-                      <>
-                        <span className="font-bold text-amber-700 block mt-0.5">
-                          {lb.remainingPhotos > 0 ? `Sisa ${lb.remainingPhotos} foto` : `${lb.failedPhotos} gagal`}
-                        </span>
-                        <span className="text-[10px] text-amber-700 block">
-                          {lb.failedPhotos > 0 && lb.remainingPhotos > 0
-                            ? `${lb.failedPhotos} gagal salin`
-                            : 'Akan dilanjutkan otomatis'}
-                        </span>
-                      </>
-                    ) : (
-                      <>
-                        <span className="font-bold text-emerald-700 block mt-0.5">Lengkap 100%</span>
-                        <span className="text-[10px] text-slate-500 block">0 tersisa • 0 gagal</span>
-                      </>
-                    )}
-                  </div>
+                <div className="flex items-center gap-1.5 shrink-0 self-end sm:self-auto">
+                  <button
+                    type="button"
+                    onClick={() => void loadMirrorStatus(true)}
+                    disabled={isLoadingMirrorStatus}
+                    className="p-1.5 rounded-lg bg-white hover:bg-slate-100 border border-slate-200 text-slate-600 transition-colors cursor-pointer disabled:opacity-50"
+                    title="Segarkan hasil backup terakhir"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${isLoadingMirrorStatus ? 'animate-spin' : ''}`} />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setIsLastBackupDetailModalOpen(true)}
+                    id="btn-last-backup-detail"
+                    className="px-3 py-1.5 rounded-lg bg-white hover:bg-emerald-600 hover:text-white border border-emerald-200/90 text-emerald-800 text-[11px] font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer shadow-2xs"
+                  >
+                    <Eye className="w-3.5 h-3.5" />
+                    <span>Lihat Detail</span>
+                  </button>
                 </div>
-
-                {isBlocked && lb.safetySummary && (
-                  <p className="text-[11px] text-rose-800 bg-rose-100/70 border border-rose-200 rounded-lg px-2.5 py-1.5 leading-relaxed">
-                    <strong>Catatan Safety Guard:</strong> {lb.safetySummary}
-                  </p>
-                )}
               </div>
             );
           })()
@@ -436,7 +357,7 @@ export const AdminDatabaseToolsCard: React.FC<AdminDatabaseToolsCardProps> = ({
             <div className="flex items-center gap-2">
               <Clock className="w-4 h-4 text-slate-400 shrink-0" />
               <span>
-                Belum ada catatan hasil backup 1-on-1 Mirror dari server. Klik <strong>Backup Database</strong> untuk menjalankan backup pertama atau cek jadwal otomatis 00:00 WIB.
+                Belum ada catatan hasil backup terakhir dari server.
               </span>
             </div>
             <button
@@ -452,11 +373,13 @@ export const AdminDatabaseToolsCard: React.FC<AdminDatabaseToolsCardProps> = ({
         )}
       </div>
 
-      {/* Bagian Audit Data Google Drive (Migrasi Kepemilikan Foto) terintegrasi di dalam Tools Database */}
+      {/* Modal Panel Migrasi Foto (dipicu dari tombol Migrasi Foto di bawah Switch Database) */}
       <AdminPhotoMigrationCard
         token={token}
         adminEmail={adminEmail}
-        embedded={true}
+        isOpen={isPhotoMigrationModalOpen}
+        onClose={() => setIsPhotoMigrationModalOpen(false)}
+        hideCardPreview={true}
       />
 
       {/* Form Modal Backup Database */}
@@ -1006,6 +929,215 @@ export const AdminDatabaseToolsCard: React.FC<AdminDatabaseToolsCardProps> = ({
               </div>
             </div>
           </div>,
+          document.body
+        )}
+
+      {/* Modal Detail Hasil Backup Terakhir */}
+      {isLastBackupDetailModalOpen &&
+        mirrorStatus?.lastBackup &&
+        createPortal(
+          (() => {
+            const lb = mirrorStatus.lastBackup;
+            const isBlocked = lb.status === 'SAFETY_BLOCKED';
+            const isPartial = lb.status === 'PARTIAL' || lb.remainingPhotos > 0 || lb.failedPhotos > 0;
+            const totalInDrive = lb.alreadyPresentPhotos + lb.copiedPhotos;
+
+            return (
+              <div
+                className="fixed inset-0 z-[100000] bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4 animate-fade-in overflow-y-auto"
+                onClick={(e) => {
+                  if (e.target === e.currentTarget) setIsLastBackupDetailModalOpen(false);
+                }}
+              >
+                <div className="bg-white rounded-3xl border border-slate-200 shadow-2xl w-full max-w-xl my-auto overflow-hidden animate-in zoom-in-95 duration-150">
+                  {/* Header */}
+                  <div
+                    className={`p-4 sm:p-5 border-b flex items-center justify-between gap-3 ${
+                      isBlocked
+                        ? 'bg-rose-50/80 border-rose-200'
+                        : isPartial
+                          ? 'bg-amber-50/80 border-amber-200'
+                          : 'bg-emerald-50/70 border-emerald-200'
+                    }`}
+                  >
+                    <div className="flex items-center gap-3 min-w-0">
+                      <div
+                        className={`w-10 h-10 rounded-2xl flex items-center justify-center shrink-0 ${
+                          isBlocked
+                            ? 'bg-rose-600 text-white'
+                            : isPartial
+                              ? 'bg-amber-600 text-white'
+                              : 'bg-emerald-600 text-white'
+                        }`}
+                      >
+                        {isBlocked ? (
+                          <ShieldAlert className="w-5 h-5" />
+                        ) : isPartial ? (
+                          <AlertTriangle className="w-5 h-5" />
+                        ) : (
+                          <CheckCircle2 className="w-5 h-5" />
+                        )}
+                      </div>
+                      <div className="min-w-0">
+                        <h3 className="font-display font-bold text-slate-900 text-sm sm:text-base truncate">
+                          Detail Hasil Backup Terakhir
+                        </h3>
+                        <p className="text-[11px] text-slate-600 font-medium mt-0.5">
+                          {formatBackupTimestamp(lb.timestamp)}
+                        </p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setIsLastBackupDetailModalOpen(false)}
+                      className="p-1.5 rounded-lg text-slate-500 hover:text-slate-800 hover:bg-white/70 transition-colors cursor-pointer shrink-0"
+                      aria-label="Tutup detail hasil backup"
+                    >
+                      <X className="w-5 h-5" />
+                    </button>
+                  </div>
+
+                  {/* Body */}
+                  <div className="p-4 sm:p-5 space-y-4">
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span
+                          className={`text-[10px] font-bold px-2.5 py-1 rounded-md border uppercase ${
+                            isBlocked
+                              ? 'bg-rose-100 text-rose-800 border-rose-300'
+                              : isPartial
+                                ? 'bg-amber-100 text-amber-800 border-amber-300'
+                                : 'bg-emerald-100 text-emerald-800 border-emerald-300'
+                          }`}
+                        >
+                          {isBlocked ? 'Safety Guard Aktif' : isPartial ? 'Sebagian / Ada Sisa' : 'Berhasil'}
+                        </span>
+                        <span
+                          className={`text-[10px] font-bold px-2.5 py-1 rounded-md border inline-flex items-center gap-1 ${
+                            lb.mode === 'SCHEDULED'
+                              ? 'bg-indigo-50 text-indigo-700 border-indigo-200'
+                              : 'bg-slate-100 text-slate-700 border-slate-200'
+                          }`}
+                        >
+                          <Clock className="w-3 h-3" />
+                          {lb.mode === 'SCHEDULED' ? 'Otomatis 00:00 WIB' : 'Manual'}
+                        </span>
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={() => void loadMirrorStatus(true)}
+                        disabled={isLoadingMirrorStatus}
+                        className="px-2.5 py-1 rounded-lg bg-slate-50 hover:bg-slate-100 border border-slate-200 text-slate-700 text-[11px] font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
+                      >
+                        <RefreshCw className={`w-3.5 h-3.5 ${isLoadingMirrorStatus ? 'animate-spin' : ''}`} />
+                        <span>Segarkan</span>
+                      </button>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
+                      <div className="bg-slate-50/90 p-3 rounded-xl border border-slate-200/80">
+                        <span className="text-[10px] font-bold text-slate-400 uppercase block">Sheet Mirror</span>
+                        <span className="font-bold text-slate-800 block mt-0.5">
+                          {lb.syncedTabs} tab disinkronkan
+                        </span>
+                        <span
+                          className="text-[11px] text-slate-500 truncate block mt-0.5"
+                          title={mirrorStatus.mirrorSheet?.name || '[BACKUP]'}
+                        >
+                          {mirrorStatus.mirrorSheet?.name || '1-on-1 Mirror'}
+                        </span>
+                      </div>
+
+                      <div className="bg-slate-50/90 p-3 rounded-xl border border-slate-200/80">
+                        <span className="text-[10px] font-bold text-slate-400 uppercase flex items-center gap-1">
+                          <ImageIcon className="w-3 h-3 text-teal-600" />
+                          Foto Disalin
+                        </span>
+                        <span className="font-bold text-emerald-700 block mt-0.5">
+                          +{lb.copiedPhotos} foto baru
+                        </span>
+                        <span className="text-[11px] text-slate-500 block mt-0.5">
+                          Total {totalInDrive} foto di cadangan
+                        </span>
+                      </div>
+
+                      <div className="bg-slate-50/90 p-3 rounded-xl border border-slate-200/80">
+                        <span className="text-[10px] font-bold text-slate-400 uppercase flex items-center gap-1">
+                          <Link2 className="w-3 h-3 text-indigo-600" />
+                          Link Foto Sheet
+                        </span>
+                        <span className="font-bold text-slate-800 block mt-0.5">
+                          {lb.replacedLinks} tautan
+                        </span>
+                        <span className="text-[11px] text-slate-500 block mt-0.5">
+                          Terhubung ke Drive Backup
+                        </span>
+                      </div>
+
+                      <div className="bg-slate-50/90 p-3 rounded-xl border border-slate-200/80">
+                        <span className="text-[10px] font-bold text-slate-400 uppercase block">Kelengkapan</span>
+                        {isBlocked ? (
+                          <>
+                            <span className="font-bold text-rose-700 block mt-0.5">Penimpaan Ditahan</span>
+                            <span className="text-[11px] text-rose-600 block mt-0.5">Backup lama tetap aman</span>
+                          </>
+                        ) : lb.remainingPhotos > 0 || lb.failedPhotos > 0 ? (
+                          <>
+                            <span className="font-bold text-amber-700 block mt-0.5">
+                              {lb.remainingPhotos > 0 ? `Sisa ${lb.remainingPhotos} foto` : `${lb.failedPhotos} gagal`}
+                            </span>
+                            <span className="text-[11px] text-amber-700 block mt-0.5">
+                              {lb.failedPhotos > 0 && lb.remainingPhotos > 0
+                                ? `${lb.failedPhotos} gagal salin`
+                                : 'Akan dilanjutkan otomatis'}
+                            </span>
+                          </>
+                        ) : (
+                          <>
+                            <span className="font-bold text-emerald-700 block mt-0.5">Lengkap 100%</span>
+                            <span className="text-[11px] text-slate-500 block mt-0.5">0 tersisa • 0 gagal</span>
+                          </>
+                        )}
+                      </div>
+                    </div>
+
+                    {isBlocked && lb.safetySummary && (
+                      <p className="text-[11px] text-rose-800 bg-rose-100/70 border border-rose-200 rounded-xl px-3 py-2 leading-relaxed">
+                        <strong>Catatan Safety Guard:</strong> {lb.safetySummary}
+                      </p>
+                    )}
+                  </div>
+
+                  {/* Footer */}
+                  <div className="p-4 bg-slate-50 border-t border-slate-200 flex items-center justify-between gap-2 flex-wrap">
+                    {mirrorStatus.mirrorSheet?.webViewLink ? (
+                      <a
+                        href={mirrorStatus.mirrorSheet.webViewLink}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="px-3.5 py-2 rounded-xl bg-white hover:bg-emerald-600 hover:text-white border border-emerald-200 text-emerald-800 text-xs font-bold inline-flex items-center gap-1.5 transition-colors"
+                      >
+                        <FileSpreadsheet className="w-3.5 h-3.5" />
+                        <span>Buka Sheet Backup</span>
+                        <ExternalLink className="w-3.5 h-3.5" />
+                      </a>
+                    ) : (
+                      <span />
+                    )}
+
+                    <button
+                      type="button"
+                      onClick={() => setIsLastBackupDetailModalOpen(false)}
+                      className="px-5 py-2 rounded-xl bg-slate-800 hover:bg-slate-900 text-white font-bold text-xs transition-all cursor-pointer"
+                    >
+                      Tutup
+                    </button>
+                  </div>
+                </div>
+              </div>
+            );
+          })(),
           document.body
         )}
     </div>

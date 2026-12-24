@@ -1,14 +1,16 @@
-import type { App } from 'firebase-admin/app';
 import type { Auth, DecodedIdToken } from 'firebase-admin/auth';
 import { Request, Response, NextFunction } from 'express';
 import { Role } from '../types.js';
-import { parseServiceAccountCredentials, getServerAccessToken } from '../lib/serverGoogleAuth.js';
+import { getServerAccessToken } from '../lib/serverGoogleAuth.js';
 import { readServerConfig } from './expressApp.js';
 import { verifySessionToken } from './sessionToken.js';
-import fs from 'fs';
-import path from 'path';
+import { getFirebaseAdminApp } from './firebaseAdminApp.js';
+import {
+  deleteSharedServerCache,
+  getSharedServerCache,
+  setSharedServerCache
+} from './firestoreServerCache.js';
 
-let adminApp: App | null = null;
 let adminAuth: Auth | null = null;
 
 export interface AuthenticatedUser {
@@ -37,114 +39,71 @@ export async function getFirebaseAuth(): Promise<Auth> {
     return adminAuth;
   }
 
-  const [{ initializeApp, getApps, cert }, { getAuth }] = await Promise.all([
-    import('firebase-admin/app'),
+  const [adminApp, { getAuth }] = await Promise.all([
+    getFirebaseAdminApp(),
     import('firebase-admin/auth')
   ]);
-
-  const existingApps = getApps();
-  if (existingApps.length > 0) {
-    adminApp = existingApps[0];
-    adminAuth = getAuth(adminApp);
-    return adminAuth;
-  }
-
-  // 1. Resolve Project ID
-  let projectId = process.env.FIREBASE_PROJECT_ID || process.env.GOOGLE_CLOUD_PROJECT || '';
-  if (!projectId) {
-    try {
-      const configPath = path.join(process.cwd(), 'firebase-applet-config.json');
-      if (fs.existsSync(configPath)) {
-        const raw = fs.readFileSync(configPath, 'utf-8');
-        const parsed = JSON.parse(raw);
-        projectId = parsed.projectId || '';
-      }
-    } catch (e) {
-      console.warn('[FirebaseAdmin] Failed to read firebase-applet-config.json:', e);
-    }
-  }
-
-  if (!projectId) {
-    projectId = 'gen-lang-client-0520605273';
-  }
-
-  // 2. Check for Service Account Credentials
-  let credentials = parseServiceAccountCredentials();
-  if ((credentials as any)?.project_id) {
-    projectId = (credentials as any).project_id;
-  }
-
-  // Also check specific FIREBASE_SERVICE_ACCOUNT or FIREBASE_SERVICE_ACCOUNT_JSON env var if available
-  const fbSaJson = process.env.FIREBASE_SERVICE_ACCOUNT || process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
-  if (fbSaJson && !credentials) {
-    try {
-      let rawJson = fbSaJson.trim();
-      if (!rawJson.startsWith('{')) {
-        try {
-          rawJson = Buffer.from(rawJson, 'base64').toString('utf-8');
-        } catch {}
-      }
-      const parsed = JSON.parse(rawJson);
-      if (parsed.client_email && parsed.private_key) {
-        let pKey = parsed.private_key;
-        if (pKey.includes('\\n')) pKey = pKey.replace(/\\n/g, '\n');
-        credentials = {
-          client_email: parsed.client_email,
-          private_key: pKey
-        };
-      }
-    } catch (e) {
-      console.warn('[FirebaseAdmin] Failed to parse FIREBASE_SERVICE_ACCOUNT_JSON:', e);
-    }
-  }
-
-  try {
-    if (credentials && credentials.client_email && credentials.private_key) {
-      adminApp = initializeApp({
-        credential: cert({
-          projectId,
-          clientEmail: credentials.client_email,
-          privateKey: credentials.private_key
-        }),
-        projectId
-      });
-      console.log(`[FirebaseAdmin] Initialized with Service Account cert (${credentials.client_email}) for project: ${projectId}`);
-    } else {
-      adminApp = initializeApp({ projectId });
-      console.log(`[FirebaseAdmin] Initialized with project ID: ${projectId} (Public cert token validation mode)`);
-    }
-  } catch (initErr) {
-    console.error('[FirebaseAdmin] Initialization error:', initErr);
-    // If already initialized in parallel
-    const apps = getApps();
-    if (apps.length > 0) {
-      adminApp = apps[0];
-    } else {
-      throw initErr;
-    }
-  }
 
   adminAuth = getAuth(adminApp);
   return adminAuth;
 }
 
-// In-memory role cache to avoid querying Google Sheets on every API request
+// 3-Tier Role Cache: L1 RAM (5 min) -> L2 Firestore Shared Cache (30 min, anti cold-start) -> L3 Google Sheets
 interface CachedRole {
   role: Role;
   cachedAt: number;
 }
+interface SharedRoleSnapshot {
+  roles: Record<string, Role>;
+}
 const roleCache = new Map<string, CachedRole>();
-const ROLE_CACHE_TTL_MS = 2 * 60 * 1000; // 2 minutes TTL (auto-invalidated when Admin updates Users)
+const ROLE_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes RAM TTL (auto-invalidated when Admin updates Users)
+const ROLE_SHARED_CACHE_TTL_MS = 30 * 60 * 1000; // 30 minutes shared Firestore TTL across serverless instances
+const ROLE_SHARED_PERSIST_MIN_INTERVAL_MS = 5 * 60 * 1000; // Throttle redundant writes from rapid login bursts
 let roleTableCachedAt = 0;
+let lastRoleSharedPersistAt = 0;
+let lastRoleSpreadsheetId = '';
 let inFlightRoleFetch: Promise<void> | null = null;
+
+function getRoleSharedCacheKey(spreadsheetId?: string): string {
+  const sid = (spreadsheetId || readServerConfig().spreadsheetId || 'default').trim();
+  return `users_roles_${sid}`;
+}
+
+function hydrateRoleCacheFromRecord(roles: Record<string, Role>, cachedAt: number): number {
+  roleCache.clear();
+  let count = 0;
+  for (const [rawEmail, rawRole] of Object.entries(roles || {})) {
+    const cleanEmail = String(rawEmail || '').trim().toLowerCase();
+    if (!cleanEmail) continue;
+    roleCache.set(cleanEmail, { role: parseRoleValue(String(rawRole || '')), cachedAt });
+    count++;
+  }
+  if (count > 0) {
+    roleTableCachedAt = cachedAt;
+  }
+  return count;
+}
+
+function buildRoleRecordFromCache(): Record<string, Role> {
+  const roles: Record<string, Role> = {};
+  for (const [email, entry] of roleCache.entries()) {
+    roles[email] = entry.role;
+  }
+  return roles;
+}
 
 export function invalidateServerRoleCache(email?: string) {
   roleTableCachedAt = 0;
+  lastRoleSharedPersistAt = 0;
   if (email) {
     roleCache.delete(email.toLowerCase().trim());
   } else {
     roleCache.clear();
   }
+  // Invalidate shared Firestore cache across all serverless instances immediately
+  const key = getRoleSharedCacheKey(lastRoleSpreadsheetId || undefined);
+  void deleteSharedServerCache(key);
 }
 
 function parseRoleValue(rawRole: string): Role {
@@ -158,9 +117,14 @@ function parseRoleValue(rawRole: string): Role {
 
 /**
  * Seeds the server-side role cache directly from an already-fetched Users sheet row matrix,
- * eliminating duplicate Users!A1:N reads after /api/auth/login or /api/auth/verify-session.
+ * eliminating duplicate Users!A1:N reads after /api/auth/login or /api/auth/verify-session,
+ * and warms the shared Firestore role cache (email -> role ONLY; never passwords/tokens).
  */
-export function seedServerRoleCacheFromUsersRows(rows: any[][], cachedAt = Date.now()): void {
+export function seedServerRoleCacheFromUsersRows(
+  rows: any[][],
+  cachedAt = Date.now(),
+  options?: { forcePersistShared?: boolean; spreadsheetId?: string }
+): void {
   if (!Array.isArray(rows) || rows.length <= 1) return;
   const headers = (rows[0] || []).map((h: any) =>
     String(h || '').trim().toLowerCase().replace(/[^a-z0-9]/g, '')
@@ -180,6 +144,20 @@ export function seedServerRoleCacheFromUsersRows(rows: any[][], cachedAt = Date.
     roleCache.set(rowEmail, { role: resolvedRole, cachedAt });
   }
   roleTableCachedAt = cachedAt;
+
+  const sid = (options?.spreadsheetId || readServerConfig().spreadsheetId || '').trim();
+  if (sid) lastRoleSpreadsheetId = sid;
+
+  const shouldPersist =
+    roleCache.size > 0 &&
+    (Boolean(options?.forcePersistShared) ||
+      cachedAt - lastRoleSharedPersistAt >= ROLE_SHARED_PERSIST_MIN_INTERVAL_MS);
+
+  if (shouldPersist) {
+    lastRoleSharedPersistAt = cachedAt;
+    const snapshot: SharedRoleSnapshot = { roles: buildRoleRecordFromCache() };
+    void setSharedServerCache(getRoleSharedCacheKey(sid), snapshot, ROLE_SHARED_CACHE_TTL_MS);
+  }
 }
 
 async function refreshAllRolesFromSheets(): Promise<void> {
@@ -189,11 +167,25 @@ async function refreshAllRolesFromSheets(): Promise<void> {
 
   inFlightRoleFetch = (async () => {
     try {
+      const serverConfig = readServerConfig();
+      const spreadsheetId = serverConfig.spreadsheetId;
+      lastRoleSpreadsheetId = spreadsheetId;
+      const cacheKey = getRoleSharedCacheKey(spreadsheetId);
+
+      // L2: Check shared Firestore cache first (eliminates Google Sheets Users!A1:N on serverless cold starts)
+      const shared = await getSharedServerCache<SharedRoleSnapshot>(cacheKey);
+      if (shared?.data?.roles && Object.keys(shared.data.roles).length > 0) {
+        const hydrated = hydrateRoleCacheFromRecord(shared.data.roles, Date.now());
+        if (hydrated > 0) {
+          lastRoleSharedPersistAt = shared.updatedAt || Date.now();
+          return;
+        }
+      }
+
+      // L3: Fallback to Google Sheets Users!A1:N and warm shared Firestore cache
       const tokenRes = await getServerAccessToken();
       if (!tokenRes.token) return;
 
-      const serverConfig = readServerConfig();
-      const spreadsheetId = serverConfig.spreadsheetId;
       const url = `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/Users!A1:N`;
       const res = await fetch(url, {
         cache: 'no-store',
@@ -204,7 +196,10 @@ async function refreshAllRolesFromSheets(): Promise<void> {
         const data = await res.json();
         const rows = (data.values as any[][]) || [];
         if (rows.length > 1) {
-          seedServerRoleCacheFromUsersRows(rows, Date.now());
+          seedServerRoleCacheFromUsersRows(rows, Date.now(), {
+            forcePersistShared: true,
+            spreadsheetId
+          });
         }
       }
     } catch (err) {
@@ -218,9 +213,10 @@ async function refreshAllRolesFromSheets(): Promise<void> {
 }
 
 /**
- * Looks up the user's role strictly from the trusted Google Sheets Users tab:
- * 1. Checks memory cache (populated for all users in a single Users!A1:N fetch)
- * 2. Queries Google Sheets Users!A1:N securely via server credentials (deduplicated)
+ * Looks up the user's role strictly from trusted Users data:
+ * 1. L1 in-memory cache (5 min TTL)
+ * 2. L2 shared Firestore server cache (30 min TTL, anti cold-start across instances)
+ * 3. L3 Google Sheets Users!A1:N via server credentials (deduplicated)
  */
 export async function resolveUserRole(email: string): Promise<Role> {
   const cleanEmail = (email || '').toLowerCase().trim();
@@ -239,7 +235,7 @@ export async function resolveUserRole(email: string): Promise<Role> {
     return Role.USER;
   }
 
-  // 3. Refresh all roles in a single deduplicated Google Sheets call
+  // 2 & 3. Refresh from shared Firestore cache or deduplicated Google Sheets call
   await refreshAllRolesFromSheets();
 
   const refreshed = roleCache.get(cleanEmail);

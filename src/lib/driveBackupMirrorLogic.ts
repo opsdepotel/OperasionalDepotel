@@ -196,6 +196,135 @@ export function rewriteSheetRowsPhotoLinks(
   return { rows: rewritten, replacementsCount };
 }
 
+const PHOTO_HEADER_HINT_REGEX = /bukti|fileid|file_id|foto|photo|url|link|drive|nota|gambar/i;
+const APP_UID_PREFIX_REGEX = /^(?:OP-|OPT-|ACT-|HIST-|BBMDS|BBM_|TFDS|DEV-|LOG-|KAT-)/i;
+
+function isLikelyGoogleDriveFileId(token: string): boolean {
+  if (!token || token.length < 24 || token.length > 60) return false;
+  if (APP_UID_PREFIX_REGEX.test(token)) return false;
+  return /^[a-zA-Z0-9_-]{24,60}$/.test(token);
+}
+
+/**
+ * Computes an RFC3339 ISO cutoff timestamp for incremental Google Drive `modifiedTime`
+ * listing by subtracting a safety overlap buffer (default 48 hours) from the last
+ * successful backup timestamp to guard against clock skew and Drive index lag.
+ */
+export function computeIncrementalBackupCutoffIso(
+  lastBackupTimestamp?: string | null,
+  safetyBufferHours = 48
+): string | null {
+  if (!lastBackupTimestamp || typeof lastBackupTimestamp !== 'string') return null;
+  const parsedMs = Date.parse(lastBackupTimestamp);
+  if (!Number.isFinite(parsedMs) || parsedMs <= 0) return null;
+  const safeHours = Math.max(1, Math.min(24 * 30, Number(safetyBufferHours) || 48));
+  const cutoffMs = Math.max(0, parsedMs - safeHours * 60 * 60 * 1000);
+  return new Date(cutoffMs).toISOString();
+}
+
+/**
+ * Extracts verified historical Master Photo File ID -> Backup Photo File ID mappings
+ * directly from the already-fetched Master and existing Mirror Spreadsheet tabs (0 Drive API calls).
+ * Strictly inspects only photo/file/link columns matched by unique primary key (column A),
+ * and skips any Master ID present in `excludeMasterIds` (e.g. recently modified photos handled
+ * authoritatively by the incremental Drive listing).
+ */
+export function extractHistoricalPhotoIdMap(
+  masterRowsByTab: Map<string, any[][]>,
+  backupRowsByTab: Map<string, any[][]>,
+  excludeMasterIds?: Set<string>
+): Map<string, string> {
+  const historicalMap = new Map<string, string>();
+
+  for (const [tabTitle, masterRows] of masterRowsByTab.entries()) {
+    const backupRows = backupRowsByTab.get(tabTitle);
+    if (!Array.isArray(masterRows) || masterRows.length < 2) continue;
+    if (!Array.isArray(backupRows) || backupRows.length < 2) continue;
+
+    const masterHeader = Array.isArray(masterRows[0]) ? masterRows[0] : [];
+    const backupHeader = Array.isArray(backupRows[0]) ? backupRows[0] : [];
+
+    // Identify photo/link columns that match by header name across Master and Backup
+    const photoColumnPairs: Array<{ masterCol: number; backupCol: number }> = [];
+    for (let mc = 0; mc < masterHeader.length; mc++) {
+      const mName = String(masterHeader[mc] ?? '').trim();
+      if (!mName || !PHOTO_HEADER_HINT_REGEX.test(mName)) continue;
+      const mNorm = mName.toLowerCase();
+      let bc = mc;
+      if (String(backupHeader[bc] ?? '').trim().toLowerCase() !== mNorm) {
+        bc = backupHeader.findIndex((h) => String(h ?? '').trim().toLowerCase() === mNorm);
+      }
+      if (bc >= 0) {
+        photoColumnPairs.push({ masterCol: mc, backupCol: bc });
+      }
+    }
+    if (photoColumnPairs.length === 0) continue;
+
+    // Index Backup rows strictly by unique column-0 primary key (ignore duplicate/empty keys)
+    const backupByKey = new Map<string, any[] | null>();
+    for (let r = 1; r < backupRows.length; r++) {
+      const row = backupRows[r];
+      if (!Array.isArray(row)) continue;
+      const key = String(row[0] ?? '').trim();
+      if (!key) continue;
+      if (backupByKey.has(key)) {
+        backupByKey.set(key, null); // Mark ambiguous duplicate key
+      } else {
+        backupByKey.set(key, row);
+      }
+    }
+
+    for (let r = 1; r < masterRows.length; r++) {
+      const mRow = masterRows[r];
+      if (!Array.isArray(mRow)) continue;
+      const key = String(mRow[0] ?? '').trim();
+      if (!key) continue;
+      const bRow = backupByKey.get(key);
+      if (!bRow) continue;
+
+      for (const { masterCol, backupCol } of photoColumnPairs) {
+        const mVal = mRow[masterCol];
+        const bVal = bRow[backupCol];
+        if (typeof mVal !== 'string' || typeof bVal !== 'string') continue;
+        const mTrim = mVal.trim();
+        const bTrim = bVal.trim();
+        if (mTrim.length < 24 || bTrim.length < 24 || mTrim === bTrim) continue;
+
+        // Fast path: bare Google Drive File ID cell
+        if (isLikelyGoogleDriveFileId(mTrim) && isLikelyGoogleDriveFileId(bTrim)) {
+          if (!excludeMasterIds?.has(mTrim) && !historicalMap.has(mTrim)) {
+            historicalMap.set(mTrim, bTrim);
+          }
+          continue;
+        }
+
+        // URL / composite cell path: extract tokens and verify identical surrounding template
+        const mTokens = (mTrim.match(DRIVE_ID_TOKEN_REGEX) || []).filter(isLikelyGoogleDriveFileId);
+        const bTokens = (bTrim.match(DRIVE_ID_TOKEN_REGEX) || []).filter(isLikelyGoogleDriveFileId);
+        if (mTokens.length === 0 || mTokens.length !== bTokens.length) continue;
+
+        let mTemplate = mTrim;
+        let bTemplate = bTrim;
+        for (let i = 0; i < mTokens.length; i++) {
+          mTemplate = mTemplate.replace(mTokens[i], `__ID_${i}__`);
+          bTemplate = bTemplate.replace(bTokens[i], `__ID_${i}__`);
+        }
+        if (mTemplate !== bTemplate) continue;
+
+        for (let i = 0; i < mTokens.length; i++) {
+          const mTok = mTokens[i];
+          const bTok = bTokens[i];
+          if (mTok !== bTok && !excludeMasterIds?.has(mTok) && !historicalMap.has(mTok)) {
+            historicalMap.set(mTok, bTok);
+          }
+        }
+      }
+    }
+  }
+
+  return historicalMap;
+}
+
 function normalizeTabKey(name: string): string {
   return String(name || '')
     .trim()

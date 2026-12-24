@@ -28,6 +28,11 @@ import {
 } from '../lib/expenseCategoryRules.js';
 import type { NonBbmVerificationEvaluation } from '../lib/nonBbmReceiptVerificationLogic.js';
 import type { KategoriLaporanRow, UsageReportItem } from '../types.js';
+import {
+  deleteSharedServerCache,
+  getSharedServerCache,
+  setSharedServerCache
+} from './firestoreServerCache.js';
 
 export const KATEGORI_LAPORAN_SHEET = 'KategoriLaporan';
 export const KATEGORI_LAPORAN_HEADERS = [
@@ -50,26 +55,51 @@ let ensuredTmpLoaded = false;
 const sheetLocks = new Map<string, Promise<unknown>>();
 const LAYER1_RULES = compileCategoryRules();
 
-// Server-side in-memory cache for KategoriLaporan rows (keeps reads fast & Google Sheets requests low,
-// updated immediately in-place on any sync/manual edit/delete so sync delay stays zero).
+// Server-side 2-tier cache for KategoriLaporan rows:
+// L1 RAM (3 min) -> L2 Shared Firestore Cache (15 min, anti cold-start, gzip-compressed) -> L3 Google Sheets.
+// Updated immediately in-place on any sync/manual edit/delete so sync delay stays zero.
 const KATEGORI_ROWS_CACHE_TTL_MS = 3 * 60 * 1000;
+const KATEGORI_ROWS_SHARED_CACHE_TTL_MS = 15 * 60 * 1000;
 const kategoriRowsMemoryCache = new Map<string, { rows: KategoriLaporanRow[]; cachedAt: number }>();
 const inFlightKategoriListReads = new Map<string, Promise<KategoriLaporanRow[]>>();
+const kategoriSheetIdCache = new Map<string, number>();
+const inFlightCompactTasks = new Set<string>();
+
+function getKategoriSharedCacheKey(spreadsheetId: string): string {
+  return `kategori_rows_${spreadsheetId.trim()}`;
+}
 
 export function invalidateKategoriRowsCache(spreadsheetId?: string): void {
   if (!spreadsheetId) {
+    const keys = Array.from(kategoriRowsMemoryCache.keys());
     kategoriRowsMemoryCache.clear();
+    for (const sid of keys) {
+      void deleteSharedServerCache(getKategoriSharedCacheKey(sid));
+    }
     return;
   }
   kategoriRowsMemoryCache.delete(spreadsheetId);
+  void deleteSharedServerCache(getKategoriSharedCacheKey(spreadsheetId));
 }
 
-function setKategoriRowsCache(spreadsheetId: string, rows: KategoriLaporanRow[]): void {
+function setKategoriRowsCache(
+  spreadsheetId: string,
+  rows: KategoriLaporanRow[],
+  options?: { skipSharedWrite?: boolean }
+): void {
   if (!spreadsheetId) return;
+  const copy = rows.slice();
   kategoriRowsMemoryCache.set(spreadsheetId, {
-    rows: rows.slice(),
+    rows: copy,
     cachedAt: Date.now()
   });
+  if (!options?.skipSharedWrite) {
+    void setSharedServerCache(
+      getKategoriSharedCacheKey(spreadsheetId),
+      copy,
+      KATEGORI_ROWS_SHARED_CACHE_TTL_MS
+    );
+  }
 }
 
 function loadEnsuredSheetsFromTmp(): void {
@@ -131,6 +161,8 @@ export function resetKategoriEnsuredCacheForTests(): void {
   ensuredSheetsMap.clear();
   ensuredTmpLoaded = true;
   kategoriRowsMemoryCache.clear();
+  kategoriSheetIdCache.clear();
+  inFlightCompactTasks.clear();
   try {
     if (fs.existsSync(KATEGORI_ENSURED_TMP_FILE)) {
       fs.unlinkSync(KATEGORI_ENSURED_TMP_FILE);
@@ -535,6 +567,249 @@ export function computeLastNonEmptyRowExcluding(
 }
 
 /**
+ * Finds 1-indexed row numbers strictly between Row 2 and the last non-empty row
+ * where every single cell across A:J is empty/whitespace. Row 1 (header) is never included.
+ */
+export function findTrulyEmptyRowNums(
+  rawValues: any[][],
+  excludedRowNums?: Set<number>
+): number[] {
+  if (!Array.isArray(rawValues) || rawValues.length <= 2) return [];
+  const lastDataRow = computeLastNonEmptyRowExcluding(rawValues);
+  if (lastDataRow <= 2) return [];
+
+  const emptyRows: number[] = [];
+  for (let i = 1; i < lastDataRow - 1; i++) {
+    const rowNum = i + 1;
+    if (rowNum <= 1) continue;
+    if (excludedRowNums?.has(rowNum)) continue;
+    const row = rawValues[i];
+    const hasAnyValue = Array.isArray(row) && row.some(cell => String(cell ?? '').trim() !== '');
+    if (!hasAnyValue) {
+      emptyRows.push(rowNum);
+    }
+  }
+  return emptyRows;
+}
+
+/**
+ * Builds atomic Google Sheets deleteDimension requests strictly ordered from bottom to top
+ * (descending row indices), merged into contiguous ranges. Row 1 (header) is strictly protected.
+ */
+export function buildDeleteDimensionRequests(
+  sheetId: number,
+  rowNums: number[]
+): Array<{
+  deleteDimension: {
+    range: { sheetId: number; dimension: 'ROWS'; startIndex: number; endIndex: number };
+  };
+}> {
+  if (!Number.isInteger(sheetId) || !Array.isArray(rowNums) || rowNums.length === 0) {
+    return [];
+  }
+
+  const validUniqueDesc = Array.from(
+    new Set(
+      rowNums
+        .map(n => Math.floor(Number(n)))
+        .filter(n => Number.isFinite(n) && n >= 2)
+    )
+  ).sort((a, b) => b - a);
+
+  if (validUniqueDesc.length === 0) return [];
+
+  const requests: Array<{
+    deleteDimension: {
+      range: { sheetId: number; dimension: 'ROWS'; startIndex: number; endIndex: number };
+    };
+  }> = [];
+
+  let blockHigh = validUniqueDesc[0];
+  let blockLow = validUniqueDesc[0];
+
+  for (let i = 1; i < validUniqueDesc.length; i++) {
+    const curr = validUniqueDesc[i];
+    if (curr === blockLow - 1) {
+      blockLow = curr;
+    } else {
+      requests.push({
+        deleteDimension: {
+          range: {
+            sheetId,
+            dimension: 'ROWS',
+            startIndex: blockLow - 1,
+            endIndex: blockHigh
+          }
+        }
+      });
+      blockHigh = curr;
+      blockLow = curr;
+    }
+  }
+
+  requests.push({
+    deleteDimension: {
+      range: {
+        sheetId,
+        dimension: 'ROWS',
+        startIndex: blockLow - 1,
+        endIndex: blockHigh
+      }
+    }
+  });
+
+  return requests;
+}
+
+async function getKategoriSheetId(
+  token: string,
+  spreadsheetId: string,
+  options?: { forceRefresh?: boolean }
+): Promise<number> {
+  if (!options?.forceRefresh) {
+    const cached = kategoriSheetIdCache.get(spreadsheetId);
+    if (typeof cached === 'number') return cached;
+  }
+
+  const metaRes = await fetch(
+    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}?fields=${encodeURIComponent(
+      'sheets(properties(sheetId,title))'
+    )}`,
+    {
+      cache: 'no-store',
+      headers: { Authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(10000)
+    }
+  );
+  if (!metaRes.ok) {
+    const errText = await metaRes.text().catch(() => '');
+    throw new Error(`Gagal membaca sheetId ${KATEGORI_LAPORAN_SHEET}: ${errText.slice(0, 200)}`);
+  }
+  const metaJson: any = await metaRes.json().catch(() => null);
+  const sheets: any[] = Array.isArray(metaJson?.sheets) ? metaJson.sheets : [];
+  const targetNorm = KATEGORI_LAPORAN_SHEET.toLowerCase();
+  const matched = sheets.find(
+    s => String(s?.properties?.title || '').trim().toLowerCase() === targetNorm
+  );
+  if (!matched || typeof matched.properties?.sheetId !== 'number') {
+    throw new Error(`Tab ${KATEGORI_LAPORAN_SHEET} tidak ditemukan pada spreadsheet.`);
+  }
+  const sheetId = matched.properties.sheetId;
+  kategoriSheetIdCache.set(spreadsheetId, sheetId);
+  return sheetId;
+}
+
+async function deleteKategoriPhysicalRows(
+  token: string,
+  spreadsheetId: string,
+  rowNums: number[]
+): Promise<number> {
+  const safeRows = Array.from(
+    new Set(
+      rowNums
+        .map(n => Math.floor(Number(n)))
+        .filter(n => Number.isFinite(n) && n >= 2)
+    )
+  );
+  if (safeRows.length === 0) return 0;
+
+  const executeBatch = async (forceRefreshSheetId: boolean) => {
+    const sheetId = await getKategoriSheetId(token, spreadsheetId, {
+      forceRefresh: forceRefreshSheetId
+    });
+    const requests = buildDeleteDimensionRequests(sheetId, safeRows);
+    if (requests.length === 0) return { ok: true, status: 200, text: '' };
+
+    const res = await fetch(
+      `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}:batchUpdate`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({ requests }),
+        signal: AbortSignal.timeout(15000)
+      }
+    );
+    const text = res.ok ? '' : await res.text().catch(() => '');
+    return { ok: res.ok, status: res.status, text };
+  };
+
+  let result = await executeBatch(false);
+  if (!result.ok && (result.status === 400 || result.status === 404)) {
+    // Refresh cached sheetId once in case tab was recreated externally
+    kategoriSheetIdCache.delete(spreadsheetId);
+    result = await executeBatch(true);
+  }
+  if (!result.ok) {
+    throw new Error(`Gagal menghapus baris fisik ${KATEGORI_LAPORAN_SHEET}: ${result.text.slice(0, 200)}`);
+  }
+  return safeRows.length;
+}
+
+async function updateKategoriRowsInPlace(
+  token: string,
+  spreadsheetId: string,
+  updates: Array<{ sheetRowNum: number; row: KategoriLaporanRow }>
+): Promise<void> {
+  if (updates.length === 0) return;
+  const data = updates.map(({ sheetRowNum, row }) => {
+    if (sheetRowNum < 2) {
+      throw new Error('Pengaman aktif: menolak penimpaan baris header (baris 1).');
+    }
+    return {
+      range: `${KATEGORI_LAPORAN_SHEET}!A${sheetRowNum}:J${sheetRowNum}`,
+      majorDimension: 'ROWS',
+      values: [rowToValues(row)]
+    };
+  });
+
+  const res = await fetch(
+    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values:batchUpdate`,
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({
+        valueInputOption: 'RAW',
+        data
+      }),
+      signal: AbortSignal.timeout(12000)
+    }
+  );
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    throw new Error(`Gagal memperbarui baris ${KATEGORI_LAPORAN_SHEET}: ${errText.slice(0, 200)}`);
+  }
+}
+
+function scheduleSafeBlankRowCompaction(spreadsheetId: string): void {
+  if (!spreadsheetId || inFlightCompactTasks.has(spreadsheetId)) return;
+  inFlightCompactTasks.add(spreadsheetId);
+
+  void withSpreadsheetLock(spreadsheetId, async () => {
+    try {
+      const tokenRes = await getServerAccessToken();
+      if (!tokenRes.token) return;
+      const freshValues = await fetchKategoriRangeWithLazyEnsure(tokenRes.token, spreadsheetId);
+      const emptyRows = findTrulyEmptyRowNums(freshValues);
+      if (emptyRows.length === 0) return;
+      await deleteKategoriPhysicalRows(tokenRes.token, spreadsheetId, emptyRows);
+    } catch (err: any) {
+      console.warn(
+        '[KategoriLaporan] Non-blocking blank row compaction warning:',
+        err?.message || err
+      );
+    } finally {
+      inFlightCompactTasks.delete(spreadsheetId);
+    }
+  });
+}
+
+/**
  * Expands KategoriLaporan's row grid count (and column count if needed) via appendDimension
  * when an append call hits Google Sheets' grid limits (HTTP 400).
  */
@@ -745,6 +1020,18 @@ export async function listKategoriLaporanRows(
   }
 
   const readTask = (async () => {
+    // L2: Check shared Firestore cache on RAM cold-start when not force-refreshing
+    if (!forceRefresh) {
+      const shared = await getSharedServerCache<KategoriLaporanRow[]>(
+        getKategoriSharedCacheKey(spreadsheetId)
+      );
+      if (shared && Array.isArray(shared.data)) {
+        setKategoriRowsCache(spreadsheetId, shared.data, { skipSharedWrite: true });
+        return shared.data;
+      }
+    }
+
+    // L3: Fetch from Google Sheets and populate both RAM & shared Firestore cache
     const tokenRes = await getServerAccessToken();
     if (!tokenRes.token) {
       throw new Error('Token server Google tidak tersedia.');
@@ -753,6 +1040,13 @@ export async function listKategoriLaporanRows(
     const parsed = parseValuesToRows(rawValues);
     const rows = parsed.map(p => p.data);
     setKategoriRowsCache(spreadsheetId, rows);
+
+    // Automatically compact pre-existing truly empty interior rows inside the write lock
+    // (re-reads fresh sheet inside lock so concurrent writes can never be touched).
+    if (findTrulyEmptyRowNums(rawValues).length > 0) {
+      scheduleSafeBlankRowCompaction(spreadsheetId);
+    }
+
     return rows;
   })();
 
@@ -798,9 +1092,9 @@ export async function replaceKategoriLaporanRowsForItem(
     const rawValues = await fetchKategoriRangeWithLazyEnsure(token, spreadsheetId);
     const existingAll = parseValuesToRows(rawValues);
     const targetUpper = cleanItemId.toUpperCase();
-    const matchingExisting = existingAll.filter(
-      entry => entry.data.itemId.toUpperCase() === targetUpper
-    );
+    const matchingExisting = existingAll
+      .filter(entry => entry.data.itemId.toUpperCase() === targetUpper && entry.sheetRowNum >= 2)
+      .sort((a, b) => a.sheetRowNum - b.sheetRowNum);
 
     if (options?.onlyIfTracked && matchingExisting.length === 0) {
       setKategoriRowsCache(spreadsheetId, existingAll.map(e => e.data));
@@ -815,45 +1109,78 @@ export async function replaceKategoriLaporanRowsForItem(
       return { success: true, skipped: true, reason: 'manual_preserved', writtenCount: 0 };
     }
 
-    const clearedRowNums = new Set<number>();
-    if (matchingExisting.length > 0) {
-      const rangesToClear = matchingExisting.map(entry => {
-        clearedRowNums.add(entry.sheetRowNum);
-        return `${KATEGORI_LAPORAN_SHEET}!A${entry.sheetRowNum}:J${entry.sheetRowNum}`;
-      });
-      const clearRes = await fetch(
-        `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values:batchClear`,
-        {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${token}`,
-            'Content-Type': 'application/json'
-          },
-          body: JSON.stringify({ ranges: rangesToClear }),
-          signal: AbortSignal.timeout(12000)
-        }
-      );
-      if (!clearRes.ok) {
-        const errText = await clearRes.text().catch(() => '');
-        throw new Error(`Gagal membersihkan baris lama ${KATEGORI_LAPORAN_SHEET}: ${errText.slice(0, 200)}`);
-      }
-    }
-
     const remainingRows = existingAll
       .filter(entry => entry.data.itemId.toUpperCase() !== targetUpper)
       .map(entry => entry.data);
 
+    const existingEmptyRows = findTrulyEmptyRowNums(rawValues);
+
+    // Case 1: Deleting all rows for this item (physical descending deleteDimension)
     if (newRows.length === 0) {
+      const rowsToDelete = [
+        ...matchingExisting.map(e => e.sheetRowNum),
+        ...existingEmptyRows
+      ];
+      if (rowsToDelete.length > 0) {
+        await deleteKategoriPhysicalRows(token, spreadsheetId, rowsToDelete);
+      }
       setKategoriRowsCache(spreadsheetId, remainingRows);
       return { success: true, writtenCount: 0 };
     }
 
-    const anchorRow = computeLastNonEmptyRowExcluding(rawValues, clearedRowNums);
+    // Case 2: Exact same row count -> safe in-place batchUpdate (no clear, no delete, no row shift)
+    if (matchingExisting.length > 0 && newRows.length === matchingExisting.length) {
+      await updateKategoriRowsInPlace(
+        token,
+        spreadsheetId,
+        matchingExisting.map((entry, idx) => ({
+          sheetRowNum: entry.sheetRowNum,
+          row: newRows[idx]
+        }))
+      );
+
+      // Compact pre-existing empty interior rows after in-place update succeeds (non-blocking)
+      if (existingEmptyRows.length > 0) {
+        try {
+          await deleteKategoriPhysicalRows(token, spreadsheetId, existingEmptyRows);
+        } catch (compactErr: any) {
+          console.warn(
+            '[KategoriLaporan] Non-blocking compaction after in-place update warning:',
+            compactErr?.message || compactErr
+          );
+        }
+      }
+
+      setKategoriRowsCache(spreadsheetId, [...remainingRows, ...newRows]);
+      return { success: true, writtenCount: newRows.length };
+    }
+
+    // Case 3: New item OR row count changed -> WRITE FIRST (append strictly below last non-empty row),
+    // then atomically DELETE old rows + any pre-existing empty interior rows in descending order.
+    const anchorRow = computeLastNonEmptyRowExcluding(rawValues);
     const appendRes = await appendKategoriRowsSafe(token, spreadsheetId, newRows, anchorRow);
 
     if (!appendRes.ok) {
       const errText = await appendRes.text().catch(() => '');
       throw new Error(`Gagal menambahkan baris ${KATEGORI_LAPORAN_SHEET}: ${errText.slice(0, 200)}`);
+    }
+
+    const oldRowNums = matchingExisting.map(e => e.sheetRowNum);
+    const rowsToDeleteAfterWrite = [...oldRowNums, ...existingEmptyRows];
+    if (rowsToDeleteAfterWrite.length > 0) {
+      if (oldRowNums.length > 0) {
+        await deleteKategoriPhysicalRows(token, spreadsheetId, rowsToDeleteAfterWrite);
+      } else {
+        // Pure insert: compaction of old empty rows is best-effort and non-blocking
+        try {
+          await deleteKategoriPhysicalRows(token, spreadsheetId, existingEmptyRows);
+        } catch (compactErr: any) {
+          console.warn(
+            '[KategoriLaporan] Non-blocking compaction after insert warning:',
+            compactErr?.message || compactErr
+          );
+        }
+      }
     }
 
     setKategoriRowsCache(spreadsheetId, [...remainingRows, ...newRows]);
@@ -890,6 +1217,7 @@ export async function deleteKategoriLaporanRows(
     if (readRes.status === 400) {
       // Sheet tab does not exist yet — nothing to delete
       unmarkKategoriSheetEnsured(spreadsheetId);
+      kategoriSheetIdCache.delete(spreadsheetId);
       setKategoriRowsCache(spreadsheetId, []);
       return { success: true, clearedCount: 0 };
     }
@@ -901,38 +1229,25 @@ export async function deleteKategoriLaporanRows(
 
     markKategoriSheetEnsured(spreadsheetId);
     const readJson: any = await readRes.json();
-    const existingAll = parseValuesToRows(readJson?.values || []);
+    const rawValues: any[][] = Array.isArray(readJson?.values) ? readJson.values : [];
+    const existingAll = parseValuesToRows(rawValues);
     const matched = existingAll.filter(entry => {
+      if (entry.sheetRowNum < 2) return false;
       if (cleanItemId && entry.data.itemId.toUpperCase() === cleanItemId) return true;
       if (cleanReqUid && entry.data.requestUid.toUpperCase() === cleanReqUid) return true;
       return false;
     });
 
-    if (matched.length === 0) {
+    const matchedRowSet = new Set<number>(matched.map(entry => entry.sheetRowNum));
+    const existingEmptyRows = findTrulyEmptyRowNums(rawValues, matchedRowSet);
+    const rowsToDelete = [...matchedRowSet, ...existingEmptyRows];
+
+    if (rowsToDelete.length === 0) {
       setKategoriRowsCache(spreadsheetId, existingAll.map(e => e.data));
       return { success: true, clearedCount: 0 };
     }
 
-    const rangesToClear = matched.map(
-      entry => `${KATEGORI_LAPORAN_SHEET}!A${entry.sheetRowNum}:J${entry.sheetRowNum}`
-    );
-    const clearRes = await fetch(
-      `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values:batchClear`,
-      {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${token}`,
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify({ ranges: rangesToClear }),
-        signal: AbortSignal.timeout(12000)
-      }
-    );
-
-    if (!clearRes.ok) {
-      const errText = await clearRes.text().catch(() => '');
-      throw new Error(`Gagal menghapus baris ${KATEGORI_LAPORAN_SHEET}: ${errText.slice(0, 200)}`);
-    }
+    await deleteKategoriPhysicalRows(token, spreadsheetId, rowsToDelete);
 
     const remainingRows = existingAll
       .filter(entry => {

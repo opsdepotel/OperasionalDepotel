@@ -3,6 +3,11 @@ import { getServerAccessToken } from '../lib/serverGoogleAuth.js';
 import { readServerConfig } from './expressApp.js';
 import { requireFirebaseAuth, resolveUserRole } from './authMiddleware.js';
 import { Role } from '../types.js';
+import {
+  deleteSharedServerCache,
+  getSharedServerCache,
+  setSharedServerCache
+} from './firestoreServerCache.js';
 
 export const historyRouter = express.Router();
 
@@ -16,13 +21,83 @@ interface CachedHistoryData {
   spreadsheetId: string;
 }
 
+interface SerializedHistorySnapshot {
+  all: any[];
+  uidToApplicantEmail: Array<[string, string]>;
+  closedUids: string[];
+}
+
 let cache: CachedHistoryData | null = null;
-const CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutes TTL (invalidated immediately on /api/history/invalidate)
+let lastHistorySpreadsheetId = '';
+const CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutes RAM TTL (invalidated immediately on /api/history/invalidate)
+const SHARED_HISTORY_CACHE_TTL_MS = 15 * 60 * 1000; // 15 minutes shared Firestore TTL (anti cold-start)
 const FORCE_REFRESH_COOLDOWN_MS = 10 * 1000; // 10 seconds cooldown to protect Google Sheets quota & Vercel CPU on rapid refreshes
 const inFlightHistoryFetches = new Map<string, Promise<CachedHistoryData>>();
 
-export function invalidateHistoryCache(): void {
+function getHistorySharedCacheKey(spreadsheetId?: string): string {
+  const sid = (spreadsheetId || lastHistorySpreadsheetId || readServerConfig().spreadsheetId || 'default').trim();
+  return `history_snapshot_${sid}`;
+}
+
+function hydrateHistoryFromSnapshot(
+  spreadsheetId: string,
+  snapshot: SerializedHistorySnapshot,
+  timestamp: number
+): CachedHistoryData {
+  const all = Array.isArray(snapshot.all) ? snapshot.all : [];
+  const uidToApplicantEmail = new Map<string, string>(
+    Array.isArray(snapshot.uidToApplicantEmail) ? snapshot.uidToApplicantEmail : []
+  );
+  const closedUids = new Set<string>(
+    Array.isArray(snapshot.closedUids) ? snapshot.closedUids : []
+  );
+  const active: any[] = [];
+  const byUid = new Map<string, any[]>();
+
+  for (const record of all) {
+    const rUid = String(record?.requestUid || '').trim().toUpperCase();
+    const iUid = String(record?.itemUid || '').trim().toUpperCase();
+    if (rUid) {
+      if (!byUid.has(rUid)) byUid.set(rUid, []);
+      byUid.get(rUid)!.push(record);
+    }
+    if (iUid && iUid !== rUid) {
+      if (!byUid.has(iUid)) byUid.set(iUid, []);
+      byUid.get(iUid)!.push(record);
+    }
+    if (!rUid || !closedUids.has(rUid)) {
+      active.push(record);
+    }
+  }
+
+  return {
+    all,
+    active,
+    byUid,
+    uidToApplicantEmail,
+    closedUids,
+    timestamp,
+    spreadsheetId
+  };
+}
+
+function persistHistorySnapshotToSharedCache(data: CachedHistoryData): void {
+  const snapshot: SerializedHistorySnapshot = {
+    all: data.all,
+    uidToApplicantEmail: Array.from(data.uidToApplicantEmail.entries()),
+    closedUids: Array.from(data.closedUids.values())
+  };
+  void setSharedServerCache(
+    getHistorySharedCacheKey(data.spreadsheetId),
+    snapshot,
+    SHARED_HISTORY_CACHE_TTL_MS
+  );
+}
+
+export function invalidateHistoryCache(spreadsheetId?: string): void {
+  const targetSid = spreadsheetId || cache?.spreadsheetId || lastHistorySpreadsheetId || undefined;
   cache = null;
+  void deleteSharedServerCache(getHistorySharedCacheKey(targetSid));
 }
 
 const MAX_HISTORY_PATCH_RECORDS = 500;
@@ -102,6 +177,7 @@ export function patchHistoryCacheOnRequestChange(params: {
       }
     }
     cache.timestamp = Date.now();
+    persistHistorySnapshotToSharedCache(cache);
     return true;
   }
 
@@ -132,6 +208,7 @@ export function patchHistoryCacheOnRequestChange(params: {
   }
 
   cache.timestamp = Date.now();
+  persistHistorySnapshotToSharedCache(cache);
   return true;
 }
 
@@ -143,7 +220,7 @@ export function patchHistoryCacheAppendHistories(params: {
   if (params.spreadsheetId && cache.spreadsheetId !== params.spreadsheetId) return false;
   if (!Array.isArray(params.records) || params.records.length === 0) return true;
   if (params.records.length > MAX_HISTORY_PATCH_RECORDS) {
-    invalidateHistoryCache();
+    invalidateHistoryCache(params.spreadsheetId);
     return false;
   }
 
@@ -169,10 +246,12 @@ export function patchHistoryCacheAppendHistories(params: {
   }
 
   cache.timestamp = Date.now();
+  persistHistorySnapshotToSharedCache(cache);
   return true;
 }
 
 async function getOrRefreshHistoryCache(spreadsheetId: string, force = false): Promise<CachedHistoryData> {
+  lastHistorySpreadsheetId = spreadsheetId;
   const now = Date.now();
   if (cache && cache.spreadsheetId === spreadsheetId) {
     const ageMs = now - cache.timestamp;
@@ -184,7 +263,7 @@ async function getOrRefreshHistoryCache(spreadsheetId: string, force = false): P
     }
   }
 
-  // Coalesce simultaneous requests for the same spreadsheetId into a single Google Sheets batchGet call
+  // Coalesce simultaneous requests for the same spreadsheetId into a single fetch
   const forceKey = `${spreadsheetId}:force`;
   const normalKey = `${spreadsheetId}:normal`;
   const existingInFlight = force
@@ -195,7 +274,21 @@ async function getOrRefreshHistoryCache(spreadsheetId: string, force = false): P
   }
 
   const flightKey = force ? forceKey : normalKey;
-  const fetchPromise = fetchFreshHistoryCache(spreadsheetId).finally(() => {
+  const fetchPromise = (async (): Promise<CachedHistoryData> => {
+    // L2: Check shared Firestore cache on RAM cold-start when not force-refreshing
+    if (!force) {
+      const shared = await getSharedServerCache<SerializedHistorySnapshot>(
+        getHistorySharedCacheKey(spreadsheetId)
+      );
+      if (shared?.data && Array.isArray(shared.data.all)) {
+        const hydrated = hydrateHistoryFromSnapshot(spreadsheetId, shared.data, Date.now());
+        cache = hydrated;
+        return hydrated;
+      }
+    }
+    // L3: Fetch fresh from Google Sheets and persist to shared Firestore cache
+    return fetchFreshHistoryCache(spreadsheetId);
+  })().finally(() => {
     inFlightHistoryFetches.delete(flightKey);
   });
   inFlightHistoryFetches.set(flightKey, fetchPromise);
@@ -345,6 +438,7 @@ async function fetchFreshHistoryCache(spreadsheetId: string): Promise<CachedHist
     spreadsheetId
   };
 
+  persistHistorySnapshotToSharedCache(cache);
   return cache;
 }
 
@@ -556,7 +650,11 @@ historyRouter.post(
   '/invalidate',
   requireFirebaseAuth,
   (req, res) => {
-    invalidateHistoryCache();
+    const spreadsheetId =
+      (typeof req.body?.spreadsheetId === 'string' && req.body.spreadsheetId.trim()) ||
+      (typeof req.query?.spreadsheetId === 'string' && req.query.spreadsheetId.trim()) ||
+      undefined;
+    invalidateHistoryCache(spreadsheetId);
     return res.json({
       success: true,
       message: 'History cache invalidated successfully.'

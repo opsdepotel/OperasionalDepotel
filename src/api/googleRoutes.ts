@@ -18,7 +18,9 @@ import {
   MirrorSafetyGuardResult,
   PersistedMirrorBackupMeta,
   buildPhotoIdReplacementMap,
+  computeIncrementalBackupCutoffIso,
   evaluateMirrorSafetyGuard,
+  extractHistoricalPhotoIdMap,
   findFixedMirrorSpreadsheet,
   formatWibDateKey,
   getMirrorBackupSpreadsheetTitle,
@@ -301,6 +303,7 @@ googleAuthRouter.post('/upload-receipt', async (req, res) => {
 
     try {
       let file;
+      let uploadedToParentFolder = Boolean(fileMetadata.parents && fileMetadata.parents.length > 0);
       try {
         file = await drive.files.create({
           requestBody: fileMetadata,
@@ -310,6 +313,7 @@ googleAuthRouter.post('/upload-receipt', async (req, res) => {
         });
       } catch (parentErr: any) {
         console.warn('Upload with parent folder failed, attempting Drive root upload:', parentErr.message || parentErr);
+        uploadedToParentFolder = false;
         delete fileMetadata.parents;
         const rootStream = new stream.PassThrough();
         rootStream.end(buffer);
@@ -324,7 +328,9 @@ googleAuthRouter.post('/upload-receipt', async (req, res) => {
       fileId = file.data.id || '';
       viewUrl = file.data.webViewLink || (fileId ? `https://drive.google.com/file/d/${fileId}/view` : '');
 
-      if (fileId) {
+      // Active parent folder already grants public reader inheritance (anyone: reader).
+      // Only set per-file permission if upload fell back to Drive root (saves 1 Drive API call per upload).
+      if (fileId && !uploadedToParentFolder) {
         try {
           await drive.permissions.create({
             fileId,
@@ -364,6 +370,7 @@ googleAuthRouter.post('/upload-receipt', async (req, res) => {
           saBufferStream.end(buffer);
 
           let saFile;
+          let saUploadedToParentFolder = Boolean(saMetadata.parents && saMetadata.parents.length > 0);
           try {
             saFile = await saDrive.files.create({
               requestBody: saMetadata,
@@ -373,6 +380,7 @@ googleAuthRouter.post('/upload-receipt', async (req, res) => {
             });
           } catch (saParentErr: any) {
             console.warn('Service Account upload with parent folder failed, attempting Drive root upload:', saParentErr.message || saParentErr);
+            saUploadedToParentFolder = false;
             delete saMetadata.parents;
             const saRootStream = new stream.PassThrough();
             saRootStream.end(buffer);
@@ -387,7 +395,7 @@ googleAuthRouter.post('/upload-receipt', async (req, res) => {
           const saFileId = saFile.data.id || '';
           const saViewUrl = saFile.data.webViewLink || (saFileId ? `https://drive.google.com/file/d/${saFileId}/view` : '');
 
-          if (saFileId) {
+          if (saFileId && !saUploadedToParentFolder) {
             try {
               await saDrive.permissions.create({
                 fileId: saFileId,
@@ -443,6 +451,8 @@ let backupInFlightLock = false;
 let lastServerMirrorFolderId: string | null = null;
 let lastServerMirrorMeta: PersistedMirrorBackupMeta | null = null;
 let lastServerMirrorSheet: { id: string; name: string; webViewLink?: string; modifiedTime?: string } | null = null;
+let lastServerMirrorStatusFetchedAt = 0;
+const MIRROR_STATUS_CACHE_TTL_MS = 60 * 1000; // 1 minute lightweight status cache
 
 function constantTimeSecretMatches(candidate: string, expected: string): boolean {
   const hashA = crypto.createHash('sha256').update(candidate, 'utf8').digest();
@@ -516,11 +526,93 @@ async function getFolderFilesCached(
   return files;
 }
 
+const INCREMENTAL_BACKUP_SAFETY_BUFFER_HOURS = 48;
+
+function escapeDriveQueryValue(value: string): string {
+  return String(value || '')
+    .replace(/\\/g, '\\\\')
+    .replace(/'/g, "\\'");
+}
+
+/**
+ * Lists only non-folder files in a Google Drive folder modified on or after `sinceIso` (RFC3339).
+ * Reduces Drive API listing calls from ~26+ pages down to typically 1 page during incremental backup.
+ */
+async function listFolderFilesModifiedSince(
+  drive: any,
+  folderId: string,
+  sinceIso: string
+): Promise<DriveFileBasic[]> {
+  if (!isValidGoogleDriveId(folderId)) {
+    throw new Error('Format ID folder Google Drive tidak valid.');
+  }
+  const safeIso = escapeDriveQueryValue(sinceIso);
+  const files: DriveFileBasic[] = [];
+  let pageToken: string | undefined = undefined;
+  do {
+    const listRes: any = await drive.files.list({
+      q: `'${folderId}' in parents and mimeType != 'application/vnd.google-apps.folder' and trashed = false and modifiedTime >= '${safeIso}'`,
+      pageSize: 1000,
+      pageToken,
+      supportsAllDrives: true,
+      includeItemsFromAllDrives: true,
+      fields: 'nextPageToken, files(id, name, mimeType, modifiedTime)'
+    });
+    const batch = (listRes.data.files as DriveFileBasic[]) || [];
+    files.push(...batch);
+    pageToken = listRes.data.nextPageToken || undefined;
+  } while (pageToken);
+  return files;
+}
+
+/**
+ * Verifies in batched queries (20 names per call) whether any candidate filenames already exist
+ * anywhere in `folderId` (even older than the incremental window), preventing duplicate copies.
+ */
+async function findExistingFilesByNamesInFolder(
+  drive: any,
+  folderId: string,
+  fileNames: string[]
+): Promise<Map<string, string>> {
+  const existingMap = new Map<string, string>();
+  if (!isValidGoogleDriveId(folderId) || !Array.isArray(fileNames) || fileNames.length === 0) {
+    return existingMap;
+  }
+  const uniqueNames = Array.from(new Set(fileNames.map((n) => String(n || '').trim()).filter(Boolean)));
+  const batchSize = 20;
+
+  for (let i = 0; i < uniqueNames.length; i += batchSize) {
+    const chunk = uniqueNames.slice(i, i + batchSize);
+    const nameClauses = chunk.map((name) => `name = '${escapeDriveQueryValue(name)}'`).join(' or ');
+    let pageToken: string | undefined = undefined;
+    do {
+      const listRes: any = await drive.files.list({
+        q: `'${folderId}' in parents and mimeType != 'application/vnd.google-apps.folder' and trashed = false and (${nameClauses})`,
+        pageSize: 1000,
+        pageToken,
+        supportsAllDrives: true,
+        includeItemsFromAllDrives: true,
+        fields: 'nextPageToken, files(id, name)'
+      });
+      const batch = (listRes.data.files as DriveFileBasic[]) || [];
+      for (const f of batch) {
+        if (f.name && f.id && !existingMap.has(f.name)) {
+          existingMap.set(f.name, f.id);
+        }
+      }
+      pageToken = listRes.data.nextPageToken || undefined;
+    } while (pageToken);
+  }
+
+  return existingMap;
+}
+
 async function resolveExistingMirrorSheet(
   drive: any,
   existingFilesInBackup: DriveFileBasic[],
   masterSpreadsheetName: string,
-  configuredBackupSpreadsheetId?: string
+  configuredBackupSpreadsheetId?: string,
+  targetBackupFolderId?: string
 ): Promise<DriveFileBasic | null> {
   const envConfiguredId = String(configuredBackupSpreadsheetId || process.env.BACKUP_SPREADSHEET_ID || DEFAULT_BACKUP_SPREADSHEET_ID).trim();
 
@@ -546,8 +638,31 @@ async function resolveExistingMirrorSheet(
     }
   }
 
-  const found = findFixedMirrorSpreadsheet(existingFilesInBackup, masterSpreadsheetName);
+  let candidateSheets = existingFilesInBackup;
+  if ((!candidateSheets || candidateSheets.length === 0) && targetBackupFolderId && isValidGoogleDriveId(targetBackupFolderId)) {
+    try {
+      const sheetListRes: any = await drive.files.list({
+        q: `'${targetBackupFolderId}' in parents and mimeType = '${GOOGLE_SHEETS_MIME}' and trashed = false`,
+        pageSize: 50,
+        supportsAllDrives: true,
+        includeItemsFromAllDrives: true,
+        fields: 'files(id, name, mimeType, webViewLink, modifiedTime, description)'
+      });
+      candidateSheets = (sheetListRes?.data?.files as DriveFileBasic[]) || [];
+    } catch (sheetListErr: any) {
+      console.warn('[backup] Lightweight mirror sheet query failed:', sheetListErr?.message || sheetListErr);
+    }
+  }
+
+  const found = findFixedMirrorSpreadsheet(candidateSheets, masterSpreadsheetName);
   if (!found?.id) return null;
+
+  if (found.description !== undefined) {
+    return {
+      ...found,
+      webViewLink: found.webViewLink || `https://docs.google.com/spreadsheets/d/${found.id}/edit`
+    };
+  }
 
   try {
     const fullMeta = await drive.files.get({
@@ -584,6 +699,7 @@ async function runMirrorDriveBackup(params: {
   maxPhotos: number;
   forceRefresh: boolean;
   forceRun?: boolean;
+  forceFullScan?: boolean;
   priorCopiedPhotos?: number;
   priorFailedPhotos?: number;
 }) {
@@ -601,6 +717,7 @@ async function runMirrorDriveBackup(params: {
     maxPhotos,
     forceRefresh,
     forceRun = false,
+    forceFullScan = false,
     priorCopiedPhotos = 0,
     priorFailedPhotos = 0
   } = params;
@@ -665,32 +782,14 @@ async function runMirrorDriveBackup(params: {
     spreadsheetName = sheetMetaResult.data.name;
   }
 
-  // 3. List files in source & backup folders in parallel (cuts Drive listing latency in half)
-  const listFoldersStartedAt = Date.now();
-  const [sourceAllFiles, existingAllInBackup] = await Promise.all([
-    getFolderFilesCached(drive, sourceFolderId, forceRefresh).catch((listErr) => {
-      console.warn('Could not list files in source folder:', listErr);
-      return [] as DriveFileBasic[];
-    }),
-    getFolderFilesCached(drive, targetBackupFolderId, forceRefresh).catch((existErr) => {
-      console.warn('Could not list existing files in target backup folder:', existErr);
-      return [] as DriveFileBasic[];
-    })
-  ]);
-  const listFoldersMs = Date.now() - listFoldersStartedAt;
-
-  const sourcePhotos = sourceAllFiles.filter((f) => f.mimeType !== GOOGLE_SHEETS_MIME);
-  const existingBackupPhotos = existingAllInBackup.filter((f) => f.mimeType !== GOOGLE_SHEETS_MIME);
-
-  const existingNamesSet = new Set(existingBackupPhotos.map((f) => f.name));
-  const newPhotosToCopy = sourcePhotos.filter((f) => !existingNamesSet.has(f.name));
-
-  // Locate the single fixed 1-on-1 Mirror Backup Spreadsheet
+  // 2.5 Locate the single fixed 1-on-1 Mirror Backup Spreadsheet BEFORE listing photos
+  // so we can read its last successful timestamp and enable Incremental Scan (1-3 API calls instead of ~52).
   const existingMirror = await resolveExistingMirrorSheet(
     drive,
-    existingAllInBackup,
+    [],
     spreadsheetName,
-    backupSpreadsheetId
+    backupSpreadsheetId,
+    targetBackupFolderId
   );
   const persistedMeta = parseMirrorMetadataFromDescription(existingMirror?.description);
   const expectedMirrorName = getMirrorBackupSpreadsheetTitle(spreadsheetName);
@@ -707,7 +806,104 @@ async function runMirrorDriveBackup(params: {
   if (persistedMeta) {
     lastServerMirrorFolderId = targetBackupFolderId;
     lastServerMirrorMeta = persistedMeta;
+    lastServerMirrorStatusFetchedAt = Date.now();
   }
+
+  // 3. Decide Incremental vs Full Scan automatically:
+  // Use Incremental mode (modifiedTime >= lastBackup - 48h) whenever the previous backup completed
+  // with 0 remaining photos; otherwise safely fall back to Full Scan.
+  const incrementalCutoffIso =
+    !forceFullScan &&
+    Boolean(existingMirror) &&
+    persistedMeta &&
+    persistedMeta.status === 'SUCCESS' &&
+    persistedMeta.remainingPhotos === 0
+      ? computeIncrementalBackupCutoffIso(persistedMeta.timestamp, INCREMENTAL_BACKUP_SAFETY_BUFFER_HOURS)
+      : null;
+
+  let useIncrementalScan = Boolean(incrementalCutoffIso);
+  const listFoldersStartedAt = Date.now();
+  let sourcePhotos: DriveFileBasic[] = [];
+  let existingBackupPhotos: DriveFileBasic[] = [];
+  let newPhotosToCopy: DriveFileBasic[] = [];
+  const backupFilesByName = new Map<string, string>();
+  let totalSourcePhotosCount = 0;
+  let alreadyPresentCount = 0;
+  const historicalSyncedBaseline = persistedMeta
+    ? Math.max(0, (persistedMeta.alreadyPresentPhotos || 0) + (persistedMeta.copiedPhotos || 0))
+    : 0;
+
+  if (useIncrementalScan && incrementalCutoffIso) {
+    try {
+      const [recentSourceAll, recentBackupAll] = await Promise.all([
+        listFolderFilesModifiedSince(drive, sourceFolderId, incrementalCutoffIso),
+        listFolderFilesModifiedSince(drive, targetBackupFolderId, incrementalCutoffIso)
+      ]);
+
+      sourcePhotos = recentSourceAll.filter((f) => f.mimeType !== GOOGLE_SHEETS_MIME);
+      existingBackupPhotos = recentBackupAll.filter((f) => f.mimeType !== GOOGLE_SHEETS_MIME);
+
+      for (const bf of existingBackupPhotos) {
+        if (bf.name && bf.id && !backupFilesByName.has(bf.name)) {
+          backupFilesByName.set(bf.name, bf.id);
+        }
+      }
+
+      const candidateNewPhotos = sourcePhotos.filter((f) => !backupFilesByName.has(f.name));
+
+      // Verify candidate filenames against the entire backup folder in batched queries (prevents duplicate copies
+      // if an older source file had its metadata touched recently)
+      if (candidateNewPhotos.length > 0) {
+        const olderMatches = await findExistingFilesByNamesInFolder(
+          drive,
+          targetBackupFolderId,
+          candidateNewPhotos.map((f) => f.name)
+        );
+        for (const [name, id] of olderMatches.entries()) {
+          if (!backupFilesByName.has(name)) {
+            backupFilesByName.set(name, id);
+          }
+        }
+      }
+
+      newPhotosToCopy = candidateNewPhotos.filter((f) => !backupFilesByName.has(f.name));
+      const recentAlreadyPresent = sourcePhotos.length - newPhotosToCopy.length;
+      alreadyPresentCount = Math.max(historicalSyncedBaseline, recentAlreadyPresent);
+      totalSourcePhotosCount = alreadyPresentCount + newPhotosToCopy.length;
+    } catch (incErr: any) {
+      console.warn('[backup] Incremental folder scan failed, falling back to full folder listing:', incErr?.message || incErr);
+      useIncrementalScan = false;
+      backupFilesByName.clear();
+    }
+  }
+
+  if (!useIncrementalScan) {
+    const [sourceAllFiles, existingAllInBackup] = await Promise.all([
+      getFolderFilesCached(drive, sourceFolderId, forceRefresh).catch((listErr) => {
+        console.warn('Could not list files in source folder:', listErr);
+        return [] as DriveFileBasic[];
+      }),
+      getFolderFilesCached(drive, targetBackupFolderId, forceRefresh).catch((existErr) => {
+        console.warn('Could not list existing files in target backup folder:', existErr);
+        return [] as DriveFileBasic[];
+      })
+    ]);
+
+    sourcePhotos = sourceAllFiles.filter((f) => f.mimeType !== GOOGLE_SHEETS_MIME);
+    existingBackupPhotos = existingAllInBackup.filter((f) => f.mimeType !== GOOGLE_SHEETS_MIME);
+
+    for (const bf of existingBackupPhotos) {
+      if (bf.name && bf.id && !backupFilesByName.has(bf.name)) {
+        backupFilesByName.set(bf.name, bf.id);
+      }
+    }
+
+    newPhotosToCopy = sourcePhotos.filter((f) => !backupFilesByName.has(f.name));
+    totalSourcePhotosCount = sourcePhotos.length;
+    alreadyPresentCount = sourcePhotos.length - newPhotosToCopy.length;
+  }
+
+  const listFoldersMs = Date.now() - listFoldersStartedAt;
 
   // Scan-only preview
   if (action === 'scan') {
@@ -720,6 +916,7 @@ async function runMirrorDriveBackup(params: {
         spreadsheetId,
         spreadsheetName,
         mirrorMode: '1-ON-1',
+        scanStrategy: useIncrementalScan ? 'INCREMENTAL' : 'FULL',
         expectedMirrorName,
         mirrorSheet: existingMirror
           ? {
@@ -730,8 +927,8 @@ async function runMirrorDriveBackup(params: {
             }
           : null,
         lastMirrorMeta: persistedMeta,
-        totalSourcePhotos: sourcePhotos.length,
-        alreadyInBackupPhotos: sourcePhotos.length - newPhotosToCopy.length,
+        totalSourcePhotos: totalSourcePhotosCount,
+        alreadyInBackupPhotos: alreadyPresentCount,
         newPhotosToCopy: newPhotosToCopy.length
       }
     };
@@ -768,9 +965,9 @@ async function runMirrorDriveBackup(params: {
             }
           : null,
         photosSummary: {
-          totalSource: sourcePhotos.length,
+          totalSource: totalSourcePhotosCount,
           copied: 0,
-          alreadyPresent: sourcePhotos.length,
+          alreadyPresent: totalSourcePhotosCount,
           failed: 0,
           remaining: 0
         },
@@ -781,6 +978,11 @@ async function runMirrorDriveBackup(params: {
 
   // Execute 1-on-1 Mirror Backup
   const details: string[] = [];
+  if (useIncrementalScan && incrementalCutoffIso) {
+    details.push(
+      `Mode Backup Incremental aktif (memindai foto berubah sejak ${incrementalCutoffIso} — hemat kuota Google Drive API).`
+    );
+  }
 
   // Step A: Incremental Photo Copy FIRST so newly copied photos are immediately included in Sheet link mapping
   const copyPhotosStartedAt = Date.now();
@@ -788,7 +990,6 @@ async function runMirrorDriveBackup(params: {
   let failedPhotosCount = 0;
   let processedPhotosCount = 0;
   let stoppedEarlyForTimeBudget = false;
-  const alreadyPresentCount = sourcePhotos.length - newPhotosToCopy.length;
   const safeMaxPhotos = Math.min(250, Math.max(1, Number(maxPhotos) || 25));
   const photosToProcess = copyPhotos ? newPhotosToCopy.slice(0, safeMaxPhotos) : [];
 
@@ -796,13 +997,6 @@ async function runMirrorDriveBackup(params: {
   // When also syncing the Mirror Spreadsheet in the same call, stop starting photo chunks at 22s
   // to guarantee ~38s headroom for Sheets batchGet/batchClear/batchUpdate.
   const photoTimeBudgetMs = copySpreadsheet ? 22_000 : 36_000;
-
-  const backupFilesByName = new Map<string, string>();
-  for (const bf of existingBackupPhotos) {
-    if (bf.name && bf.id && !backupFilesByName.has(bf.name)) {
-      backupFilesByName.set(bf.name, bf.id);
-    }
-  }
 
   if (copyPhotos && photosToProcess.length > 0) {
     const chunkSize = 5;
@@ -907,7 +1101,7 @@ async function runMirrorDriveBackup(params: {
       `Menyalin foto bukti: ${copiedPhotosCount} baru berhasil, ${alreadyPresentCount} sudah ada sebelumnya${failedPhotosCount > 0 ? `, ${failedPhotosCount} gagal` : ''}.${remainingToCopy > 0 ? ` Tersisa ${remainingToCopy} foto antrean berikutnya${stoppedEarlyForTimeBudget ? ' (dijeda aman sebelum batas waktu server)' : ''}.` : ''}`
     );
   } else if (copyPhotos) {
-    details.push(`Semua foto bukti (${sourcePhotos.length} berkas) sudah lengkap ada di Google Drive cadangan.`);
+    details.push(`Semua foto bukti (${totalSourcePhotosCount} berkas) sudah lengkap ada di Google Drive cadangan.`);
   }
 
   const copyPhotosMs = Date.now() - copyPhotosStartedAt;
@@ -933,8 +1127,8 @@ async function runMirrorDriveBackup(params: {
     let targetMirrorLink = existingMirror?.webViewLink;
     let isNewMirror = false;
 
-    // Build complete 100% photo ID replacement map (all historical + newly copied photos)
-    const photoIdMap = buildPhotoIdReplacementMap(sourcePhotos, backupFilesByName);
+    // Build photo ID replacement map for scanned photos (merged with historical mirror mappings below when incremental)
+    const scannedPhotoIdMap = buildPhotoIdReplacementMap(sourcePhotos, backupFilesByName);
 
     if (!targetMirrorId) {
       // First-time creation of the SINGLE fixed 1-on-1 Mirror Backup Spreadsheet
@@ -1060,6 +1254,7 @@ async function runMirrorDriveBackup(params: {
         };
         lastServerMirrorFolderId = targetBackupFolderId;
         lastServerMirrorMeta = blockedMeta;
+        lastServerMirrorStatusFetchedAt = Date.now();
         await drive.files
           .update({
             fileId: targetMirrorId,
@@ -1088,7 +1283,7 @@ async function runMirrorDriveBackup(params: {
               isNewMirror: false
             },
             photosSummary: {
-              totalSource: sourcePhotos.length,
+              totalSource: totalSourcePhotosCount,
               copied: copiedPhotosCount,
               alreadyPresent: alreadyPresentCount,
               failed: failedPhotosCount,
@@ -1135,6 +1330,20 @@ async function runMirrorDriveBackup(params: {
       }
       return true;
     };
+
+    // Merge historical Master->Backup photo mappings (extracted from existing Mirror tabs at 0 Drive API cost)
+    // with authoritative recent mappings from the incremental/full scan so 100% of photo links stay pointed to Backup Drive.
+    const photoIdMap = new Map<string, string>();
+    if (useIncrementalScan && !isNewMirror) {
+      const recentSourceIds = new Set(sourcePhotos.map((f) => f.id));
+      const historicalMap = extractHistoricalPhotoIdMap(masterRowsByTab, backupRowsByTab, recentSourceIds);
+      for (const [masterId, backupId] of historicalMap.entries()) {
+        photoIdMap.set(masterId, backupId);
+      }
+    }
+    for (const [masterId, backupId] of scannedPhotoIdMap.entries()) {
+      photoIdMap.set(masterId, backupId);
+    }
 
     // Rewrite 100% of Master photo File IDs -> Backup photo File IDs directly in server memory,
     // and only clear/write tabs that actually changed (massive speedup on Google Sheets API).
@@ -1230,7 +1439,9 @@ async function runMirrorDriveBackup(params: {
         ? persistedMeta.failedPhotos + failedPhotosCount
         : failedPhotosCount;
     const baselineAlreadyPresent = isFinalSheetAfterPhotoBatches
-      ? Math.max(0, alreadyPresentCount - safePriorCopied)
+      ? useIncrementalScan
+        ? historicalSyncedBaseline
+        : Math.max(0, alreadyPresentCount - safePriorCopied)
       : isSameNightContinuation
         ? persistedMeta.alreadyPresentPhotos
         : alreadyPresentCount;
@@ -1252,6 +1463,7 @@ async function runMirrorDriveBackup(params: {
     };
     lastServerMirrorFolderId = targetBackupFolderId;
     lastServerMirrorMeta = finalMeta;
+    lastServerMirrorStatusFetchedAt = Date.now();
     lastServerMirrorSheet = {
       id: targetMirrorId,
       name: targetMirrorName,
@@ -1280,6 +1492,7 @@ async function runMirrorDriveBackup(params: {
       success: true,
       mode,
       mirrorMode: '1-ON-1',
+      scanStrategy: useIncrementalScan ? 'INCREMENTAL' : 'FULL',
       timestamp: new Date().toISOString(),
       wibDate: todayWib,
       backupFolderId: targetBackupFolderId,
@@ -1289,7 +1502,7 @@ async function runMirrorDriveBackup(params: {
       syncedTabs: syncedTabsCount,
       replacedLinks: totalReplacedLinks,
       photosSummary: {
-        totalSource: sourcePhotos.length,
+        totalSource: totalSourcePhotosCount,
         copied: copiedPhotosCount,
         alreadyPresent: alreadyPresentCount,
         failed: failedPhotosCount,
@@ -1321,43 +1534,104 @@ googleAuthRouter.get(
       const targetBackupFolderId = String(req.query.targetBackupFolderId || DEFAULT_BACKUP_TARGET_FOLDER_ID).trim();
       const spreadsheetId = String(req.query.spreadsheetId || DEFAULT_MASTER_SPREADSHEET_ID).trim();
 
+      const forceRefreshStatus = String(req.query.forceRefresh || '').toLowerCase() === 'true';
       let mirrorSheet = lastServerMirrorFolderId === targetBackupFolderId ? lastServerMirrorSheet : null;
       let lastBackup = lastServerMirrorFolderId === targetBackupFolderId ? lastServerMirrorMeta : null;
+      const isStatusCacheFresh =
+        !forceRefreshStatus &&
+        lastServerMirrorFolderId === targetBackupFolderId &&
+        Boolean(mirrorSheet) &&
+        Date.now() - lastServerMirrorStatusFetchedAt < MIRROR_STATUS_CACHE_TTL_MS;
 
-      const authObj = await getServerGoogleAuth();
-      if (authObj && isValidGoogleDriveId(targetBackupFolderId) && isValidGoogleDriveId(spreadsheetId)) {
-        try {
-          const drive = createLightDriveClient(authObj.auth);
-          let masterName = 'Operasional Perusahaan DB';
+      if (!isStatusCacheFresh) {
+        const authObj = await getServerGoogleAuth();
+        if (authObj && isValidGoogleDriveId(targetBackupFolderId) && isValidGoogleDriveId(spreadsheetId)) {
           try {
-            const masterRes = await drive.files.get({
-              fileId: spreadsheetId,
-              supportsAllDrives: true,
-              fields: 'id, name'
-            });
-            masterName = masterRes.data?.name || masterName;
-          } catch {}
+            const drive = createLightDriveClient(authObj.auth);
+            const configuredMirrorId = String(
+              process.env.BACKUP_SPREADSHEET_ID || DEFAULT_BACKUP_SPREADSHEET_ID
+            ).trim();
 
-          const forceRefreshStatus = String(req.query.forceRefresh || '').toLowerCase() === 'true';
-          const backupFiles = await getFolderFilesCached(drive, targetBackupFolderId, forceRefreshStatus);
-          const resolved = await resolveExistingMirrorSheet(drive, backupFiles, masterName);
-          if (resolved) {
-            mirrorSheet = {
-              id: resolved.id,
-              name: resolved.name,
-              webViewLink: resolved.webViewLink,
-              modifiedTime: resolved.modifiedTime
-            };
-            lastServerMirrorFolderId = targetBackupFolderId;
-            lastServerMirrorSheet = mirrorSheet;
-            const parsedMeta = parseMirrorMetadataFromDescription(resolved.description);
-            if (parsedMeta) {
-              lastBackup = parsedMeta;
-              lastServerMirrorMeta = parsedMeta;
+            let resolved: DriveFileBasic | null = null;
+
+            // Fast path: 1 direct files.get call on the fixed mirror spreadsheet ID
+            // (avoids listing tens of thousands of backed-up photos in targetBackupFolderId!)
+            if (configuredMirrorId && isValidGoogleDriveId(configuredMirrorId)) {
+              try {
+                const directRes = await drive.files.get({
+                  fileId: configuredMirrorId,
+                  supportsAllDrives: true,
+                  fields: 'id, name, mimeType, webViewLink, modifiedTime, description'
+                });
+                if (directRes?.data?.id) {
+                  resolved = {
+                    id: directRes.data.id,
+                    name: directRes.data.name || '[BACKUP] Operasional Perusahaan DB',
+                    mimeType: directRes.data.mimeType || GOOGLE_SHEETS_MIME,
+                    webViewLink:
+                      directRes.data.webViewLink ||
+                      `https://docs.google.com/spreadsheets/d/${directRes.data.id}/edit`,
+                    modifiedTime: directRes.data.modifiedTime,
+                    description: directRes.data.description
+                  };
+                }
+              } catch (directErr: any) {
+                console.warn(
+                  '[backup/status] Direct mirror sheet lookup failed, falling back to spreadsheet-only query:',
+                  directErr?.message || directErr
+                );
+              }
             }
+
+            // Fallback path: list ONLY Google Spreadsheets in the backup folder (1 tiny API call, never photos)
+            if (!resolved) {
+              let masterName = 'Operasional Perusahaan DB';
+              try {
+                const masterRes = await drive.files.get({
+                  fileId: spreadsheetId,
+                  supportsAllDrives: true,
+                  fields: 'id, name'
+                });
+                masterName = masterRes.data?.name || masterName;
+              } catch {}
+
+              const sheetListRes: any = await drive.files.list({
+                q: `'${targetBackupFolderId}' in parents and mimeType = '${GOOGLE_SHEETS_MIME}' and trashed = false`,
+                pageSize: 50,
+                supportsAllDrives: true,
+                includeItemsFromAllDrives: true,
+                fields: 'files(id, name, mimeType, webViewLink, modifiedTime, description)'
+              });
+              const sheetFiles = (sheetListRes?.data?.files as DriveFileBasic[]) || [];
+              const found = findFixedMirrorSpreadsheet(sheetFiles, masterName);
+              if (found?.id) {
+                resolved = {
+                  ...found,
+                  webViewLink:
+                    found.webViewLink || `https://docs.google.com/spreadsheets/d/${found.id}/edit`
+                };
+              }
+            }
+
+            if (resolved) {
+              mirrorSheet = {
+                id: resolved.id,
+                name: resolved.name,
+                webViewLink: resolved.webViewLink,
+                modifiedTime: resolved.modifiedTime
+              };
+              lastServerMirrorFolderId = targetBackupFolderId;
+              lastServerMirrorSheet = mirrorSheet;
+              lastServerMirrorStatusFetchedAt = Date.now();
+              const parsedMeta = parseMirrorMetadataFromDescription(resolved.description);
+              if (parsedMeta) {
+                lastBackup = parsedMeta;
+                lastServerMirrorMeta = parsedMeta;
+              }
+            }
+          } catch (lookupErr: any) {
+            console.warn('[backup/status] Non-blocking mirror lookup warning:', lookupErr?.message || lookupErr);
           }
-        } catch (lookupErr: any) {
-          console.warn('[backup/status] Non-blocking mirror lookup warning:', lookupErr?.message || lookupErr);
         }
       }
 
@@ -1427,6 +1701,7 @@ googleAuthRouter.post('/backup/scheduled', async (req, res) => {
       maxPhotos = 25,
       forceRefresh = true,
       force = false,
+      forceFullScan = false,
       priorCopiedPhotos = 0,
       priorFailedPhotos = 0
     } = req.body || {};
@@ -1444,6 +1719,7 @@ googleAuthRouter.post('/backup/scheduled', async (req, res) => {
       maxPhotos: Number(maxPhotos) || 25,
       forceRefresh: Boolean(forceRefresh),
       forceRun: Boolean(force),
+      forceFullScan: Boolean(forceFullScan),
       priorCopiedPhotos: Number(priorCopiedPhotos) || 0,
       priorFailedPhotos: Number(priorFailedPhotos) || 0
     });
@@ -1480,6 +1756,7 @@ googleAuthRouter.post(
       copyPhotos = true,
       maxPhotos = 50,
       forceRefresh = false,
+      forceFullScan = false,
       userToken
     } = req.body || {};
 
@@ -1519,7 +1796,8 @@ googleAuthRouter.post(
         copySpreadsheet: Boolean(copySpreadsheet),
         copyPhotos: Boolean(copyPhotos),
         maxPhotos: Number(maxPhotos) || 50,
-        forceRefresh: Boolean(forceRefresh)
+        forceRefresh: Boolean(forceRefresh),
+        forceFullScan: Boolean(forceFullScan)
       });
 
       return res.status(result.statusCode).json(result.payload);
