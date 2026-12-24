@@ -31,6 +31,7 @@ import {
   findOrCreateDatabase,
   findOrCreateFolder,
   fetchAllDatabaseTables,
+  FetchAllDatabaseTablesOptions,
   fetchHistoryForUid,
   fetchBudgetRequests,
   fetchBudgetRequestById,
@@ -1267,6 +1268,9 @@ export default function App() {
   const inFlightSyncPromiseRef = useRef<Promise<UserProfile[]> | null>(null);
   const lastSyncCompletedAtRef = useRef<number>(0);
   const lastSyncSheetIdRef = useRef<string | null>(null);
+  const lastSitesSyncedAtRef = useRef<number>(0);
+  const lastActivitiesSyncedAtRef = useRef<number>(0);
+  const lastManualRefreshAtRef = useRef<number>(0);
 
   // When auth completes for a new session/user, load spreadsheet & data once (silent token rotation does not re-trigger)
   useEffect(() => {
@@ -1508,9 +1512,18 @@ export default function App() {
     }
   };
 
-  const syncAllData = async (accessToken: string, sheetId: string, forceRefresh = false): Promise<UserProfile[]> => {
+  const syncAllData = async (
+    accessToken: string,
+    sheetId: string,
+    forceRefreshOrOptions: boolean | FetchAllDatabaseTablesOptions = false
+  ): Promise<UserProfile[]> => {
+    const isForced =
+      typeof forceRefreshOrOptions === 'boolean'
+        ? forceRefreshOrOptions
+        : Boolean(forceRefreshOrOptions.invalidateServerCache || forceRefreshOrOptions.forceHistoryRefresh);
+
     // Deduplicate concurrent non-forced syncAllData calls (e.g. initial load + login overlapping)
-    if (!forceRefresh && inFlightSyncPromiseRef.current) {
+    if (!isForced && inFlightSyncPromiseRef.current) {
       return inFlightSyncPromiseRef.current;
     }
 
@@ -1523,8 +1536,9 @@ export default function App() {
           sites: allSites,
           activities: allActs,
           resetDeviceLogs: allResetLogs,
-          itemReviewHistories: allHistories
-        } = await fetchAllDatabaseTables(accessToken, sheetId, forceRefresh);
+          itemReviewHistories: allHistories,
+          fetchedTables
+        } = await fetchAllDatabaseTables(accessToken, sheetId, forceRefreshOrOptions);
 
       // Pre-index item nominal sums by requestId in O(I) single pass
       const itemNominalSumByReqId = new Map<string, number>();
@@ -1554,22 +1568,35 @@ export default function App() {
       });
 
       const mergedProfs = allProfs && allProfs.length > 0 ? allProfs : mergeUserProfiles(profiles);
+      const syncNow = Date.now();
+      const didFetchSites = !fetchedTables || fetchedTables.site;
+      const didFetchActivities = !fetchedTables || fetchedTables.activity;
+      const didFetchResetLogs = !fetchedTables || fetchedTables.resetDeviceLog;
 
       const sortedReqs = synchronizedReqs.sort((a, b) => b.id.localeCompare(a.id));
       setRequests(sortedReqs); // Newest first
       setUsageItems(allItems);
       setProfiles(mergedProfs);
-      setSites(allSites);
-      setActivities(allActs);
-      setResetDeviceLogs(allResetLogs.sort((a, b) => b.id.localeCompare(a.id)));
       setItemReviewHistories(allHistories.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime()));
       safeSetJson('op_app_cached_requests', sortedReqs, 100);
       safeSetJson('op_app_cached_usage_items', allItems, 150);
       safeSetJson('op_app_cached_profiles', mergedProfs);
-      safeSetJson('op_app_cached_sites', allSites);
-      safeSetJson('op_app_cached_activities', allActs, 30);
-      safeSetJson('op_app_cached_reset_device_logs', allResetLogs, 30);
       safeSetJson('op_app_cached_item_review_histories', allHistories, 50);
+
+      if (didFetchSites) {
+        setSites(allSites);
+        safeSetJson('op_app_cached_sites', allSites);
+        lastSitesSyncedAtRef.current = syncNow;
+      }
+      if (didFetchActivities) {
+        setActivities(allActs);
+        safeSetJson('op_app_cached_activities', allActs, 30);
+        lastActivitiesSyncedAtRef.current = syncNow;
+      }
+      if (didFetchResetLogs) {
+        setResetDeviceLogs(allResetLogs.sort((a, b) => b.id.localeCompare(a.id)));
+        safeSetJson('op_app_cached_reset_device_logs', allResetLogs, 30);
+      }
 
       if (selectedRequest) {
         const freshReq = sortedReqs.find(r => r.id === selectedRequest.id);
@@ -1680,17 +1707,78 @@ export default function App() {
     return runSync;
   };
 
-  const handleManualRefresh = async () => {
-    if (!token || !spreadsheetId) return;
+  const MANUAL_REFRESH_COOLDOWN_MS = 8_000;
+  const SITE_SOFT_REFRESH_TTL_MS = 20 * 60 * 1000;
+  const ACTIVITY_SOFT_REFRESH_TTL_MS = 5 * 60 * 1000;
+
+  type ManualRefreshOptions = {
+    bypassCooldown?: boolean;
+    forceFull?: boolean;
+    overrideSheetId?: string;
+  };
+
+  const handleManualRefresh = async (options?: ManualRefreshOptions) => {
+    const targetSheetId = options?.overrideSheetId || spreadsheetId;
+    if (!token || !targetSheetId) return;
+
+    const now = Date.now();
+    const isSheetChanged = Boolean(lastSyncSheetIdRef.current && lastSyncSheetIdRef.current !== targetSheetId);
+    const forceFull = Boolean(options?.forceFull || isSheetChanged);
+    const bypassCooldown = Boolean(options?.bypassCooldown || forceFull);
+
+    // Anti-double-click cooldown (8s) for routine manual Refresh taps to prevent redundant Sheets bursts
+    if (
+      !bypassCooldown &&
+      lastManualRefreshAtRef.current > 0 &&
+      now - lastManualRefreshAtRef.current < MANUAL_REFRESH_COOLDOWN_MS
+    ) {
+      return;
+    }
+
+    lastManualRefreshAtRef.current = now;
     setIsLoading(true);
     setError(null);
     setLoadingStep('Memperbarui Data...');
     try {
+      const isAdministrator =
+        activeRole === Role.ADMINISTRATOR ||
+        (userProfile?.role || '').toString().toUpperCase() === Role.ADMINISTRATOR;
+
+      // Instant server Users/Role cache invalidation (RAM + Firestore) when Administrator refreshes,
+      // ensuring direct manual edits in Google Sheets Users tab take effect immediately across instances.
+      if (isAdministrator) {
+        fetch('/api/auth/invalidate-users-cache', { method: 'POST' }).catch(() => {});
+      }
+
+      // Clear local client caches so UI reads fresh data without wiping shared server caches for other users
       invalidateClientActiveHistoriesCache();
       invalidateUidReviewHistoryCache();
       invalidateClosedUsageItemsCache();
-      await syncAllData(token, spreadsheetId, true);
+
+      const includeSite =
+        forceFull ||
+        sites.length === 0 ||
+        lastSitesSyncedAtRef.current === 0 ||
+        now - lastSitesSyncedAtRef.current >= SITE_SOFT_REFRESH_TTL_MS;
+
+      const includeActivity =
+        forceFull ||
+        activeView === 'activities' ||
+        activities.length === 0 ||
+        lastActivitiesSyncedAtRef.current === 0 ||
+        now - lastActivitiesSyncedAtRef.current >= ACTIVITY_SOFT_REFRESH_TTL_MS;
+
+      const includeResetDeviceLog = forceFull || isAdministrator;
+
+      await syncAllData(token, targetSheetId, {
+        invalidateServerCache: forceFull,
+        forceHistoryRefresh: forceFull,
+        includeSite,
+        includeActivity,
+        includeResetDeviceLog
+      });
     } catch (err: any) {
+      lastManualRefreshAtRef.current = 0;
       console.error('handleManualRefresh error:', err);
       const isAuthError = err.message && (
         err.message.includes('401') ||
@@ -1716,11 +1804,11 @@ export default function App() {
     }
   };
 
-  const handleManualRefreshRef = useRef<(() => Promise<void>) | null>(null);
+  const handleManualRefreshRef = useRef<((options?: ManualRefreshOptions) => Promise<void>) | null>(null);
   handleManualRefreshRef.current = handleManualRefresh;
   const handleSyncFuelAnalysisDatabase = useCallback(async () => {
     if (handleManualRefreshRef.current) {
-      await handleManualRefreshRef.current();
+      await handleManualRefreshRef.current({ bypassCooldown: true });
     }
   }, []);
 
@@ -2165,7 +2253,7 @@ export default function App() {
       } else {
         setOfflineReportNotice(`${syncedCount} Laporan disinkronkan.`);
       }
-      await handleManualRefresh();
+      await handleManualRefresh({ bypassCooldown: true });
       setTimeout(() => setOfflineReportNotice(null), 5000);
     } else {
       setOfflineReportNotice(null);
@@ -2244,6 +2332,9 @@ export default function App() {
     setUserProfile(null);
     lastSyncCompletedAtRef.current = 0;
     lastSyncSheetIdRef.current = null;
+    lastSitesSyncedAtRef.current = 0;
+    lastActivitiesSyncedAtRef.current = 0;
+    lastManualRefreshAtRef.current = 0;
 
     // 2. Clear volatile user-specific state & form memory
     setSelectedRequest(null);
@@ -2282,6 +2373,9 @@ export default function App() {
     loadedForUserKeyRef.current = null;
     lastSyncCompletedAtRef.current = 0;
     lastSyncSheetIdRef.current = null;
+    lastSitesSyncedAtRef.current = 0;
+    lastActivitiesSyncedAtRef.current = 0;
+    lastManualRefreshAtRef.current = 0;
     setUser(null);
     setToken(null);
     setNeedsAuth(true);
@@ -6022,7 +6116,7 @@ export default function App() {
         onRoleChange={setActiveRole}
         onLogout={handleLogout}
         spreadsheetId={spreadsheetId}
-        onRefresh={handleManualRefresh}
+        onRefresh={() => { void handleManualRefresh(); }}
         isRefreshing={isLoading}
         onOpenSettings={() => setActiveView('profile-settings')}
         activeView={activeView}
@@ -6069,7 +6163,7 @@ export default function App() {
 
             <div className="flex flex-col sm:flex-row gap-2 pt-1">
               <button
-                onClick={handleManualRefresh}
+                onClick={() => { void handleManualRefresh({ bypassCooldown: true }); }}
                 disabled={isLoading}
                 className="flex-1 py-2 px-3 bg-slate-800 hover:bg-slate-900 text-white font-bold rounded-xl text-xs transition-all flex items-center justify-center gap-1.5 shadow-sm cursor-pointer disabled:opacity-50"
               >
@@ -6468,7 +6562,11 @@ export default function App() {
                       setSpreadsheetId(newSheetId);
                       setDriveFolderId(newFolderId);
                       if (token) {
-                        handleManualRefresh().catch(() => {});
+                        handleManualRefresh({
+                          bypassCooldown: true,
+                          forceFull: true,
+                          overrideSheetId: newSheetId
+                        }).catch(() => {});
                       }
                     }}
                   />

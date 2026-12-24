@@ -48,7 +48,7 @@ export async function getFirebaseAuth(): Promise<Auth> {
   return adminAuth;
 }
 
-// 3-Tier Role Cache: L1 RAM (5 min) -> L2 Firestore Shared Cache (30 min, anti cold-start) -> L3 Google Sheets
+// 3-Tier Role Cache: L1 RAM (5 min) -> L2 Firestore Shared Cache (10 min, anti cold-start) -> L3 Google Sheets
 interface CachedRole {
   role: Role;
   cachedAt: number;
@@ -57,8 +57,8 @@ interface SharedRoleSnapshot {
   roles: Record<string, Role>;
 }
 const roleCache = new Map<string, CachedRole>();
-const ROLE_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes RAM TTL (auto-invalidated when Admin updates Users)
-const ROLE_SHARED_CACHE_TTL_MS = 30 * 60 * 1000; // 30 minutes shared Firestore TTL across serverless instances
+const ROLE_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes RAM TTL (auto-invalidated when Admin updates Users or clicks Refresh)
+const ROLE_SHARED_CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutes shared Firestore TTL across serverless instances
 const ROLE_SHARED_PERSIST_MIN_INTERVAL_MS = 5 * 60 * 1000; // Throttle redundant writes from rapid login bursts
 let roleTableCachedAt = 0;
 let lastRoleSharedPersistAt = 0;
@@ -215,7 +215,7 @@ async function refreshAllRolesFromSheets(): Promise<void> {
 /**
  * Looks up the user's role strictly from trusted Users data:
  * 1. L1 in-memory cache (5 min TTL)
- * 2. L2 shared Firestore server cache (30 min TTL, anti cold-start across instances)
+ * 2. L2 shared Firestore server cache (10 min TTL, anti cold-start across instances)
  * 3. L3 Google Sheets Users!A1:N via server credentials (deduplicated)
  */
 export async function resolveUserRole(email: string): Promise<Role> {

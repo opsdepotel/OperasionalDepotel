@@ -1931,6 +1931,25 @@ export async function fetchItemReviewHistories(token: string, spreadsheetId: str
   return parseSheetRows<ItemReviewHistory>(ITEM_REVIEW_HISTORY_HEADERS, data.values, mapToItemReviewHistory);
 }
 
+export interface FetchAllDatabaseTablesOptions {
+  /**
+   * When true, clears local row index cache and notifies server usage cache invalidation.
+   * Should ONLY be true on explicit hard reset / spreadsheet switch, NOT routine user Refresh.
+   */
+  invalidateServerCache?: boolean;
+  /**
+   * When true, forces /api/history to bypass server RAM & Firestore cache and re-read Google Sheets.
+   * Routine Soft Refresh sets this to false so warm server cache (already patched on every write) is reused.
+   */
+  forceHistoryRefresh?: boolean;
+  /** Include SiteID/Site tab in batchGet (default: true). */
+  includeSite?: boolean;
+  /** Include Activity tab in batchGet (default: true). */
+  includeActivity?: boolean;
+  /** Include ResetDeviceLog tab in batchGet (default: true). */
+  includeResetDeviceLog?: boolean;
+}
+
 export interface AllDatabaseTables {
   requests: BudgetRequest[];
   usageItems: UsageReportItem[];
@@ -1939,6 +1958,11 @@ export interface AllDatabaseTables {
   activities: UserActivity[];
   resetDeviceLogs: ResetDeviceLog[];
   itemReviewHistories: ItemReviewHistory[];
+  fetchedTables?: {
+    site: boolean;
+    activity: boolean;
+    resetDeviceLog: boolean;
+  };
 }
 
 /**
@@ -2984,21 +3008,46 @@ export function splitAndSummarizeUsageItems(
 export async function fetchAllDatabaseTables(
   token: string,
   spreadsheetId: string,
-  forceRefresh = false
+  forceRefreshOrOptions: boolean | FetchAllDatabaseTablesOptions = false
 ): Promise<AllDatabaseTables> {
+  const resolvedOpts: Required<FetchAllDatabaseTablesOptions> =
+    typeof forceRefreshOrOptions === 'boolean'
+      ? {
+          invalidateServerCache: forceRefreshOrOptions,
+          forceHistoryRefresh: forceRefreshOrOptions,
+          includeSite: true,
+          includeActivity: true,
+          includeResetDeviceLog: true
+        }
+      : {
+          invalidateServerCache: Boolean(forceRefreshOrOptions.invalidateServerCache),
+          forceHistoryRefresh: Boolean(forceRefreshOrOptions.forceHistoryRefresh),
+          includeSite: forceRefreshOrOptions.includeSite !== false,
+          includeActivity: forceRefreshOrOptions.includeActivity !== false,
+          includeResetDeviceLog: forceRefreshOrOptions.includeResetDeviceLog !== false
+        };
+
+  const fetchedTables = {
+    site: resolvedOpts.includeSite,
+    activity: resolvedOpts.includeActivity,
+    resetDeviceLog: resolvedOpts.includeResetDeviceLog
+  };
+
   if (token === 'mock_demo_token') {
     return {
       requests: getMockData<BudgetRequest[]>('mock_db_pengajuan', defaultRequests),
       usageItems: getMockData<UsageReportItem[]>('mock_db_laporan', defaultUsageItems),
       profiles: getMockData<UserProfile[]>('mock_db_users', []),
-      sites: getMockData<SiteInfo[]>('mock_db_sites', []),
-      activities: getMockData<UserActivity[]>('mock_db_kegiatan', []),
-      resetDeviceLogs: getMockData<ResetDeviceLog[]>('mock_db_reset_device_log', []),
-      itemReviewHistories: getMockData<ItemReviewHistory[]>('mock_db_item_review_history', [])
+      sites: resolvedOpts.includeSite ? getMockData<SiteInfo[]>('mock_db_sites', []) : [],
+      activities: resolvedOpts.includeActivity ? getMockData<UserActivity[]>('mock_db_kegiatan', []) : [],
+      resetDeviceLogs: resolvedOpts.includeResetDeviceLog ? getMockData<ResetDeviceLog[]>('mock_db_reset_device_log', []) : [],
+      itemReviewHistories: getMockData<ItemReviewHistory[]>('mock_db_item_review_history', []),
+      fetchedTables
     };
   }
 
   // Attempt 1: Fast single batchGet using resolved actual tab titles (eliminates HTTP 400 from SiteID vs Site or !A1:Z grid limits)
+  // Core operational tables (Pengajuan, Laporan, Users) are ALWAYS included so financial accuracy and User/Device login checks remain 100% live.
   type BatchTableKey = 'pengajuan' | 'laporan' | 'users' | 'site' | 'activity' | 'resetDeviceLog';
   const buildBatchEntries = (titles: string[] | null): Array<{ key: BatchTableKey; range: string }> => {
     const normalizeTitle = (t: string) => t.trim().toLowerCase().replace(/[\s_-]/g, '');
@@ -3010,11 +3059,17 @@ export async function fetchAllDatabaseTables(
     const specs: Array<{ key: BatchTableKey; candidates: string[]; defaultTitle?: string }> = [
       { key: 'pengajuan', candidates: ['pengajuan'], defaultTitle: 'Pengajuan' },
       { key: 'laporan', candidates: ['laporan'], defaultTitle: 'Laporan' },
-      { key: 'users', candidates: ['users'], defaultTitle: 'Users' },
-      { key: 'site', candidates: ['siteid', 'site'] },
-      { key: 'activity', candidates: ['activity'], defaultTitle: 'Activity' },
-      { key: 'resetDeviceLog', candidates: ['resetdevicelog'], defaultTitle: 'ResetDeviceLog' }
+      { key: 'users', candidates: ['users'], defaultTitle: 'Users' }
     ];
+    if (resolvedOpts.includeSite) {
+      specs.push({ key: 'site', candidates: ['siteid', 'site'] });
+    }
+    if (resolvedOpts.includeActivity) {
+      specs.push({ key: 'activity', candidates: ['activity'], defaultTitle: 'Activity' });
+    }
+    if (resolvedOpts.includeResetDeviceLog) {
+      specs.push({ key: 'resetDeviceLog', candidates: ['resetdevicelog'], defaultTitle: 'ResetDeviceLog' });
+    }
 
     const entries: Array<{ key: BatchTableKey; range: string }> = [];
     for (const spec of specs) {
@@ -3030,11 +3085,15 @@ export async function fetchAllDatabaseTables(
   };
 
   try {
-    if (forceRefresh) {
+    if (resolvedOpts.invalidateServerCache) {
       clearSheetRowIndexCache(spreadsheetId);
       notifyServerUsageCacheInvalidated();
     }
-    const activeHistoriesPromise = fetchActiveItemReviewHistories(token, spreadsheetId, forceRefresh).catch(() => []);
+    const activeHistoriesPromise = fetchActiveItemReviewHistories(
+      token,
+      spreadsheetId,
+      resolvedOpts.forceHistoryRefresh
+    ).catch(() => []);
     let resolvedTitles = await resolveSpreadsheetSheetTitles(token, spreadsheetId, false);
     let batchEntries = buildBatchEntries(resolvedTitles);
 
@@ -3092,30 +3151,39 @@ export async function fetchAllDatabaseTables(
       // OPTIMASI-2: Seed in-memory row index maps from batchGet so subsequent updates/approvals skip GET !A:A
       seedSheetRowIndexFromTable(spreadsheetId, 'Pengajuan', rowsByKey.pengajuan, 'UID', ['id', 'pengajuanuid', 'request_uid', 'requestid']);
       seedSheetRowIndexFromTable(spreadsheetId, 'Laporan', rowsByKey.laporan, 'ItemUID', ['id', 'item_uid']);
-      seedSheetRowIndexFromTable(spreadsheetId, 'Activity', rowsByKey.activity, 'ActivityID', ['id', 'activity_id']);
+      if (resolvedOpts.includeActivity) {
+        seedSheetRowIndexFromTable(spreadsheetId, 'Activity', rowsByKey.activity, 'ActivityID', ['id', 'activity_id']);
+      }
 
       const rawUsageItems = parseSheetRows<UsageReportItem>(LAPORAN_HEADERS, rowsByKey.laporan, mapToUsageItem).filter(
         item => Boolean(item.id && item.id.trim() !== '' && item.requestId && item.requestId.trim() !== '')
       );
       const profiles = parseSheetRows<UserProfile>(USERS_HEADERS, rowsByKey.users, mapToUserProfile);
 
-      let sites = parseSitesRows(rowsByKey.site);
-      if (sites.length === 0) {
-        try {
-          if (typeof window !== 'undefined') {
-            const cachedSitesRaw = localStorage.getItem('op_app_cached_sites');
-            if (cachedSitesRaw) {
-              const parsedCachedSites = JSON.parse(cachedSitesRaw);
-              if (Array.isArray(parsedCachedSites) && parsedCachedSites.length > 0) {
-                sites = parsedCachedSites;
+      let sites: SiteInfo[] = [];
+      if (resolvedOpts.includeSite) {
+        sites = parseSitesRows(rowsByKey.site);
+        if (sites.length === 0) {
+          try {
+            if (typeof window !== 'undefined') {
+              const cachedSitesRaw = localStorage.getItem('op_app_cached_sites');
+              if (cachedSitesRaw) {
+                const parsedCachedSites = JSON.parse(cachedSitesRaw);
+                if (Array.isArray(parsedCachedSites) && parsedCachedSites.length > 0) {
+                  sites = parsedCachedSites;
+                }
               }
             }
-          }
-        } catch {}
+          } catch {}
+        }
       }
 
-      const activities = parseSheetRows<UserActivity>(ACTIVITY_HEADERS, rowsByKey.activity, mapToUserActivity);
-      const resetDeviceLogs = parseSheetRows<ResetDeviceLog>(RESET_DEVICE_LOG_HEADERS, rowsByKey.resetDeviceLog, mapToResetDeviceLog);
+      const activities = resolvedOpts.includeActivity
+        ? parseSheetRows<UserActivity>(ACTIVITY_HEADERS, rowsByKey.activity, mapToUserActivity)
+        : [];
+      const resetDeviceLogs = resolvedOpts.includeResetDeviceLog
+        ? parseSheetRows<ResetDeviceLog>(RESET_DEVICE_LOG_HEADERS, rowsByKey.resetDeviceLog, mapToResetDeviceLog)
+        : [];
 
       const usageItems = splitAndSummarizeUsageItems(requests, rawUsageItems);
 
@@ -3126,7 +3194,8 @@ export async function fetchAllDatabaseTables(
         sites,
         activities,
         resetDeviceLogs,
-        itemReviewHistories: activeHistories
+        itemReviewHistories: activeHistories,
+        fetchedTables
       };
     }
   } catch (batchErr: any) {
@@ -3136,15 +3205,15 @@ export async function fetchAllDatabaseTables(
     console.warn('[batchGet] batchGet encountered an issue, falling back to parallel fetch:', batchErr);
   }
 
-  // Graceful Fallback: Individual calls in parallel
+  // Graceful Fallback: Individual calls in parallel (still honoring Smart Partial Sync options)
   const [allReqs, allItems, allProfs, allSites, allActs, allResetLogs, allHistories] = await Promise.all([
     fetchBudgetRequests(token, spreadsheetId),
     fetchUsageItems(token, spreadsheetId),
     fetchProfiles(token, spreadsheetId),
-    fetchSites(token, spreadsheetId),
-    fetchUserActivities(token, spreadsheetId),
-    fetchResetDeviceLogs(token, spreadsheetId),
-    fetchActiveItemReviewHistories(token, spreadsheetId, forceRefresh)
+    resolvedOpts.includeSite ? fetchSites(token, spreadsheetId) : Promise.resolve<SiteInfo[]>([]),
+    resolvedOpts.includeActivity ? fetchUserActivities(token, spreadsheetId) : Promise.resolve<UserActivity[]>([]),
+    resolvedOpts.includeResetDeviceLog ? fetchResetDeviceLogs(token, spreadsheetId) : Promise.resolve<ResetDeviceLog[]>([]),
+    fetchActiveItemReviewHistories(token, spreadsheetId, resolvedOpts.forceHistoryRefresh)
   ]);
 
   const summarizedUsageItems = splitAndSummarizeUsageItems(allReqs, allItems);
@@ -3156,7 +3225,8 @@ export async function fetchAllDatabaseTables(
     sites: allSites,
     activities: allActs,
     resetDeviceLogs: allResetLogs,
-    itemReviewHistories: allHistories
+    itemReviewHistories: allHistories,
+    fetchedTables
   };
 }
 
