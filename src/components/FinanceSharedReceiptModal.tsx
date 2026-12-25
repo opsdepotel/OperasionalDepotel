@@ -471,7 +471,10 @@ export const FinanceSharedReceiptModal: React.FC<FinanceSharedReceiptModalProps>
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-slate-900/70 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4 overflow-y-auto animate-fade-in">
+    <div
+      data-finance-shared-receipt-modal="true"
+      className="fixed inset-0 z-50 bg-slate-900/70 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4 overflow-y-auto animate-fade-in"
+    >
       <div className="bg-white rounded-2xl max-w-2xl w-full shadow-2xl border border-slate-200 overflow-hidden my-auto max-h-[90vh] flex flex-col animate-in fade-in zoom-in-95 duration-150">
         {/* Header - Font diperkecil 1 tingkat & dijadikan 1 baris */}
         <div className="bg-gradient-to-r from-blue-700 via-indigo-700 to-indigo-800 text-white p-3.5 sm:p-4 flex items-center justify-between shrink-0">
@@ -526,15 +529,38 @@ export const FinanceSharedReceiptModal: React.FC<FinanceSharedReceiptModalProps>
             </div>
           ) : (
             <>
+              {/* Low-storage / SW fallback notice if BRImo file could not be auto-attached */}
+              {sharedRecord?.fallbackNotice && (!currentBlob || currentBlob.size === 0) && (
+                <div className="bg-amber-50 border border-amber-300 rounded-xl p-3 text-amber-900 flex items-start gap-2.5 text-xs">
+                  <AlertCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                  <p className="leading-relaxed font-medium">{sharedRecord.fallbackNotice}</p>
+                </div>
+              )}
+
               {/* Centered Image Preview Panel */}
               <div className="flex flex-col items-center justify-center bg-slate-50 border border-slate-200 rounded-xl p-3.5 text-center space-y-2.5">
                 <div className="w-full max-w-xs sm:max-w-sm flex flex-col items-center justify-center bg-slate-900 rounded-xl p-2.5 overflow-hidden relative shadow-xs">
-                  {imageUrl ? (
-                    <ZoomableImage
-                      src={imageUrl}
-                      alt="Bukti Transfer Share"
-                      className="max-h-48 sm:max-h-56 object-contain rounded-md"
-                    />
+                  {imageUrl && currentBlob && currentBlob.size > 0 ? (
+                    (currentBlob.type === 'application/pdf' || currentFileName.toLowerCase().endsWith('.pdf')) ? (
+                      <div className="py-6 px-4 flex flex-col items-center justify-center text-slate-200 gap-2">
+                        <FileCheck className="w-10 h-10 text-emerald-400" />
+                        <span className="text-xs font-bold text-white">Dokumen PDF Nota BRImo Siap Digunakan</span>
+                        <a
+                          href={imageUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="text-[11px] text-indigo-300 hover:text-indigo-200 underline"
+                        >
+                          Lihat Pratinjau PDF
+                        </a>
+                      </div>
+                    ) : (
+                      <ZoomableImage
+                        src={imageUrl}
+                        alt="Bukti Transfer Share"
+                        className="max-h-48 sm:max-h-56 object-contain rounded-md"
+                      />
+                    )
                   ) : (
                     <div className="py-7 px-4 flex flex-col items-center justify-center text-slate-400 gap-1.5">
                       <Share2 className="w-8 h-8 text-slate-500 opacity-60" />

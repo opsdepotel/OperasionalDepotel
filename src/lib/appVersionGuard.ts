@@ -106,9 +106,12 @@ function isBusyWithSensitiveOperation(): boolean {
     }
   }
 
-  // 3. Incoming PWA share target receipt currently being imported
+  // 3. Incoming PWA share target receipt currently being imported or Finance Shared Receipt modal open
   try {
-    if (window.location.search.includes('shared_receipt=1')) {
+    if (window.location.search.includes('shared_receipt=')) {
+      return true;
+    }
+    if (document.querySelector('[data-finance-shared-receipt-modal="true"]')) {
       return true;
     }
   } catch {

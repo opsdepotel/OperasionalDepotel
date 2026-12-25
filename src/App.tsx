@@ -935,6 +935,9 @@ export default function App() {
 
   // PWA Share Target states for received receipts
   const [pendingSharedRecord, setPendingSharedRecord] = useState<SharedReceiptRecord | null>(null);
+  const pendingShareRedirectParamRef = useRef<string | null>(
+    typeof window !== 'undefined' ? new URLSearchParams(window.location.search).get('shared_receipt') : null
+  );
   const [sharedFilePrefill, setSharedFilePrefill] = useState<{ file: File; recordId?: string } | null>(null);
   const [adjustmentInitialUser, setAdjustmentInitialUser] = useState<UserProfile | null>(null);
   const [shareAccessDeniedModal, setShareAccessDeniedModal] = useState<{
@@ -1088,21 +1091,87 @@ export default function App() {
   // Lightweight Firebase Firestore real-time presence heartbeat (direct client <-> Firebase, 0 server/Sheets calls)
   useUserPresenceHeartbeat(userProfile, activeRole, activeView);
 
-  // Check for received shared receipts from IndexedDB
+  // Check for received shared receipts from IndexedDB / Cache fallback (hardened for cold-start & low-memory phones)
   useEffect(() => {
     let isMounted = true;
     let broadcastChannel: BroadcastChannel | null = null;
 
-    const checkSharedReceipts = async () => {
+    const getShareFallbackNotice = (code: string): string => {
+      switch (code) {
+        case 'err_quota':
+          return 'Memori penyimpanan HP hampir penuh sehingga file nota dari BRImo tidak dapat disimpan otomatis. Silakan ketuk "Pilih File Nota BRImo" di bawah untuk memilih bukti transfer dari Galeri/File, atau kosongkan sedikit ruang penyimpanan HP.';
+        case 'err_empty':
+          return 'File nota yang dikirim dari BRImo terbaca kosong (0 byte). Silakan simpan/screenshot bukti transfer BRImo terlebih dahulu lalu ketuk "Pilih File Nota BRImo" di bawah.';
+        case 'err_sw_fallback':
+          return 'Layanan penerima share di latar belakang sedang dihentikan sistem HP (RAM penuh). Form Penerima Nota tetap dibuka—silakan ketuk "Pilih File Nota BRImo" di bawah untuk memilih bukti transfer dari Galeri/File.';
+        default:
+          return 'File nota dari BRImo belum terbaca otomatis oleh penyimpanan perangkat. Silakan ketuk "Pilih File Nota BRImo" di bawah untuk melampirkan bukti transfer secara langsung.';
+      }
+    };
+
+    const applyResolvedSharedRecord = async (record: SharedReceiptRecord) => {
+      if (!isMounted) return;
+      if (userProfile) {
+        // User IS ALREADY LOGGED IN: Check if userID has Role Finance or Administrator
+        if (userProfile.role === Role.FINANCE || userProfile.role === Role.ADMINISTRATOR) {
+          setPendingSharedRecord(prev => prev?.id === record.id ? prev : record);
+          if (userProfile.role === Role.FINANCE && activeRole !== Role.FINANCE) {
+            setActiveRole(Role.FINANCE);
+          }
+          setDashboardTab(prev => prev === 'APPROVAL' ? prev : 'APPROVAL');
+          setStatusFilter(prev => prev === 'APPROVED' ? prev : 'APPROVED');
+          setActiveView(prev => prev === 'dashboard' ? prev : 'dashboard');
+        } else {
+          // User IS LOGGED IN, BUT DOES NOT HAVE ROLE FINANCE OR ADMINISTRATOR -> Cancel process & show notification
+          setPendingSharedRecord(prev => prev === null ? prev : null);
+          if (!record.id.startsWith('fallback_share_')) {
+            await deleteSharedReceipt(record.id);
+          }
+          setShareAccessDeniedModal({
+            open: true,
+            userName: userProfile.nama || userProfile.userId || userProfile.email,
+            userRole: userProfile.role,
+          });
+        }
+      } else {
+        // User IS NOT LOGGED IN YET: Keep record so AppLoginForm prompts to log in as Role Finance
+        setPendingSharedRecord(prev => prev?.id === record.id ? prev : record);
+      }
+    };
+
+    const cleanShareUrlParams = () => {
       try {
-        const isRedirectFromShare = typeof window !== 'undefined' && window.location.search.includes('shared_receipt=1');
+        if (typeof window !== 'undefined' && window.location.search.includes('shared_receipt=')) {
+          const url = new URL(window.location.href);
+          url.searchParams.delete('shared_receipt');
+          url.searchParams.delete('rid');
+          const nextSearch = url.searchParams.toString();
+          window.history.replaceState({}, '', url.pathname + (nextSearch ? `?${nextSearch}` : '') + url.hash);
+        }
+      } catch {
+        // Ignore history API restrictions
+      }
+    };
+
+    const checkSharedReceipts = async (isTriggeredByEvent = false) => {
+      try {
+        const urlShareParam =
+          typeof window !== 'undefined'
+            ? new URLSearchParams(window.location.search).get('shared_receipt')
+            : null;
+        if (urlShareParam && !pendingShareRedirectParamRef.current) {
+          pendingShareRedirectParamRef.current = urlShareParam;
+        }
+        const activeShareParam = urlShareParam || pendingShareRedirectParamRef.current;
+        const isRedirectFromShare = activeShareParam === '1';
+        const isShareErrorRedirect = Boolean(activeShareParam && activeShareParam.startsWith('err_'));
 
         let record = await getLatestSharedReceipt();
 
-        // If opened via share target redirect and no record found yet, poll up to 5 times (total ~2s)
-        // to handle slower eMMC storage write completion on older devices like Android 10
+        // If opened via share target redirect and no record found yet, poll up to ~4s
+        // to handle slower eMMC storage writes on nearly-full / older Android phones
         if (!record && isRedirectFromShare && isMounted) {
-          const delays = [200, 300, 400, 500, 600];
+          const delays = [150, 250, 350, 500, 700, 900, 1100];
           for (const delay of delays) {
             await new Promise(r => setTimeout(r, delay));
             if (!isMounted) return;
@@ -1111,75 +1180,96 @@ export default function App() {
           }
         }
 
-        if (isRedirectFromShare && typeof window !== 'undefined') {
-          window.history.replaceState({}, '', window.location.pathname);
-        }
-
         if (!isMounted) return;
 
         if (record) {
-          if (userProfile) {
-            // User IS ALREADY LOGGED IN: Check if userID has Role Finance or Administrator
-            if (userProfile.role === Role.FINANCE || userProfile.role === Role.ADMINISTRATOR) {
-              setPendingSharedRecord(prev => prev?.id === record.id ? prev : record);
-              if (userProfile.role === Role.FINANCE && activeRole !== Role.FINANCE) {
-                setActiveRole(Role.FINANCE);
-              }
-              setDashboardTab(prev => prev === 'APPROVAL' ? prev : 'APPROVAL');
-              setStatusFilter(prev => prev === 'APPROVED' ? prev : 'APPROVED');
-              setActiveView(prev => prev === 'dashboard' ? prev : 'dashboard');
-            } else {
-              // User IS LOGGED IN, BUT DOES NOT HAVE ROLE FINANCE OR ADMINISTRATOR -> Cancel process & show notification
-              setPendingSharedRecord(prev => prev === null ? prev : null);
-              await deleteSharedReceipt(record.id);
-              setShareAccessDeniedModal({
-                open: true,
-                userName: userProfile.nama || userProfile.userId || userProfile.email,
-                userRole: userProfile.role,
-              });
+          pendingShareRedirectParamRef.current = null;
+          cleanShareUrlParams();
+          await applyResolvedSharedRecord(record);
+          return;
+        }
+
+        // If we arrived from a BRImo share redirect but storage failed / was evicted on a full phone,
+        // still open the Finance Shared Receipt modal with a clear fallback notice so Finance is never stuck.
+        if ((isShareErrorRedirect || isRedirectFromShare) && !isAuthChecking) {
+          const code = isShareErrorRedirect && activeShareParam ? activeShareParam : 'err_storage';
+          pendingShareRedirectParamRef.current = null;
+          cleanShareUrlParams();
+          await applyResolvedSharedRecord({
+            id: `fallback_share_${Date.now()}`,
+            blob: new Blob([], { type: 'image/jpeg' }),
+            fileName: 'nota_brimo.jpg',
+            mimeType: 'image/jpeg',
+            timestamp: Date.now(),
+            fallbackNotice: getShareFallbackNotice(code),
+          });
+          return;
+        }
+
+        // Only clear pendingSharedRecord if not an event-triggered focus check (never close an open modal on focus!)
+        if (!isTriggeredByEvent) {
+          setPendingSharedRecord(prev => {
+            if (prev && (prev.id.startsWith('admin_preview_') || prev.id.startsWith('fallback_share_'))) {
+              return prev;
             }
-          } else {
-            // User IS NOT LOGGED IN YET: Keep record so AppLoginForm prompts to log in as Role Finance
-            setPendingSharedRecord(prev => prev?.id === record.id ? prev : record);
-          }
-        } else {
-          setPendingSharedRecord(prev => prev === null ? prev : null);
+            return prev === null ? prev : null;
+          });
         }
       } catch (err) {
         console.error('Error checking IndexedDB for shared receipts:', err);
       }
     };
 
-    checkSharedReceipts();
+    void checkSharedReceipts(false);
 
-    // Listen for window focus or visibility change
+    // Listen for window focus or tab returning visible (new share arriving while app was in background)
     const handleFocus = () => {
-      checkSharedReceipts();
+      void checkSharedReceipts(true);
+    };
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        void checkSharedReceipts(true);
+      }
     };
     window.addEventListener('focus', handleFocus);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
 
-    // Listen for immediate Service Worker broadcast channel notifications
+    // Listen for immediate Service Worker BroadcastChannel notifications
     try {
       if (typeof BroadcastChannel !== 'undefined') {
         broadcastChannel = new BroadcastChannel('dioms_shared_receipt_channel');
         broadcastChannel.onmessage = (event) => {
           if (event.data?.type === 'NEW_SHARED_RECEIPT') {
-            checkSharedReceipts();
+            void checkSharedReceipts(true);
           }
         };
       }
-    } catch (bcErr) {}
+    } catch {}
+
+    // Listen for direct Service Worker client.postMessage notifications (broader Android compatibility)
+    const handleSwMessage = (event: MessageEvent) => {
+      if (event.data?.type === 'NEW_SHARED_RECEIPT') {
+        void checkSharedReceipts(true);
+      }
+    };
+    if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+      navigator.serviceWorker.addEventListener('message', handleSwMessage);
+    }
 
     return () => {
       isMounted = false;
       window.removeEventListener('focus', handleFocus);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+        navigator.serviceWorker.removeEventListener('message', handleSwMessage);
+      }
       if (broadcastChannel) {
         try {
           broadcastChannel.close();
-        } catch (e) {}
+        } catch {}
       }
     };
-  }, [userProfile, activeRole]);
+  }, [userProfile, activeRole, isAuthChecking]);
 
   // Trigger loading & initialization
   useEffect(() => {
@@ -2421,16 +2511,16 @@ export default function App() {
     });
 
     if (pendingSharedRecord) {
-      if (profile.role === Role.FINANCE) {
-        setActiveRole(Role.FINANCE);
+      if (profile.role === Role.FINANCE || profile.role === Role.ADMINISTRATOR) {
+        setActiveRole(profile.role);
         setDashboardTab('APPROVAL');
         setStatusFilter('APPROVED');
         setActiveView('dashboard');
       } else {
-        // User logged in, but does NOT have Role Finance! Cancel share process & notify user
+        // User logged in, but does NOT have Role Finance / Administrator! Cancel share process & notify user
         const recordToDelete = pendingSharedRecord;
         setPendingSharedRecord(null);
-        if (recordToDelete?.id) {
+        if (recordToDelete?.id && !recordToDelete.id.startsWith('fallback_share_')) {
           await deleteSharedReceipt(recordToDelete.id);
         }
         setActiveRole(profile.role);
@@ -8339,8 +8429,20 @@ export default function App() {
         </Suspense>
       )}
 
-      {pendingSharedRecord && (
-        <Suspense fallback={null}>
+      {pendingSharedRecord && userProfile && (
+        <Suspense
+          fallback={
+            <div
+              data-finance-shared-receipt-modal="true"
+              className="fixed inset-0 z-50 bg-slate-900/70 backdrop-blur-xs flex items-center justify-center p-4"
+            >
+              <div className="bg-white rounded-2xl px-6 py-5 shadow-2xl border border-slate-200 flex items-center gap-3 text-slate-700 text-xs font-bold">
+                <RefreshCw className="w-4 h-4 animate-spin text-indigo-600 shrink-0" />
+                <span>Memuat Form Penerima Nota BRImo...</span>
+              </div>
+            </div>
+          }
+        >
           <FinanceSharedReceiptModal
             activeRole={activeRole}
             sharedRecord={pendingSharedRecord}
@@ -8370,7 +8472,11 @@ export default function App() {
               setPendingSharedRecord(null);
             }}
             onClose={async () => {
-              if (pendingSharedRecord?.id && !pendingSharedRecord.id.startsWith('admin_preview_')) {
+              if (
+                pendingSharedRecord?.id &&
+                !pendingSharedRecord.id.startsWith('admin_preview_') &&
+                !pendingSharedRecord.id.startsWith('fallback_share_')
+              ) {
                 await deleteSharedReceipt(pendingSharedRecord.id);
               }
               await clearAllSharedReceipts();

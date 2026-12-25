@@ -3263,6 +3263,14 @@ Pedoman wajib agar pembacaan 100% akurat:
 expressApp.post('/api/ai/verify-non-bbm-receipt', handleVerifyNonBbmReceipt);
 expressApp.post('/ai/verify-non-bbm-receipt', handleVerifyNonBbmReceipt);
 
+// PWA Web Share Target server-side fallback:
+// If Android kills/evicts the Service Worker due to low RAM, POST /finance-share-target reaches Express directly.
+// Redirect safely with 303 to open the Finance Shared Receipt modal with a clear fallback notice instead of 404/405.
+expressApp.all('/finance-share-target', (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
+  return res.redirect(303, '/?shared_receipt=err_sw_fallback');
+});
+
 // Catch-all JSON 404 for unknown /api/* routes so they never fall through to Vite/SPA index.html (Status 200 HTML)
 expressApp.use('/api', (req, res) => {
   res.status(404).json({

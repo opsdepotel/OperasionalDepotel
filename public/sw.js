@@ -1,4 +1,6 @@
-const CACHE_NAME = 'dioms-depotel-v1';
+const CACHE_NAME = 'dioms-depotel-v2';
+const SHARE_FALLBACK_CACHE = 'dioms-share-fallback-v1';
+const SHARE_FALLBACK_URL = '/__dioms_shared_receipt_latest__';
 const ASSETS_TO_CACHE = [
   '/',
   '/index.html',
@@ -8,6 +10,7 @@ const ASSETS_TO_CACHE = [
   '/DIOMS-1.png',
   '/DEPOTEL_rounded22.jpg'
 ];
+const CORE_CACHE_PATHS = new Set(ASSETS_TO_CACHE);
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
@@ -24,7 +27,7 @@ self.addEventListener('activate', (event) => {
     caches.keys().then((cacheNames) => {
       return Promise.all(
         cacheNames.map((cache) => {
-          if (cache !== CACHE_NAME) {
+          if (cache !== CACHE_NAME && cache !== SHARE_FALLBACK_CACHE) {
             return caches.delete(cache);
           }
         })
@@ -32,6 +35,72 @@ self.addEventListener('activate', (event) => {
     }).then(() => self.clients.claim())
   );
 });
+
+function openShareDb() {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open('DIOMS_SHARE_DB', 1);
+    req.onupgradeneeded = (e) => {
+      const database = e.target.result;
+      if (!database.objectStoreNames.contains('shared_receipts')) {
+        database.createObjectStore('shared_receipts', { keyPath: 'id' });
+      }
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+async function saveRecordToIndexedDb(record) {
+  let db = null;
+  try {
+    db = await openShareDb();
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction(['shared_receipts'], 'readwrite');
+      const store = tx.objectStore('shared_receipts');
+      // Always clear previous shared receipts first so storage never accumulates on low-storage phones
+      store.clear();
+      const putReq = store.put(record);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error || putReq.error || new Error('IndexedDB transaction failed'));
+      tx.onabort = () => reject(tx.error || new Error('IndexedDB transaction aborted'));
+      putReq.onerror = () => reject(putReq.error || new Error('IndexedDB put failed'));
+    });
+  } finally {
+    if (db) {
+      try { db.close(); } catch (_) {}
+    }
+  }
+}
+
+async function saveRecordToCacheFallback(record) {
+  const cache = await caches.open(SHARE_FALLBACK_CACHE);
+  const headers = new Headers({
+    'Content-Type': record.mimeType || 'image/jpeg',
+    'X-Share-Id': record.id,
+    'X-Share-FileName': encodeURIComponent(record.fileName || 'shared_receipt.jpg'),
+    'X-Share-Timestamp': String(record.timestamp || Date.now()),
+  });
+  await cache.put(SHARE_FALLBACK_URL, new Response(record.blob, { headers }));
+}
+
+async function notifyActiveClientsOfShare(recordId) {
+  try {
+    if (typeof BroadcastChannel !== 'undefined') {
+      const bc = new BroadcastChannel('dioms_shared_receipt_channel');
+      bc.postMessage({ type: 'NEW_SHARED_RECEIPT', recordId });
+      bc.close();
+    }
+  } catch (_) {}
+
+  try {
+    const windowClients = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+    for (const client of windowClients) {
+      try {
+        client.postMessage({ type: 'NEW_SHARED_RECEIPT', recordId });
+      } catch (_) {}
+    }
+  } catch (_) {}
+}
 
 self.addEventListener('fetch', (event) => {
   // Handle PWA Web Share Target POST request
@@ -42,69 +111,103 @@ self.addEventListener('fetch', (event) => {
           const formData = await event.request.formData();
           let file = null;
 
-          // Search all formData fields for any file object
-          for (const [key, value] of formData.entries()) {
-            if (value && typeof value === 'object' && (value instanceof File || value instanceof Blob || (typeof value.size === 'number' && value.size > 0))) {
-              file = value;
-              break;
+          // Search all formData fields for any non-empty file/blob object
+          for (const [, value] of formData.entries()) {
+            if (
+              value &&
+              typeof value === 'object' &&
+              (value instanceof File || value instanceof Blob || typeof value.size === 'number')
+            ) {
+              if ((value.size || 0) > 0) {
+                file = value;
+                break;
+              }
             }
           }
 
-          if (file) {
-            // Read into independent Blob to prevent content URI lifecycle revocation on Android 10
-            let cleanBlob = file;
+          if (!file || !file.size || file.size <= 0) {
+            return Response.redirect('/?shared_receipt=err_empty', 303);
+          }
+
+          const rawName = (typeof file.name === 'string' && file.name.trim())
+            ? file.name.trim()
+            : `shared_receipt_${Date.now()}.jpg`;
+          const isPdfName = rawName.toLowerCase().endsWith('.pdf');
+          const mimeType = (typeof file.type === 'string' && file.type.trim())
+            ? file.type.trim()
+            : (isPdfName ? 'application/pdf' : 'image/jpeg');
+
+          // Read into an independent Blob only for reasonably sized files to prevent Android content URI
+          // revocation without exhausting RAM on low-memory devices.
+          let cleanBlob = file;
+          const MAX_MEMORY_COPY_BYTES = 12 * 1024 * 1024; // 12 MB
+          if (file.size <= MAX_MEMORY_COPY_BYTES && typeof file.arrayBuffer === 'function') {
             try {
-              if (typeof file.arrayBuffer === 'function') {
-                const buffer = await file.arrayBuffer();
-                cleanBlob = new Blob([buffer], { type: file.type || 'image/jpeg' });
-              }
+              const buffer = await file.arrayBuffer();
+              cleanBlob = new Blob([buffer], { type: mimeType });
             } catch (bufErr) {
-              console.warn('[SW] arrayBuffer conversion fallback to original file:', bufErr);
+              console.warn('[SW] arrayBuffer copy skipped (low memory), using original file blob:', bufErr);
+              cleanBlob = file;
             }
-
-            const db = await new Promise((resolve, reject) => {
-              const req = indexedDB.open('DIOMS_SHARE_DB', 1);
-              req.onupgradeneeded = (e) => {
-                const database = e.target.result;
-                if (!database.objectStoreNames.contains('shared_receipts')) {
-                  database.createObjectStore('shared_receipts', { keyPath: 'id' });
-                }
-              };
-              req.onsuccess = () => resolve(req.result);
-              req.onerror = () => reject(req.error);
-            });
-
-            const record = {
-              id: 'share_' + Date.now() + '_' + Math.random().toString(36).substr(2, 6),
-              blob: cleanBlob,
-              fileName: file.name || `shared_receipt_${Date.now()}.jpg`,
-              mimeType: file.type || 'image/jpeg',
-              timestamp: Date.now(),
-            };
-
-            // Wait for full transaction commit (tx.oncomplete) before redirecting
-            await new Promise((resolve, reject) => {
-              const tx = db.transaction(['shared_receipts'], 'readwrite');
-              const store = tx.objectStore('shared_receipts');
-              const putReq = store.put(record);
-              tx.oncomplete = () => resolve();
-              tx.onerror = () => reject(tx.error);
-              putReq.onerror = () => reject(putReq.error);
-            });
-
-            // Broadcast to any active client window
-            try {
-              if (typeof BroadcastChannel !== 'undefined') {
-                const bc = new BroadcastChannel('dioms_shared_receipt_channel');
-                bc.postMessage({ type: 'NEW_SHARED_RECEIPT', recordId: record.id });
-                bc.close();
-              }
-            } catch (bcErr) {}
           }
+
+          const record = {
+            id: 'share_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8),
+            blob: cleanBlob,
+            fileName: rawName,
+            mimeType,
+            timestamp: Date.now(),
+          };
+
+          let saved = false;
+          let isQuotaError = false;
+
+          try {
+            await saveRecordToIndexedDb(record);
+            saved = true;
+          } catch (idbErr) {
+            const errName = String(idbErr?.name || '');
+            const errMsg = String(idbErr?.message || idbErr || '');
+            isQuotaError = /QuotaExceeded|NS_ERROR_DOM_QUOTA_REACHED|storage|disk|full/i.test(errName + ' ' + errMsg);
+            console.warn('[SW] IndexedDB write failed on first attempt:', errName, errMsg);
+
+            // Attempt storage relief: purge static cache to free origin quota on nearly-full phones, then retry once
+            try {
+              const keys = await caches.keys();
+              await Promise.all(
+                keys
+                  .filter((k) => k !== SHARE_FALLBACK_CACHE)
+                  .map((k) => caches.delete(k).catch(() => {}))
+              );
+            } catch (_) {}
+
+            try {
+              await saveRecordToIndexedDb(record);
+              saved = true;
+            } catch (retryErr) {
+              console.warn('[SW] IndexedDB retry failed, attempting Cache API fallback:', retryErr);
+              try {
+                await saveRecordToCacheFallback(record);
+                saved = true;
+              } catch (cacheFallbackErr) {
+                console.error('[SW] All share storage mechanisms failed:', cacheFallbackErr);
+              }
+            }
+          }
+
+          if (!saved) {
+            return Response.redirect(
+              isQuotaError ? '/?shared_receipt=err_quota' : '/?shared_receipt=err_storage',
+              303
+            );
+          }
+
+          await notifyActiveClientsOfShare(record.id);
+          return Response.redirect(`/?shared_receipt=1&rid=${encodeURIComponent(record.id)}`, 303);
         } catch (err) {
           console.error('Service Worker Share Target handling error:', err);
+          return Response.redirect('/?shared_receipt=err_storage', 303);
         }
-        return Response.redirect('/?shared_receipt=1', 303);
       })()
     );
     return;
@@ -115,14 +218,19 @@ self.addEventListener('fetch', (event) => {
   if (event.request.url.includes('/api/')) return;
   if (event.request.url.includes('google.com') || event.request.url.includes('googleapis.com')) return;
 
+  const reqUrl = new URL(event.request.url);
+  const isCoreAsset = reqUrl.origin === self.location.origin && CORE_CACHE_PATHS.has(reqUrl.pathname);
+
   event.respondWith(
     fetch(event.request)
       .then((networkResponse) => {
-        if (networkResponse && networkResponse.status === 200 && networkResponse.type === 'basic') {
+        // Cache ONLY lightweight core app shell assets (never unbounded hashed JS chunks)
+        // so origin storage stays tiny (<1 MB) and never triggers QuotaExceededError on low-storage phones.
+        if (isCoreAsset && networkResponse && networkResponse.status === 200 && networkResponse.type === 'basic') {
           const responseToCache = networkResponse.clone();
           caches.open(CACHE_NAME).then((cache) => {
-            cache.put(event.request, responseToCache);
-          });
+            cache.put(event.request, responseToCache).catch(() => {});
+          }).catch(() => {});
         }
         return networkResponse;
       })

@@ -26,6 +26,10 @@
   ],
   "rewrites": [
     {
+      "source": "/finance-share-target",
+      "destination": "/api"
+    },
+    {
       "source": "/api/(.*)",
       "destination": "/api"
     }
