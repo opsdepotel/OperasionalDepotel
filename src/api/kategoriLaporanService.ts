@@ -9,7 +9,7 @@
  *   E: Keterangan
  *   F: Nominal
  *   G: Kategori
- *   H: Sumber      (AUTO_BBM | AI_FOTO | TEKS_LAPIS_1 | MANUAL)
+ *   H: Sumber      (AUTO_BBM | AI_FOTO | TEKS_LAPIS_1 | BELAJAR_MANUAL | MANUAL)
  *   I: Status      (SESUAI | SELISIH | PERLU_CEK)
  *   J: UpdatedAt
  */
@@ -26,6 +26,14 @@ import {
   getExpenseCategoryLabel,
   normalizeExpenseCategoryCode
 } from '../lib/expenseCategoryRules.js';
+import {
+  KategoriLearningModel,
+  buildKategoriLearningModel,
+  formatFewShotManualPromptBlock,
+  predictLayerAExact,
+  predictLayerBTokenSimilarity,
+  selectFewShotManualExamples
+} from '../lib/kategoriLearningEngine.js';
 import type { NonBbmVerificationEvaluation } from '../lib/nonBbmReceiptVerificationLogic.js';
 import type { KategoriLaporanRow, UsageReportItem } from '../types.js';
 import {
@@ -61,6 +69,10 @@ const LAYER1_RULES = compileCategoryRules();
 const KATEGORI_ROWS_CACHE_TTL_MS = 3 * 60 * 1000;
 const KATEGORI_ROWS_SHARED_CACHE_TTL_MS = 15 * 60 * 1000;
 const kategoriRowsMemoryCache = new Map<string, { rows: KategoriLaporanRow[]; cachedAt: number }>();
+const learningModelCache = new Map<
+  string,
+  { rowsRef: KategoriLaporanRow[]; model: KategoriLearningModel }
+>();
 const inFlightKategoriListReads = new Map<string, Promise<KategoriLaporanRow[]>>();
 const kategoriSheetIdCache = new Map<string, number>();
 const inFlightCompactTasks = new Set<string>();
@@ -73,12 +85,14 @@ export function invalidateKategoriRowsCache(spreadsheetId?: string): void {
   if (!spreadsheetId) {
     const keys = Array.from(kategoriRowsMemoryCache.keys());
     kategoriRowsMemoryCache.clear();
+    learningModelCache.clear();
     for (const sid of keys) {
       void deleteSharedServerCache(getKategoriSharedCacheKey(sid));
     }
     return;
   }
   kategoriRowsMemoryCache.delete(spreadsheetId);
+  learningModelCache.delete(spreadsheetId);
   void deleteSharedServerCache(getKategoriSharedCacheKey(spreadsheetId));
 }
 
@@ -99,6 +113,65 @@ function setKategoriRowsCache(
       copy,
       KATEGORI_ROWS_SHARED_CACHE_TTL_MS
     );
+  }
+}
+
+/**
+ * Returns the compiled 3-layer adaptive learning model built from Admin/Finance `MANUAL` rows.
+ * Reuses the cached KategoriLaporan rows (L1 RAM -> L2 Firestore) with zero extra Sheets reads,
+ * and recompiles instantly whenever `setKategoriRowsCache` writes a new rows reference.
+ */
+export async function getKategoriLearningModel(
+  spreadsheetId: string
+): Promise<KategoriLearningModel | null> {
+  if (!spreadsheetId) return null;
+  try {
+    const memEntry = kategoriRowsMemoryCache.get(spreadsheetId);
+    let rowsRef: KategoriLaporanRow[];
+    if (memEntry && Date.now() - memEntry.cachedAt < KATEGORI_ROWS_CACHE_TTL_MS) {
+      rowsRef = memEntry.rows;
+    } else {
+      await listKategoriLaporanRows(spreadsheetId);
+      const populated = kategoriRowsMemoryCache.get(spreadsheetId);
+      rowsRef = populated ? populated.rows : [];
+    }
+    const cachedModel = learningModelCache.get(spreadsheetId);
+    if (cachedModel && cachedModel.rowsRef === rowsRef) {
+      return cachedModel.model;
+    }
+    const model = buildKategoriLearningModel(rowsRef);
+    learningModelCache.set(spreadsheetId, { rowsRef, model });
+    return model;
+  } catch (err: any) {
+    console.warn(
+      '[KategoriLaporan] Learning model load warning (non-blocking):',
+      err?.message || err
+    );
+    return null;
+  }
+}
+
+/**
+ * Layer C helper: builds a concise dynamic few-shot instruction block from `MANUAL` history
+ * to inject into Gemini's Non-BBM receipt classification prompt. Never throws.
+ */
+export async function getFewShotKategoriPromptBlock(
+  spreadsheetId: string,
+  queryText: string,
+  maxExamples = 8
+): Promise<string> {
+  if (!spreadsheetId) return '';
+  try {
+    const model = await getKategoriLearningModel(spreadsheetId);
+    if (!model || model.examples.length === 0) return '';
+    const examples = selectFewShotManualExamples(model, queryText, maxExamples);
+    return formatFewShotManualPromptBlock(examples);
+  } catch (err: any) {
+    console.warn(
+      '[KategoriLaporan] Few-shot prompt builder warning (non-blocking):',
+      err?.message || err
+    );
+    return '';
   }
 }
 
@@ -161,6 +234,7 @@ export function resetKategoriEnsuredCacheForTests(): void {
   ensuredSheetsMap.clear();
   ensuredTmpLoaded = true;
   kategoriRowsMemoryCache.clear();
+  learningModelCache.clear();
   kategoriSheetIdCache.clear();
   inFlightCompactTasks.clear();
   try {
@@ -263,7 +337,10 @@ export function buildKategoriRowsForBbmItem(item: UsageReportItem): KategoriLapo
   ];
 }
 
-export function buildKategoriRowsFromLayer1Fallback(item: UsageReportItem): KategoriLaporanRow[] {
+export function buildKategoriRowsFromLayer1Fallback(
+  item: UsageReportItem,
+  learningModel?: KategoriLearningModel | null
+): KategoriLaporanRow[] {
   if (isBbmItemPrefixOrFlag(item)) {
     return buildKategoriRowsForBbmItem(item);
   }
@@ -271,20 +348,41 @@ export function buildKategoriRowsFromLayer1Fallback(item: UsageReportItem): Kate
   const nominal = Math.max(0, Math.round(Number(item.nominal) || 0));
   const updatedAt = nowJakartaTimestamp();
   const ket = String(item.keterangan || '').trim();
-  const match = classifyTextWithRules(ket, LAYER1_RULES);
 
   let kategori: string = SPECIAL_CATEGORY_LABELS.BELUM_TERKATEGORI;
+  let sumber: KategoriLaporanRow['sumber'] = 'TEKS_LAPIS_1';
   let status: KategoriLaporanRow['status'] = 'PERLU_CEK';
   let finalKet = ket || '-';
 
-  if (match.status === 'TUNGGAL' && match.categories.length === 1) {
-    kategori = CATEGORY_MAP[match.categories[0]].label;
+  // Priority 1 (Layer A): Exact normalized phrase memory learned from Admin/Finance MANUAL edits
+  const layerAPred = ket ? predictLayerAExact(ket, learningModel) : null;
+  if (layerAPred) {
+    kategori = layerAPred.label;
+    sumber = 'BELAJAR_MANUAL';
     status = 'SESUAI';
-  } else if (match.status === 'CAMPURAN' && match.categories.length >= 2) {
-    const labels = match.categories.map(c => CATEGORY_MAP[c].label).join(', ');
-    kategori = SPECIAL_CATEGORY_LABELS.CAMPURAN_PERLU_CEK;
-    finalKet = ket ? `[${labels}] ${ket}` : `[${labels}]`;
-    status = 'PERLU_CEK';
+  } else {
+    // Priority 2 (Layer 1 deterministic keyword rules)
+    const match = classifyTextWithRules(ket, LAYER1_RULES);
+    if (match.status === 'TUNGGAL' && match.categories.length === 1) {
+      kategori = CATEGORY_MAP[match.categories[0]].label;
+      sumber = 'TEKS_LAPIS_1';
+      status = 'SESUAI';
+    } else if (match.status === 'CAMPURAN' && match.categories.length >= 2) {
+      // Never collapse mixed descriptions via Layer B; keep flagged for split review
+      const labels = match.categories.map(c => CATEGORY_MAP[c].label).join(', ');
+      kategori = SPECIAL_CATEGORY_LABELS.CAMPURAN_PERLU_CEK;
+      finalKet = ket ? `[${labels}] ${ket}` : `[${labels}]`;
+      sumber = 'TEKS_LAPIS_1';
+      status = 'PERLU_CEK';
+    } else {
+      // Priority 3 (Layer B): Token & bigram statistical similarity from MANUAL history
+      const layerBPred = ket ? predictLayerBTokenSimilarity(ket, learningModel) : null;
+      if (layerBPred) {
+        kategori = layerBPred.label;
+        sumber = 'BELAJAR_MANUAL';
+        status = 'SESUAI';
+      }
+    }
   }
 
   return [
@@ -296,7 +394,7 @@ export function buildKategoriRowsFromLayer1Fallback(item: UsageReportItem): Kate
       keterangan: finalKet.slice(0, 500),
       nominal,
       kategori,
-      sumber: 'TEKS_LAPIS_1',
+      sumber,
       status,
       updatedAt
     }
@@ -305,7 +403,8 @@ export function buildKategoriRowsFromLayer1Fallback(item: UsageReportItem): Kate
 
 export function buildKategoriRowsFromNonBbmEvaluation(
   item: UsageReportItem,
-  evaluation: NonBbmVerificationEvaluation
+  evaluation: NonBbmVerificationEvaluation,
+  learningModel?: KategoriLearningModel | null
 ): KategoriLaporanRow[] {
   if (isBbmItemPrefixOrFlag(item)) {
     return buildKategoriRowsForBbmItem(item);
@@ -316,7 +415,7 @@ export function buildKategoriRowsFromNonBbmEvaluation(
     : [];
 
   if (validSubItems.length === 0) {
-    return buildKategoriRowsFromLayer1Fallback(item);
+    return buildKategoriRowsFromLayer1Fallback(item, learningModel);
   }
 
   const nominalInput = Math.max(0, Math.round(Number(item.nominal) || 0));
@@ -335,19 +434,52 @@ export function buildKategoriRowsFromNonBbmEvaluation(
     const subNominal = Math.max(0, Math.round(Number(sub.nominal) || 0));
     const subKetRaw = String(sub.jenis || '').trim();
     const isGenericJenis = !subKetRaw || /^bon\s*\/?\s*nota$/i.test(subKetRaw);
+    const subText = `${subKetRaw} ${sub.catatan || ''}`.trim();
 
-    // Resolve category: explicit sub.kategori -> infer from sub-item text -> infer from parent keterangan if single receipt
+    // Resolve category:
+    // 1. Toll receipts always map to TOLL
+    // 2. Strong company-wide Layer A manual policy (>=2 corrections, >=85% agreement) for single non-toll receipt
+    // 3. Explicit AI category -> Layer A -> Layer 1 text rules -> Layer B token similarity
     let code = sub.isToll ? 'TOLL' : normalizeExpenseCategoryCode(sub.kategori);
+    if (!sub.isToll && validSubItems.length === 1 && learningModel && baseKet) {
+      const strongPolicy = predictLayerAExact(baseKet, learningModel, {
+        minSupportCount: 2,
+        minDominance: 0.85
+      });
+      if (strongPolicy && strongPolicy.code !== 'LAINNYA') {
+        code = strongPolicy.code;
+      }
+    }
+
     if (!code || code === 'LAINNYA') {
-      const subText = `${subKetRaw} ${sub.catatan || ''}`.trim();
-      const subMatch = classifyTextWithRules(subText, LAYER1_RULES);
-      if (subMatch.categories.length === 1) {
-        code = subMatch.categories[0];
-      } else if (validSubItems.length === 1 && baseKet) {
-        const parentMatch = classifyTextWithRules(baseKet, LAYER1_RULES);
-        if (parentMatch.categories.length === 1) {
-          code = parentMatch.categories[0];
+      const layerASub =
+        (subText ? predictLayerAExact(subText, learningModel) : null) ||
+        (validSubItems.length === 1 && baseKet
+          ? predictLayerAExact(baseKet, learningModel)
+          : null);
+      if (layerASub && layerASub.code !== 'LAINNYA') {
+        code = layerASub.code;
+      } else {
+        const subMatch = classifyTextWithRules(subText, LAYER1_RULES);
+        if (subMatch.categories.length === 1) {
+          code = subMatch.categories[0];
+        } else if (validSubItems.length === 1 && baseKet) {
+          const parentMatch = classifyTextWithRules(baseKet, LAYER1_RULES);
+          if (parentMatch.categories.length === 1) {
+            code = parentMatch.categories[0];
+          }
         }
+      }
+    }
+
+    if (!code || code === 'LAINNYA') {
+      const layerBSub =
+        (subText ? predictLayerBTokenSimilarity(subText, learningModel) : null) ||
+        (validSubItems.length === 1 && baseKet
+          ? predictLayerBTokenSimilarity(baseKet, learningModel)
+          : null);
+      if (layerBSub) {
+        code = layerBSub.code;
       }
     }
 
@@ -1283,32 +1415,35 @@ export async function syncKategoriLaporanForUsageItem(
 
   if (mode === 'BBM' || isBbmItemPrefixOrFlag(item)) {
     rows = buildKategoriRowsForBbmItem(item);
-  } else if (options?.evaluation) {
-    rows = buildKategoriRowsFromNonBbmEvaluation(item, options.evaluation);
-  } else if (item.nonBbmDetail) {
-    try {
-      const parsed = JSON.parse(item.nonBbmDetail);
-      if (Array.isArray(parsed?.items) && parsed.items.length > 0) {
-        const pseudoEval: NonBbmVerificationEvaluation = {
-          nonBbmVerified: item.nonBbmVerified || item.bbmVerified || '',
-          isMatched: Number(parsed?.selisih || 0) === 0,
-          totalNota: Number(parsed?.totalNota || 0),
-          nominalInput: Number(item.nominal || parsed?.nominalInput || 0),
-          selisih: Number(parsed?.selisih || 0),
-          receiptCount: parsed.items.length,
-          hasHandwritten: Boolean(parsed?.hasHandwritten),
-          items: parsed.items,
-          summary: String(parsed?.summary || '')
-        };
-        rows = buildKategoriRowsFromNonBbmEvaluation(item, pseudoEval);
-      } else {
-        rows = buildKategoriRowsFromLayer1Fallback(item);
-      }
-    } catch {
-      rows = buildKategoriRowsFromLayer1Fallback(item);
-    }
   } else {
-    rows = buildKategoriRowsFromLayer1Fallback(item);
+    const learningModel = await getKategoriLearningModel(spreadsheetId);
+    if (options?.evaluation) {
+      rows = buildKategoriRowsFromNonBbmEvaluation(item, options.evaluation, learningModel);
+    } else if (item.nonBbmDetail) {
+      try {
+        const parsed = JSON.parse(item.nonBbmDetail);
+        if (Array.isArray(parsed?.items) && parsed.items.length > 0) {
+          const pseudoEval: NonBbmVerificationEvaluation = {
+            nonBbmVerified: item.nonBbmVerified || item.bbmVerified || '',
+            isMatched: Number(parsed?.selisih || 0) === 0,
+            totalNota: Number(parsed?.totalNota || 0),
+            nominalInput: Number(item.nominal || parsed?.nominalInput || 0),
+            selisih: Number(parsed?.selisih || 0),
+            receiptCount: parsed.items.length,
+            hasHandwritten: Boolean(parsed?.hasHandwritten),
+            items: parsed.items,
+            summary: String(parsed?.summary || '')
+          };
+          rows = buildKategoriRowsFromNonBbmEvaluation(item, pseudoEval, learningModel);
+        } else {
+          rows = buildKategoriRowsFromLayer1Fallback(item, learningModel);
+        }
+      } catch {
+        rows = buildKategoriRowsFromLayer1Fallback(item, learningModel);
+      }
+    } else {
+      rows = buildKategoriRowsFromLayer1Fallback(item, learningModel);
+    }
   }
 
   const res = await replaceKategoriLaporanRowsForItem(

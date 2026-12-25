@@ -301,6 +301,7 @@ export function triggerPostSaveNonBbmVerification(
   }
 ): void {
   void (async () => {
+    let kategoriSynced = false;
     try {
       const requestPayload: VerifyNonBbmReceiptClientRequest = {
         ...params,
@@ -335,31 +336,37 @@ export function triggerPostSaveNonBbmVerification(
         );
       }
 
-      if (params.syncKategoriLaporan && params.itemId && params.requestId && !res.kategoriSynced) {
-        const { triggerKategoriLaporanSyncForItem } = await import('./kategoriLaporanClient');
-        triggerKategoriLaporanSyncForItem({
-          spreadsheetId: params.spreadsheetId,
-          mode: 'LAYER1_FALLBACK',
-          onlyIfTracked: params.syncKategoriLaporan === 'IF_TRACKED',
-          item: {
-            id: params.itemId,
-            requestId: params.requestId,
-            tanggalPenggunaan: params.tanggalInput || '',
-            nominal: Number(params.nominalInput) || 0,
-            keterangan: params.keteranganInput || '',
-            buktiUrl: params.imageUrl || '',
-            buktiFileId: params.fileId || '',
-            statusManager: 'PENDING' as any,
-            managerComment: '',
-            statusAdmin: 'PENDING' as any,
-            adminComment: '',
-            updatedAt: '',
-            isBBM: false,
-          },
-        });
-      }
+      kategoriSynced = Boolean(res.kategoriSynced);
     } catch (err) {
       console.warn('[triggerPostSaveNonBbmVerification] Background verification error:', err);
+    } finally {
+      if (params.syncKategoriLaporan && params.itemId && params.requestId && !kategoriSynced) {
+        try {
+          const { triggerKategoriLaporanSyncForItem } = await import('./kategoriLaporanClient');
+          triggerKategoriLaporanSyncForItem({
+            spreadsheetId: params.spreadsheetId,
+            mode: 'LAYER1_FALLBACK',
+            onlyIfTracked: params.syncKategoriLaporan === 'IF_TRACKED',
+            item: {
+              id: params.itemId,
+              requestId: params.requestId,
+              tanggalPenggunaan: params.tanggalInput || '',
+              nominal: Number(params.nominalInput) || 0,
+              keterangan: params.keteranganInput || '',
+              buktiUrl: params.imageUrl || '',
+              buktiFileId: params.fileId || '',
+              statusManager: 'PENDING' as any,
+              managerComment: '',
+              statusAdmin: 'PENDING' as any,
+              adminComment: '',
+              updatedAt: '',
+              isBBM: false,
+            },
+          });
+        } catch (fallbackErr) {
+          console.warn('[triggerPostSaveNonBbmVerification] KategoriLaporan fallback trigger error:', fallbackErr);
+        }
+      }
     }
   })();
 }

@@ -123,24 +123,42 @@ export function triggerKategoriLaporanSyncForItem(params: {
   if (typeof navigator !== 'undefined' && !navigator.onLine) return;
 
   void (async () => {
-    try {
-      const res = await apiFetch('/api/kategori-laporan/sync-item', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        keepalive: true,
-        body: JSON.stringify({
-          spreadsheetId: params.spreadsheetId,
-          item: params.item,
-          mode: params.mode || (params.item.isBBM ? 'BBM' : 'AUTO'),
-          onlyIfTracked: Boolean(params.onlyIfTracked)
-        })
-      });
-      const json = await res.json().catch(() => null);
-      if (json?.success && !json?.skipped && Array.isArray(json.rows)) {
-        patchClientKategoriCacheForItem(params.spreadsheetId, params.item.id, json.rows);
+    const payload = JSON.stringify({
+      spreadsheetId: params.spreadsheetId,
+      item: params.item,
+      mode: params.mode || (params.item.isBBM ? 'BBM' : 'AUTO'),
+      onlyIfTracked: Boolean(params.onlyIfTracked)
+    });
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const res = await apiFetch('/api/kategori-laporan/sync-item', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          keepalive: true,
+          body: payload
+        });
+        const json = await res.json().catch(() => null);
+        if (res.ok && json?.success) {
+          if (!json?.skipped && Array.isArray(json.rows)) {
+            patchClientKategoriCacheForItem(params.spreadsheetId, params.item.id, json.rows);
+          }
+          return;
+        }
+        // Do not retry non-transient client/auth errors
+        if (res.status === 400 || res.status === 401 || res.status === 403) {
+          return;
+        }
+      } catch (err) {
+        if (attempt === 1) {
+          console.warn('[KategoriLaporan] Background sync warning:', err);
+        }
       }
-    } catch (err) {
-      console.warn('[KategoriLaporan] Background sync warning:', err);
+
+      if (attempt === 0) {
+        await new Promise(resolve => setTimeout(resolve, 2500));
+        if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+      }
     }
   })();
 }

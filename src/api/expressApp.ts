@@ -29,7 +29,10 @@ import type { UsageReportItem } from '../types.js';
 import { activityRouter } from './activityRoutes.js';
 import { authRouter } from './authRoutes.js';
 import { kategoriLaporanRouter } from './kategoriLaporanRoutes.js';
-import { syncKategoriLaporanForUsageItem } from './kategoriLaporanService.js';
+import {
+  getFewShotKategoriPromptBlock,
+  syncKategoriLaporanForUsageItem
+} from './kategoriLaporanService.js';
 import { EXPENSE_CATEGORY_CODES } from '../lib/expenseCategoryRules.js';
 import { ItemStatus } from '../types.js';
 import { requireFirebaseAuth } from './authMiddleware.js';
@@ -2860,11 +2863,12 @@ const handleVerifyNonBbmReceipt = async (req: express.Request, res: express.Resp
     };
 
     if (!imageBase64 && !imageUrl && !fileId) {
-      await trySyncKategoriFallback();
+      const kategoriSynced = await trySyncKategoriFallback();
       return res.json({
         success: false,
         skipped: true,
         nonBbmVerified: '',
+        kategoriSynced,
         reason: 'Gambar nota tidak disertakan.',
       });
     }
@@ -2874,11 +2878,12 @@ const handleVerifyNonBbmReceipt = async (req: express.Request, res: express.Resp
 
     if (typeof imageBase64 === 'string' && imageBase64.trim()) {
       if (imageBase64.length > 15 * 1024 * 1024) {
-        await trySyncKategoriFallback();
+        const kategoriSynced = await trySyncKategoriFallback();
         return res.json({
           success: false,
           skipped: true,
           nonBbmVerified: '',
+          kategoriSynced,
           reason: 'Ukuran gambar nota melebihi batas pemeriksaan otomatis.',
         });
       }
@@ -2899,22 +2904,24 @@ const handleVerifyNonBbmReceipt = async (req: express.Request, res: express.Resp
         mimeType = fetched.mimeType;
       } catch (fetchErr: any) {
         console.warn('[verify-non-bbm-receipt] Failed to fetch remote receipt image:', fetchErr?.message || fetchErr);
-        await trySyncKategoriFallback();
+        const kategoriSynced = await trySyncKategoriFallback();
         return res.json({
           success: false,
           skipped: true,
           nonBbmVerified: '',
+          kategoriSynced,
           reason: 'Gambar nota tidak dapat diakses untuk verifikasi otomatis.',
         });
       }
     }
 
     if (!base64Data || !mimeType.startsWith('image/')) {
-      await trySyncKategoriFallback();
+      const kategoriSynced = await trySyncKategoriFallback();
       return res.json({
         success: false,
         skipped: true,
         nonBbmVerified: '',
+        kategoriSynced,
         reason: 'Format berkas bukan gambar.',
       });
     }
@@ -2923,6 +2930,11 @@ const handleVerifyNonBbmReceipt = async (req: express.Request, res: express.Resp
     const promptContextLine = cleanKeteranganInput
       ? `\nKonteks keterangan dari pelapor (gunakan sebagai petunjuk kategori jika kuitansi tulis tangan/kurang jelas, tetap utamakan isi fisik nota): "${cleanKeteranganInput.slice(0, 300)}"\n`
       : '';
+    const fewShotKategoriBlock = await getFewShotKategoriPromptBlock(
+      cleanTargetSpreadsheetId,
+      cleanKeteranganInput,
+      8
+    );
 
     const prompt = `Anda adalah auditor OCR khusus nota/struk/kuitansi pengeluaran operasional di Indonesia (struk tol Jasamarga/e-Toll, parkir, minimarket, toko material, kuitansi manual tulis tangan, bon makan, dll.).
 ${promptContextLine}
@@ -2948,7 +2960,7 @@ Pedoman wajib agar pembacaan 100% akurat:
    - Kedua, konversi \`tanggal\` ke format \`YYYY-MM-DD\`. Penulisan tanggal di Indonesia **SELALU** \`DD/MM/YYYY\`, \`DD-MM-YYYY\`, \`DD.MM.YYYY\`, \`DD/MM/YY\`, atau \`DD Bulan YYYY\` (hari di depan, bulan di tengah — tidak lazim bulan di pinggir kiri / format US \`MM/DD/YYYY\`). Contoh: \`"08/12/2026"\` = **8 Desember 2026** → \`"2026-12-08"\`, **BUKAN** \`"2026-08-12"\`. Hanya anggap tahun di depan jika tertulis 4 digit tahun (\`YYYY-MM-DD\`). Jika tidak terbaca, isi \`""\`.
 5. **Nominal**: Isi angka bulat Rupiah (contoh: \`7500\`, \`5500\`, \`17000\`). Jika lembar bon benar-benar tidak terbaca nominalnya, jangan mengarang angka.
 6. **Kategori Baku (\`kategori\`) per lembar bon**:
-   - Pilih salah satu kode: \`BBM\`, \`TOLL\`, \`PARKIR\`, \`AKSES\` (uang akses/izin masuk/koordinasi/keamanan/portal), \`KONSUMSI\` (makan/minum/air/snack), \`TRANSPORT\` (ojol/taksi/ekspedisi/ongkir/sewa kendaraan), \`MATERIAL_ATK\` (material/sparepart/perkakas/ATK/fotokopi), \`UTILITAS\` (listrik PLN/pulsa/kuota), \`SERVIS\` (bengkel/tambal ban/cuci/perbaikan), \`PENGINAPAN\`, atau \`LAINNYA\`.
+   - Pilih salah satu kode: \`BBM\`, \`TOLL\`, \`PARKIR\`, \`AKSES\` (uang akses/izin masuk/koordinasi/keamanan/portal), \`KONSUMSI\` (makan/minum/air/snack), \`TRANSPORT\` (ojol/taksi/ekspedisi/ongkir/sewa kendaraan), \`MATERIAL_ATK\` (material/sparepart/perkakas/ATK/fotokopi), \`UTILITAS\` (listrik PLN/pulsa/kuota), \`SERVIS\` (bengkel/tambal ban/cuci/perbaikan), \`PENGINAPAN\`, atau \`LAINNYA\`.${fewShotKategoriBlock}
 7. **Confidence**: Berikan skor kejujuran 0–100 (turunkan di bawah 70 jika buram, terpotong, atau angka ragu).
 8. **Nota Terpotong / Tidak Sengaja Masuk Frame (\`isPartialEdge\`)**:
    - Fokus utama adalah bon/struk yang utuh dan sengaja difoto sebagai subjek utama.
@@ -2959,11 +2971,12 @@ Pedoman wajib agar pembacaan 100% akurat:
       ai = await getGenAI();
     } catch (initErr: any) {
       console.warn('[verify-non-bbm-receipt] Gemini client unavailable:', initErr?.message || initErr);
-      await trySyncKategoriFallback();
+      const kategoriSynced = await trySyncKategoriFallback();
       return res.json({
         success: false,
         skipped: true,
         nonBbmVerified: '',
+        kategoriSynced,
         reason: 'Layanan AI server belum terkonfigurasi.',
       });
     }
@@ -3123,22 +3136,24 @@ Pedoman wajib agar pembacaan 100% akurat:
           `[verify-non-bbm-receipt] All primary & fallback models failed (non-blocking):`,
           String(fallbackErr?.message || fallbackErr).slice(0, 180)
         );
-        await trySyncKategoriFallback();
+        const kategoriSynced = await trySyncKategoriFallback();
         return res.json({
           success: false,
           skipped: true,
           nonBbmVerified: '',
+          kategoriSynced,
           reason: 'Layanan AI sedang sibuk sementara.',
         });
       }
     }
 
     if (!finalEvaluation || !finalExtracted) {
-      await trySyncKategoriFallback();
+      const kategoriSynced = await trySyncKategoriFallback();
       return res.json({
         success: false,
         skipped: true,
         nonBbmVerified: '',
+        kategoriSynced,
         reason: 'Layanan AI sedang sibuk sementara.',
       });
     }

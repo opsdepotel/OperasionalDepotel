@@ -85,7 +85,7 @@ export interface KategoriLaporanRow {
   keterangan: string;
   nominal: number;
   kategori: string;
-  sumber: 'AUTO_BBM' | 'AI_FOTO' | 'TEKS_LAPIS_1' | 'MANUAL' | string;
+  sumber: 'AUTO_BBM' | 'AI_FOTO' | 'TEKS_LAPIS_1' | 'BELAJAR_MANUAL' | 'MANUAL' | string;
   status: 'SESUAI' | 'SELISIH' | 'PERLU_CEK' | string;
   updatedAt: string;
 }

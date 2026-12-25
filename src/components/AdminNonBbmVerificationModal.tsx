@@ -142,6 +142,7 @@ const KATEGORI_SUMBER_LABEL: Record<string, string> = {
   AUTO_BBM: 'Auto BBM',
   AI_FOTO: 'AI Foto',
   TEKS_LAPIS_1: 'Teks Lapis 1',
+  BELAJAR_MANUAL: 'Belajar Manual',
   MANUAL: 'Manual Admin',
 };
 
@@ -149,6 +150,7 @@ const KATEGORI_SUMBER_BADGE: Record<string, string> = {
   AUTO_BBM: 'bg-amber-50 text-amber-800 border-amber-200',
   AI_FOTO: 'bg-indigo-50 text-indigo-800 border-indigo-200',
   TEKS_LAPIS_1: 'bg-teal-50 text-teal-800 border-teal-200',
+  BELAJAR_MANUAL: 'bg-emerald-50 text-emerald-800 border-emerald-200',
   MANUAL: 'bg-violet-50 text-violet-800 border-violet-200',
 };
 
