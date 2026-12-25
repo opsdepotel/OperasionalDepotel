@@ -6,6 +6,11 @@ import { getServerAccessToken } from '../lib/serverGoogleAuth.js';
 import { readServerConfig } from './expressApp.js';
 import { requireFirebaseAuth, resolveUserRole } from './authMiddleware.js';
 import { UsageReportItem, ItemStatus, Role } from '../types.js';
+import {
+  deleteSharedServerCache,
+  getSharedServerCache,
+  setSharedServerCache
+} from './firestoreServerCache.js';
 
 export const usageRouter = express.Router();
 
@@ -17,8 +22,15 @@ interface CachedUsageData {
   spreadsheetId: string;
 }
 
+interface SerializedUsageSnapshot {
+  all: UsageReportItem[];
+  rowNumberByIdPairs?: Array<[string, number]>;
+}
+
 let cache: CachedUsageData | null = null;
+let lastUsageSpreadsheetId = '';
 const CACHE_TTL_MS = 3 * 60 * 1000; // 3 minutes TTL (aligned with KategoriLaporan cache; invalidated immediately on /api/laporan/invalidate)
+const SHARED_LAPORAN_HEADER_INDICES_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours shared header index cache
 const FORCE_REFRESH_COOLDOWN_MS = 10 * 1000; // 10 seconds cooldown to protect Google Sheets quota & Vercel CPU
 const inFlightUsageFetches = new Map<string, Promise<CachedUsageData>>();
 
@@ -32,6 +44,64 @@ const laporanHeaderIndicesCache = new Map<
   { bbmColIdx: number; noTransColIdx: number; cachedAt: number }
 >();
 const LAPORAN_HEADERS_TMP_FILE = path.join(os.tmpdir(), 'dioms_laporan_headers_v1.json');
+
+function getUsageSharedCacheKey(spreadsheetId?: string): string {
+  const sid = (spreadsheetId || lastUsageSpreadsheetId || readServerConfig().spreadsheetId || 'default').trim();
+  return `usage_snapshot_${sid}`;
+}
+
+function getLaporanHeaderSharedCacheKey(spreadsheetId?: string): string {
+  const sid = (spreadsheetId || lastUsageSpreadsheetId || readServerConfig().spreadsheetId || 'default').trim();
+  return `laporan_hdr_idx_${sid}`;
+}
+
+function hydrateUsageFromSnapshot(
+  spreadsheetId: string,
+  snapshot: SerializedUsageSnapshot,
+  timestamp: number
+): CachedUsageData {
+  const items = Array.isArray(snapshot.all) ? snapshot.all : [];
+  const byUid = new Map<string, UsageReportItem[]>();
+  const byId = new Map<string, UsageReportItem>();
+  for (const item of items) {
+    if (!item || !item.id || !item.requestId) continue;
+    const idUpper = item.id.trim().toUpperCase();
+    const uidUpper = item.requestId.trim().toUpperCase();
+    byId.set(idUpper, item);
+    const list = byUid.get(uidUpper) || [];
+    list.push(item);
+    byUid.set(uidUpper, list);
+  }
+  if (Array.isArray(snapshot.rowNumberByIdPairs) && snapshot.rowNumberByIdPairs.length > 0) {
+    const byItemId = new Map<string, number>();
+    for (const pair of snapshot.rowNumberByIdPairs) {
+      if (Array.isArray(pair) && typeof pair[0] === 'string' && typeof pair[1] === 'number' && pair[1] >= 2) {
+        byItemId.set(pair[0], pair[1]);
+      }
+    }
+    if (byItemId.size > 0) {
+      laporanRowNumberCache.set(spreadsheetId, { byItemId, cachedAt: timestamp });
+    }
+  }
+  return {
+    all: items,
+    byUid,
+    byId,
+    timestamp,
+    spreadsheetId
+  };
+}
+
+function persistUsageSnapshotToSharedCache(data: CachedUsageData): void {
+  const rowEntry = laporanRowNumberCache.get(data.spreadsheetId);
+  const rowNumberByIdPairs =
+    rowEntry && rowEntry.byItemId.size > 0 ? Array.from(rowEntry.byItemId.entries()) : undefined;
+  const snapshot: SerializedUsageSnapshot = {
+    all: data.all,
+    rowNumberByIdPairs
+  };
+  void setSharedServerCache(getUsageSharedCacheKey(data.spreadsheetId), snapshot, CACHE_TTL_MS);
+}
 
 function loadLaporanHeadersFromTmp(
   spreadsheetId: string
@@ -106,6 +176,11 @@ export function seedLaporanRowAndHeaderCacheFromRows(spreadsheetId: string, rows
     });
     if (indicesChanged && nextBbm !== -1 && nextNoTrans !== -1) {
       persistLaporanHeadersToTmp();
+      void setSharedServerCache(
+        getLaporanHeaderSharedCacheKey(spreadsheetId),
+        { bbmColIdx: nextBbm, noTransColIdx: nextNoTrans },
+        SHARED_LAPORAN_HEADER_INDICES_TTL_MS
+      );
     }
   }
 
@@ -210,6 +285,39 @@ export function getCachedLaporanHeaderIndices(
   return { bbmColIdx: entry.bbmColIdx, noTransColIdx: entry.noTransColIdx };
 }
 
+export async function resolveCachedLaporanHeaderIndices(
+  spreadsheetId: string
+): Promise<{ bbmColIdx: number; noTransColIdx: number } | null> {
+  const localHit = getCachedLaporanHeaderIndices(spreadsheetId);
+  if (localHit && localHit.bbmColIdx !== -1 && localHit.noTransColIdx !== -1) {
+    return localHit;
+  }
+  if (!spreadsheetId) return localHit;
+
+  const shared = await getSharedServerCache<{ bbmColIdx: number; noTransColIdx: number }>(
+    getLaporanHeaderSharedCacheKey(spreadsheetId)
+  );
+  if (
+    shared?.data &&
+    typeof shared.data.bbmColIdx === 'number' &&
+    shared.data.bbmColIdx !== -1 &&
+    typeof shared.data.noTransColIdx === 'number' &&
+    shared.data.noTransColIdx !== -1
+  ) {
+    laporanHeaderIndicesCache.set(spreadsheetId, {
+      bbmColIdx: shared.data.bbmColIdx,
+      noTransColIdx: shared.data.noTransColIdx,
+      cachedAt: Date.now()
+    });
+    persistLaporanHeadersToTmp();
+    return {
+      bbmColIdx: shared.data.bbmColIdx,
+      noTransColIdx: shared.data.noTransColIdx
+    };
+  }
+  return localHit;
+}
+
 export function setCachedLaporanHeaderIndices(
   spreadsheetId: string,
   bbmColIdx: number,
@@ -226,6 +334,11 @@ export function setCachedLaporanHeaderIndices(
   });
   if (changed && bbmColIdx !== -1 && noTransColIdx !== -1) {
     persistLaporanHeadersToTmp();
+    void setSharedServerCache(
+      getLaporanHeaderSharedCacheKey(spreadsheetId),
+      { bbmColIdx, noTransColIdx },
+      SHARED_LAPORAN_HEADER_INDICES_TTL_MS
+    );
   }
 }
 
@@ -251,7 +364,34 @@ export function getFreshUsageCacheItems(
   };
 }
 
-export function invalidateUsageCache(): void {
+export async function getWarmUsageCacheForDuplicateCheck(
+  spreadsheetId: string,
+  maxAgeMs: number
+): Promise<{ items: UsageReportItem[]; mutationVersion: number } | null> {
+  const ramHit = getFreshUsageCacheItems(spreadsheetId, maxAgeMs);
+  if (ramHit) return ramHit;
+  if (!spreadsheetId) return null;
+
+  const shared = await getSharedServerCache<SerializedUsageSnapshot>(
+    getUsageSharedCacheKey(spreadsheetId)
+  );
+  const now = Date.now();
+  if (shared?.data && Array.isArray(shared.data.all) && now - shared.updatedAt < maxAgeMs) {
+    const hydrated = hydrateUsageFromSnapshot(spreadsheetId, shared.data, shared.updatedAt);
+    cache = hydrated;
+    lastUsageSpreadsheetId = spreadsheetId;
+    usageCacheMutationVersion++;
+    return {
+      items: hydrated.all,
+      mutationVersion: usageCacheMutationVersion
+    };
+  }
+
+  return null;
+}
+
+export function invalidateUsageCache(spreadsheetId?: string): void {
+  const targetSid = spreadsheetId || cache?.spreadsheetId || lastUsageSpreadsheetId || undefined;
   usageCacheMutationVersion++;
   cache = null;
   laporanRowNumberCache.clear();
@@ -261,11 +401,14 @@ export function invalidateUsageCache(): void {
       fs.unlinkSync(LAPORAN_HEADERS_TMP_FILE);
     }
   } catch {}
+  void deleteSharedServerCache(getUsageSharedCacheKey(targetSid));
+  void deleteSharedServerCache(getLaporanHeaderSharedCacheKey(targetSid));
 }
 
 export function updateUsageCacheItemInPlace(
   itemId: string,
   updates: {
+    spreadsheetId?: string;
     bbmVerified?: string;
     noTransaksiBBM?: string;
     clearNoTransaksi?: boolean;
@@ -273,7 +416,13 @@ export function updateUsageCacheItemInPlace(
     nonBbmDetail?: string;
   }
 ): void {
-  if (!cache || !itemId) return;
+  if (!itemId) return;
+  if (!cache || (updates.spreadsheetId && cache.spreadsheetId !== updates.spreadsheetId)) {
+    if (updates.spreadsheetId) {
+      void deleteSharedServerCache(getUsageSharedCacheKey(updates.spreadsheetId));
+    }
+    return;
+  }
   const targetIdUpper = itemId.trim().toUpperCase();
   if (!targetIdUpper) return;
 
@@ -298,6 +447,7 @@ export function updateUsageCacheItemInPlace(
   if (indexed) {
     applyUpdates(indexed);
     usageCacheMutationVersion++;
+    persistUsageSnapshotToSharedCache(cache);
     return;
   }
 
@@ -311,6 +461,9 @@ export function updateUsageCacheItemInPlace(
   }
   if (updatedAny) {
     usageCacheMutationVersion++;
+    persistUsageSnapshotToSharedCache(cache);
+  } else if (updates.spreadsheetId) {
+    void deleteSharedServerCache(getUsageSharedCacheKey(updates.spreadsheetId));
   }
 }
 
@@ -426,6 +579,7 @@ export function upsertUsageCacheItemsInPlace(
 
   usageCacheMutationVersion++;
   cache.timestamp = Date.now();
+  persistUsageSnapshotToSharedCache(cache);
   return true;
 }
 
@@ -461,6 +615,7 @@ export function removeUsageCacheItemInPlace(
 
   usageCacheMutationVersion++;
   cache.timestamp = Date.now();
+  persistUsageSnapshotToSharedCache(cache);
   return true;
 }
 
@@ -630,6 +785,7 @@ function mapRowToUsageItem(row: any[], colMap: Map<string, number>): UsageReport
 }
 
 async function getOrRefreshUsageCache(spreadsheetId: string, force = false): Promise<CachedUsageData> {
+  lastUsageSpreadsheetId = spreadsheetId;
   const now = Date.now();
   if (cache && cache.spreadsheetId === spreadsheetId) {
     const ageMs = now - cache.timestamp;
@@ -651,7 +807,22 @@ async function getOrRefreshUsageCache(spreadsheetId: string, force = false): Pro
   }
 
   const flightKey = force ? forceKey : normalKey;
-  const fetchPromise = fetchFreshUsageCache(spreadsheetId).finally(() => {
+  const fetchPromise = (async (): Promise<CachedUsageData> => {
+    if (!force) {
+      const shared = await getSharedServerCache<SerializedUsageSnapshot>(
+        getUsageSharedCacheKey(spreadsheetId)
+      );
+      if (shared?.data && Array.isArray(shared.data.all)) {
+        const ageMs = Date.now() - shared.updatedAt;
+        if (ageMs < CACHE_TTL_MS) {
+          const hydrated = hydrateUsageFromSnapshot(spreadsheetId, shared.data, shared.updatedAt);
+          cache = hydrated;
+          return hydrated;
+        }
+      }
+    }
+    return fetchFreshUsageCache(spreadsheetId);
+  })().finally(() => {
     inFlightUsageFetches.delete(flightKey);
   });
   inFlightUsageFetches.set(flightKey, fetchPromise);
@@ -714,6 +885,7 @@ async function fetchFreshUsageCache(spreadsheetId: string): Promise<CachedUsageD
     spreadsheetId
   };
 
+  persistUsageSnapshotToSharedCache(cache);
   return cache;
 }
 
@@ -869,22 +1041,28 @@ usageRouter.post('/patch', requireFirebaseAuth, async (req, res) => {
         });
       }
       const patched = upsertUsageCacheItemsInPlace(spreadsheetId, [body.item]);
+      if (!patched) {
+        void deleteSharedServerCache(getUsageSharedCacheKey(spreadsheetId));
+      }
       return res.json({ success: true, patched, rowCached: parsedRowNum >= 2 });
     }
 
     if (action === 'batch_upsert' && Array.isArray(body.items)) {
       if (body.items.length > MAX_USAGE_PATCH_ITEMS) {
-        invalidateUsageCache();
+        invalidateUsageCache(spreadsheetId);
         return res.json({ success: true, patched: false, invalidated: true });
       }
       if (hasUnauthorizedApprovalEscalation(body.items)) {
-        invalidateUsageCache();
+        invalidateUsageCache(spreadsheetId);
         return res.status(403).json({
           success: false,
           error: 'Tidak diizinkan memperbarui status persetujuan item laporan.'
         });
       }
       const patched = upsertUsageCacheItemsInPlace(spreadsheetId, body.items);
+      if (!patched) {
+        void deleteSharedServerCache(getUsageSharedCacheKey(spreadsheetId));
+      }
       return res.json({ success: true, patched });
     }
 
@@ -894,10 +1072,13 @@ usageRouter.post('/patch', requireFirebaseAuth, async (req, res) => {
         removeLaporanRowNumberFromCache(spreadsheetId, itemId);
       }
       const patched = removeUsageCacheItemInPlace(spreadsheetId, itemId);
+      if (!patched) {
+        void deleteSharedServerCache(getUsageSharedCacheKey(spreadsheetId));
+      }
       return res.json({ success: true, patched });
     }
 
-    invalidateUsageCache();
+    invalidateUsageCache(spreadsheetId);
     return res.json({ success: true, patched: false, invalidated: true });
   } catch (err: any) {
     console.warn('[UsageRouter] /api/laporan/patch fallback to invalidate:', err?.message || err);
@@ -910,8 +1091,12 @@ usageRouter.post('/patch', requireFirebaseAuth, async (req, res) => {
  * POST /api/laporan/invalidate
  * Invalidates the in-memory Laporan cache so subsequent on-demand calls re-fetch fresh data.
  */
-usageRouter.post('/invalidate', requireFirebaseAuth, (_req, res) => {
-  invalidateUsageCache();
+usageRouter.post('/invalidate', requireFirebaseAuth, (req, res) => {
+  const spreadsheetId =
+    (typeof req.body?.spreadsheetId === 'string' && req.body.spreadsheetId.trim()) ||
+    (typeof req.query?.spreadsheetId === 'string' && req.query.spreadsheetId.trim()) ||
+    undefined;
+  invalidateUsageCache(spreadsheetId);
   return res.json({
     success: true,
     message: 'Usage cache invalidated successfully.'

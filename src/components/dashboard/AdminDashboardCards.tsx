@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { lazy, Suspense, useMemo, useState } from 'react';
+import React, { lazy, Suspense, useEffect, useMemo, useState } from 'react';
 import { BudgetRequest, UsageReportItem, RequestStatus, UserActivity, UserProfile, ItemReviewHistory, Role } from '../../types';
 import {
   isBbmRequest as isBbmRequestUtil,
@@ -14,6 +14,8 @@ import {
   getOverrideTargetCandidates
 } from '../../lib/uidMonitoringUtils';
 import { classifyNonBbmVerifiedStatus } from '../../lib/nonBbmReceiptVerificationLogic';
+import { isBbmItemVerified, resolveActiveBbmUsageItems } from '../../lib/bbmReceiptVerificationLogic';
+import { fetchAllBbmUsageItems, getCachedAllBbmUsageItems, SPREADSHEET_ID } from '../../lib/googleApi';
 import {
   Clock,
   CheckCircle2,
@@ -95,6 +97,8 @@ export interface AdminDashboardCardsProps {
   onOpenBbmModal?: () => void;
   onOpenBackupVerification?: (initialTab?: 'BBM' | 'BACKUP') => void;
   onOpenNonBbmVerification?: () => void;
+  syncedBbmItems?: UsageReportItem[] | null;
+  onBbmItemsSynced?: (items: UsageReportItem[]) => void;
   onOpenActivities?: () => void;
   onOpenResponseTimeModal: () => void;
   onOpenUserUidMonitoringModal: () => void;
@@ -136,6 +140,8 @@ export const AdminDashboardCards: React.FC<AdminDashboardCardsProps> = ({
   onOpenBbmModal,
   onOpenBackupVerification,
   onOpenNonBbmVerification,
+  syncedBbmItems = null,
+  onBbmItemsSynced,
   onOpenActivities,
   onOpenResponseTimeModal,
   onOpenUserUidMonitoringModal,
@@ -170,21 +176,41 @@ export const AdminDashboardCards: React.FC<AdminDashboardCardsProps> = ({
 
   const [isCategoryTestOpen, setIsCategoryTestOpen] = useState(false);
   const [isKategoriLaporanOpen, setIsKategoriLaporanOpen] = useState(false);
+  const [localSyncedBbmItems, setLocalSyncedBbmItems] = useState<UsageReportItem[] | null>(null);
+
+  const effectiveBbmSheetId = spreadsheetId || SPREADSHEET_ID;
+  const hasBackupVerification = Boolean(onOpenBackupVerification);
+  const effectiveServerBbmItems = onBbmItemsSynced ? syncedBbmItems : localSyncedBbmItems;
+
+  useEffect(() => {
+    if (!hasBackupVerification) return;
+    let cancelled = false;
+    fetchAllBbmUsageItems(effectiveBbmSheetId, false)
+      .then(fetched => {
+        if (cancelled) return;
+        const hasVerifiedCache = getCachedAllBbmUsageItems(effectiveBbmSheetId) !== null;
+        if (Array.isArray(fetched) && (hasVerifiedCache || fetched.length > 0)) {
+          if (onBbmItemsSynced) {
+            onBbmItemsSynced(fetched);
+          } else {
+            setLocalSyncedBbmItems(fetched);
+          }
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [hasBackupVerification, effectiveBbmSheetId, onBbmItemsSynced]);
 
   const backupVerificationSummary = useMemo(() => {
     if (!onOpenBackupVerification) return null;
-    const activeNonClosedReqIds = new Set(
+    const activeBbmItems = resolveActiveBbmUsageItems({
+      usageItems,
+      serverBbmItems: effectiveServerBbmItems,
       requests
-        .filter(r => r.status !== RequestStatus.CLOSED && r.status !== RequestStatus.CANCELLED)
-        .map(r => r.id.trim().toUpperCase())
-    );
-    const pendingBbmCount = usageItems.filter(
-      item =>
-        item.isBBM === true &&
-        activeNonClosedReqIds.has((item.requestId || '').trim().toUpperCase()) &&
-        (String(item.bbmVerified || '').trim().toLowerCase() !== 'verified' ||
-          !String(item.noTransaksiBBM || '').trim())
-    ).length;
+    });
+    const pendingBbmCount = activeBbmItems.filter(item => !isBbmItemVerified(item)).length;
     const pendingBackupCount = activities.filter(
       act => act.isBackup === true && act.backupVerified !== true
     ).length;
@@ -193,7 +219,7 @@ export const AdminDashboardCards: React.FC<AdminDashboardCardsProps> = ({
       pendingBackupCount,
       totalPending: pendingBbmCount + pendingBackupCount
     };
-  }, [onOpenBackupVerification, requests, usageItems, activities]);
+  }, [onOpenBackupVerification, requests, usageItems, effectiveServerBbmItems, activities]);
 
   const nonBbmVerificationSummary = useMemo(() => {
     if (!onOpenNonBbmVerification) return null;
@@ -895,7 +921,7 @@ export const AdminDashboardCards: React.FC<AdminDashboardCardsProps> = ({
                   >
                     {backupVerificationSummary.pendingBbmCount > 0
                       ? `${backupVerificationSummary.pendingBbmCount} Belum Verified`
-                      : 'Cek Laporan BBM'}
+                      : 'Semua Terverifikasi'}
                   </span>
                 </div>
               </div>

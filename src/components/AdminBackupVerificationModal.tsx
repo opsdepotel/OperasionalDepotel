@@ -7,9 +7,18 @@ import React, { useMemo, useState, useDeferredValue, useEffect, useCallback } fr
 import { createPortal } from 'react-dom';
 import { BudgetRequest, RequestStatus, UsageReportItem, UserActivity, UserProfile } from '../types';
 import { useBackHandler } from '../hooks/useBackHandler';
-import { fetchAllBbmUsageItems, SPREADSHEET_ID } from '../lib/googleApi';
+import { fetchAllBbmUsageItems, getCachedAllBbmUsageItems, SPREADSHEET_ID } from '../lib/googleApi';
 import { buildKnownPlatIndex, KnownPlatRecord, sanitizePlatNomor } from '../lib/platNomorUtils';
-import { BbmVehicleType, formatBbmNoTransaksiDisplay } from '../lib/bbmReceiptVerificationLogic';
+import {
+  BbmVehicleType,
+  formatBbmNoTransaksiDisplay,
+  hasBbmNoTransaksi,
+  isBbmItemVerified,
+  isBbmItemUnverified,
+  isBbmItemFailedVerification,
+  getBbmFailureDisplayStatus,
+  resolveActiveBbmUsageItems
+} from '../lib/bbmReceiptVerificationLogic';
 import { verifyBbmReceiptOnServer } from '../lib/bbmReceiptVerifier';
 import {
   X,
@@ -39,6 +48,8 @@ interface AdminBackupVerificationModalProps {
   profiles: UserProfile[];
   requests?: BudgetRequest[];
   usageItems?: UsageReportItem[];
+  syncedBbmItems?: UsageReportItem[] | null;
+  onBbmItemsSynced?: (items: UsageReportItem[]) => void;
   spreadsheetId?: string;
   googleToken?: string;
   onVerifyActivity: (activity: UserActivity) => Promise<void>;
@@ -153,37 +164,6 @@ function buildGoogleMapsUrl(coords: { lat: number; lng: number }): string {
   return `https://www.google.com/maps?q=${encodeURIComponent(`${coords.lat},${coords.lng}`)}`;
 }
 
-function hasBbmNoTransaksi(item: UsageReportItem): boolean {
-  return Boolean(String(item.noTransaksiBBM || '').trim());
-}
-
-function isBbmItemVerified(item: UsageReportItem): boolean {
-  return (
-    String(item.bbmVerified || '').trim().toLowerCase() === 'verified' &&
-    hasBbmNoTransaksi(item)
-  );
-}
-
-function isBbmItemUnverified(item: UsageReportItem): boolean {
-  return String(item.bbmVerified || '').trim() === '' && !hasBbmNoTransaksi(item);
-}
-
-function isBbmItemFailedVerification(item: UsageReportItem): boolean {
-  const val = String(item.bbmVerified || '').trim();
-  if (!val) return false;
-  if (val.toLowerCase() !== 'verified') return true;
-  return !hasBbmNoTransaksi(item);
-}
-
-function getBbmFailureDisplayStatus(item: UsageReportItem): string {
-  const val = String(item.bbmVerified || '').trim();
-  if (!val) return '';
-  if (val.toLowerCase() === 'verified' && !hasBbmNoTransaksi(item)) {
-    return 'No. Transaksi tidak terbaca';
-  }
-  return val;
-}
-
 export type BbmVerificationStatusFilter = 'ALL' | 'UNVERIFIED' | 'FAILED';
 
 export const AdminBackupVerificationModal: React.FC<AdminBackupVerificationModalProps> = ({
@@ -194,6 +174,8 @@ export const AdminBackupVerificationModal: React.FC<AdminBackupVerificationModal
   profiles,
   requests = [],
   usageItems = [],
+  syncedBbmItems = null,
+  onBbmItemsSynced,
   spreadsheetId,
   googleToken,
   onVerifyActivity,
@@ -212,14 +194,20 @@ export const AdminBackupVerificationModal: React.FC<AdminBackupVerificationModal
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [lastVerifiedInfo, setLastVerifiedInfo] = useState<string | null>(null);
 
-  // All BBM usage items fetched from server (/api/laporan?allBbm=true) so CLOSED requests are also included
-  const [serverBbmItems, setServerBbmItems] = useState<UsageReportItem[]>([]);
+  // Authoritative server BBM snapshot (/api/laporan?allBbm=true); null means fallback to deduplicated usageItems
+  const [serverBbmItems, setServerBbmItems] = useState<UsageReportItem[] | null>(syncedBbmItems);
   const [isLoadingBbmItems, setIsLoadingBbmItems] = useState(false);
   // Optimistic local overrides for bbmVerified and noTransaksiBBM by uppercase ItemUID
   const [localBbmOverrides, setLocalBbmOverrides] = useState<Record<string, string>>({});
   const [localNoTransOverrides, setLocalNoTransOverrides] = useState<Record<string, string>>({});
 
   const effectiveSpreadsheetId = spreadsheetId || SPREADSHEET_ID;
+
+  useEffect(() => {
+    if (syncedBbmItems !== null && syncedBbmItems !== undefined) {
+      setServerBbmItems(syncedBbmItems);
+    }
+  }, [syncedBbmItems]);
 
   useEffect(() => {
     if (isOpen) {
@@ -229,20 +217,26 @@ export const AdminBackupVerificationModal: React.FC<AdminBackupVerificationModal
   }, [isOpen, initialTab]);
 
   const loadAllBbmItems = useCallback(
-    async (forceRefresh = false) => {
+    async (forceRefresh = false): Promise<UsageReportItem[] | null> => {
       setIsLoadingBbmItems(true);
       try {
         const fetched = await fetchAllBbmUsageItems(effectiveSpreadsheetId, forceRefresh);
-        if (Array.isArray(fetched)) {
+        const hasVerifiedServerCache = getCachedAllBbmUsageItems(effectiveSpreadsheetId) !== null;
+        if (Array.isArray(fetched) && (forceRefresh || hasVerifiedServerCache || fetched.length > 0)) {
           setServerBbmItems(fetched);
+          onBbmItemsSynced?.(fetched);
+          return fetched;
         }
+        return null;
       } catch (err: any) {
         console.warn('[AdminBackupVerificationModal] Failed to load all BBM items:', err?.message || err);
+        if (forceRefresh) throw err;
+        return null;
       } finally {
         setIsLoadingBbmItems(false);
       }
     },
-    [effectiveSpreadsheetId]
+    [effectiveSpreadsheetId, onBbmItemsSynced]
   );
 
   useEffect(() => {
@@ -283,51 +277,14 @@ export const AdminBackupVerificationModal: React.FC<AdminBackupVerificationModal
 
   // --- TAB 1: VERIFIKASI PENGISIAN BBM ---
   const mergedBbmItems = useMemo(() => {
-    const byId = new Map<string, UsageReportItem>();
-    for (const item of serverBbmItems) {
-      if (item.isBBM && item.id) {
-        byId.set(item.id.trim().toUpperCase(), item);
-      }
-    }
-    for (const item of usageItems) {
-      if (item.isBBM && item.id) {
-        const key = item.id.trim().toUpperCase();
-        const existing = byId.get(key);
-        byId.set(
-          key,
-          existing
-            ? {
-                ...existing,
-                ...item,
-                bbmVerified: existing.bbmVerified || item.bbmVerified,
-                noTransaksiBBM: existing.noTransaksiBBM || item.noTransaksiBBM,
-              }
-            : item
-        );
-      }
-    }
-
-    const result: UsageReportItem[] = [];
-    for (const [key, item] of byId.entries()) {
-      const parentReq = requestMap.get((item.requestId || '').trim().toUpperCase());
-      // Hanya tampilkan item pengisian BBM yang UID-nya masih aktif (belum CLOSED dan bukan CANCELLED)
-      if (
-        !parentReq ||
-        parentReq.status === RequestStatus.CLOSED ||
-        parentReq.status === RequestStatus.CANCELLED
-      ) {
-        continue;
-      }
-      const overrideVal = localBbmOverrides[key];
-      const overrideNoTrans = localNoTransOverrides[key];
-      result.push({
-        ...item,
-        ...(overrideVal !== undefined ? { bbmVerified: overrideVal } : {}),
-        ...(overrideNoTrans !== undefined ? { noTransaksiBBM: overrideNoTrans } : {})
-      });
-    }
-    return result;
-  }, [serverBbmItems, usageItems, requestMap, localBbmOverrides, localNoTransOverrides]);
+    return resolveActiveBbmUsageItems({
+      usageItems,
+      serverBbmItems,
+      requests,
+      localBbmOverrides,
+      localNoTransOverrides
+    });
+  }, [serverBbmItems, usageItems, requests, localBbmOverrides, localNoTransOverrides]);
 
   const pendingBbmItems = useMemo(() => {
     return mergedBbmItems
@@ -513,6 +470,31 @@ export const AdminBackupVerificationModal: React.FC<AdminBackupVerificationModal
       if (!existingNoTrans) {
         setLocalNoTransOverrides(prev => ({ ...prev, [itemKey]: manualNoTransFallback }));
       }
+      setServerBbmItems(prev => {
+        if (!prev) return prev;
+        let found = false;
+        const next = prev.map(u => {
+          if (u.id.trim().toUpperCase() === itemKey) {
+            found = true;
+            return {
+              ...u,
+              bbmVerified: 'Verified',
+              ...(!existingNoTrans ? { noTransaksiBBM: manualNoTransFallback } : {})
+            };
+          }
+          return u;
+        });
+        return found
+          ? next
+          : [
+              ...next,
+              {
+                ...item,
+                bbmVerified: 'Verified',
+                ...(!existingNoTrans ? { noTransaksiBBM: manualNoTransFallback } : {})
+              }
+            ];
+      });
       setLastVerifiedInfo(
         `Pengisian BBM ${item.requestId} (${formatDisplayDate(item.tanggalPenggunaan)} · ${formatIDR(item.nominal)}) berhasil diverifikasi.`
       );
@@ -582,17 +564,31 @@ export const AdminBackupVerificationModal: React.FC<AdminBackupVerificationModal
       if (detectedNoTrans) {
         setLocalNoTransOverrides(prev => ({ ...prev, [itemKey]: detectedNoTrans }));
       }
-      setServerBbmItems(prev =>
-        prev.map(u =>
-          u.id.trim().toUpperCase() === itemKey
-            ? {
-                ...u,
+      setServerBbmItems(prev => {
+        if (!prev) return prev;
+        let found = false;
+        const next = prev.map(u => {
+          if (u.id.trim().toUpperCase() === itemKey) {
+            found = true;
+            return {
+              ...u,
+              bbmVerified: res.bbmVerified,
+              ...(detectedNoTrans ? { noTransaksiBBM: detectedNoTrans } : {})
+            };
+          }
+          return u;
+        });
+        return found
+          ? next
+          : [
+              ...next,
+              {
+                ...item,
                 bbmVerified: res.bbmVerified,
                 ...(detectedNoTrans ? { noTransaksiBBM: detectedNoTrans } : {})
               }
-            : u
-        )
-      );
+            ];
+      });
       setLastVerifiedInfo(
         `Hasil AI untuk ${item.requestId} (${formatDisplayDate(item.tanggalPenggunaan)}): "${res.bbmVerified}"${detectedDisplay.noTransaksi ? ` (No. Trans: ${detectedDisplay.noTransaksi}${detectedDisplay.metaText ? ` • ${detectedDisplay.metaText}` : ''})` : ''} telah disimpan.`
       );
@@ -612,9 +608,14 @@ export const AdminBackupVerificationModal: React.FC<AdminBackupVerificationModal
     setIsRefreshing(true);
     setErrorMessage(null);
     try {
-      const tasks: Promise<any>[] = [loadAllBbmItems(true)];
-      if (onRefresh) tasks.push(onRefresh());
-      await Promise.all(tasks);
+      const [fetchedBbm] = await Promise.all([
+        fetchAllBbmUsageItems(effectiveSpreadsheetId, true),
+        onRefresh ? onRefresh() : Promise.resolve()
+      ]);
+      if (Array.isArray(fetchedBbm)) {
+        setServerBbmItems(fetchedBbm);
+        onBbmItemsSynced?.(fetchedBbm);
+      }
       setLocalBbmOverrides({});
       setLocalNoTransOverrides({});
     } catch (err: any) {

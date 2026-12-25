@@ -6,6 +6,7 @@ import {
   evaluateNonBbmReceiptVerification,
   sanitizeExtractedNonBbmReceiptData,
 } from './nonBbmReceiptVerificationLogic';
+import { triggerKategoriLaporanSyncForItem } from './kategoriLaporanClient';
 
 export interface VerifyNonBbmReceiptClientRequest {
   file?: File | null;
@@ -342,7 +343,6 @@ export function triggerPostSaveNonBbmVerification(
     } finally {
       if (params.syncKategoriLaporan && params.itemId && params.requestId && !kategoriSynced) {
         try {
-          const { triggerKategoriLaporanSyncForItem } = await import('./kategoriLaporanClient');
           triggerKategoriLaporanSyncForItem({
             spreadsheetId: params.spreadsheetId,
             mode: 'LAYER1_FALLBACK',

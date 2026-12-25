@@ -137,6 +137,8 @@ interface DashboardStatsProps {
   onOpenVehicleFuelAnalysis?: () => void;
   onOpenBackupVerification?: (initialTab?: 'BBM' | 'BACKUP') => void;
   onOpenNonBbmVerification?: () => void;
+  syncedBbmItems?: UsageReportItem[] | null;
+  onBbmItemsSynced?: (items: UsageReportItem[]) => void;
   histories?: ItemReviewHistory[];
   activeTab?: 'APPROVAL' | 'SUBMISSION';
   onSelectTab?: (tab: 'APPROVAL' | 'SUBMISSION') => void;
@@ -184,6 +186,8 @@ export const DashboardStats: React.FC<DashboardStatsProps> = ({
   onOpenVehicleFuelAnalysis,
   onOpenBackupVerification,
   onOpenNonBbmVerification,
+  syncedBbmItems = null,
+  onBbmItemsSynced,
   histories = [],
   activeTab,
   onSelectTab,
@@ -2416,6 +2420,8 @@ export const DashboardStats: React.FC<DashboardStatsProps> = ({
             onOpenBbmModal={onOpenBbmModal}
             onOpenBackupVerification={onOpenBackupVerification}
             onOpenNonBbmVerification={onOpenNonBbmVerification}
+            syncedBbmItems={syncedBbmItems}
+            onBbmItemsSynced={onBbmItemsSynced}
             onOpenActivities={onOpenActivities}
             onOpenResponseTimeModal={() => setIsResponseTimeModalOpen(true)}
             onOpenUserUidMonitoringModal={() => setIsUserUidMonitoringModalOpen(true)}

@@ -17,6 +17,7 @@ interface CachedHistoryData {
   byUid: Map<string, any[]>;
   uidToApplicantEmail: Map<string, string>;
   closedUids: Set<string>;
+  cancelledUids: Set<string>;
   timestamp: number;
   spreadsheetId: string;
 }
@@ -25,6 +26,7 @@ interface SerializedHistorySnapshot {
   all: any[];
   uidToApplicantEmail: Array<[string, string]>;
   closedUids: string[];
+  cancelledUids?: string[];
 }
 
 let cache: CachedHistoryData | null = null;
@@ -51,6 +53,9 @@ function hydrateHistoryFromSnapshot(
   const closedUids = new Set<string>(
     Array.isArray(snapshot.closedUids) ? snapshot.closedUids : []
   );
+  const cancelledUids = new Set<string>(
+    Array.isArray(snapshot.cancelledUids) ? snapshot.cancelledUids : []
+  );
   const active: any[] = [];
   const byUid = new Map<string, any[]>();
 
@@ -76,6 +81,7 @@ function hydrateHistoryFromSnapshot(
     byUid,
     uidToApplicantEmail,
     closedUids,
+    cancelledUids,
     timestamp,
     spreadsheetId
   };
@@ -85,7 +91,8 @@ function persistHistorySnapshotToSharedCache(data: CachedHistoryData): void {
   const snapshot: SerializedHistorySnapshot = {
     all: data.all,
     uidToApplicantEmail: Array.from(data.uidToApplicantEmail.entries()),
-    closedUids: Array.from(data.closedUids.values())
+    closedUids: Array.from(data.closedUids.values()),
+    cancelledUids: Array.from(data.cancelledUids.values())
   };
   void setSharedServerCache(
     getHistorySharedCacheKey(data.spreadsheetId),
@@ -160,6 +167,7 @@ export function patchHistoryCacheOnRequestChange(params: {
 
   if (params.action === 'delete_request') {
     cache.closedUids.delete(uidUpper);
+    cache.cancelledUids.delete(uidUpper);
     cache.uidToApplicantEmail.delete(uidUpper);
     const matchesReq = (r: any) =>
       String(r?.requestUid || '').trim().toUpperCase() === uidUpper ||
@@ -190,7 +198,14 @@ export function patchHistoryCacheOnRequestChange(params: {
   }
 
   if (params.status !== undefined) {
-    const isClosed = String(params.status).trim().toUpperCase() === 'CLOSED';
+    const normalizedStatus = String(params.status).trim().toUpperCase();
+    const isClosed = normalizedStatus === 'CLOSED';
+    const isCancelled = normalizedStatus === 'CANCELLED';
+    if (isCancelled) {
+      cache.cancelledUids.add(uidUpper);
+    } else {
+      cache.cancelledUids.delete(uidUpper);
+    }
     if (isClosed) {
       cache.closedUids.add(uidUpper);
       cache.active = cache.active.filter(
@@ -281,7 +296,11 @@ async function getOrRefreshHistoryCache(spreadsheetId: string, force = false): P
         getHistorySharedCacheKey(spreadsheetId)
       );
       if (shared?.data && Array.isArray(shared.data.all)) {
-        const hydrated = hydrateHistoryFromSnapshot(spreadsheetId, shared.data, Date.now());
+        const hydrated = hydrateHistoryFromSnapshot(
+          spreadsheetId,
+          shared.data,
+          typeof shared.updatedAt === 'number' ? shared.updatedAt : Date.now()
+        );
         cache = hydrated;
         return hydrated;
       }
@@ -293,6 +312,41 @@ async function getOrRefreshHistoryCache(spreadsheetId: string, force = false): P
   });
   inFlightHistoryFetches.set(flightKey, fetchPromise);
   return fetchPromise;
+}
+
+export function getFreshCancelledUidsFromRam(
+  spreadsheetId: string,
+  maxAgeMs: number
+): Set<string> | null {
+  if (!spreadsheetId || !cache || cache.spreadsheetId !== spreadsheetId) return null;
+  if (Date.now() - cache.timestamp >= maxAgeMs) return null;
+  return cache.cancelledUids;
+}
+
+export async function getWarmCancelledUids(
+  spreadsheetId: string,
+  maxAgeMs: number
+): Promise<Set<string> | null> {
+  const ramHit = getFreshCancelledUidsFromRam(spreadsheetId, maxAgeMs);
+  if (ramHit) return ramHit;
+  if (!spreadsheetId) return null;
+
+  const shared = await getSharedServerCache<SerializedHistorySnapshot>(
+    getHistorySharedCacheKey(spreadsheetId)
+  );
+  const now = Date.now();
+  if (
+    shared?.data &&
+    Array.isArray(shared.data.all) &&
+    Array.isArray(shared.data.cancelledUids) &&
+    now - shared.updatedAt < maxAgeMs
+  ) {
+    const hydrated = hydrateHistoryFromSnapshot(spreadsheetId, shared.data, shared.updatedAt);
+    cache = hydrated;
+    return hydrated.cancelledUids;
+  }
+
+  return null;
 }
 
 async function fetchFreshHistoryCache(spreadsheetId: string): Promise<CachedHistoryData> {
@@ -327,9 +381,10 @@ async function fetchFreshHistoryCache(spreadsheetId: string): Promise<CachedHist
   const pengajuanRows = valueRanges[0]?.values || [];
   const historyRows = valueRanges[1]?.values || [];
 
-  // 1. Identify active (non-closed) vs closed UIDs and map UID to applicant email
+  // 1. Identify active (non-closed), closed, and cancelled UIDs and map UID to applicant email
   const activeUids = new Set<string>();
   const closedUids = new Set<string>();
+  const cancelledUids = new Set<string>();
   const uidToApplicantEmail = new Map<string, string>();
 
   if (pengajuanRows.length > 1) {
@@ -348,6 +403,9 @@ async function fetchFreshHistoryCache(spreadsheetId: string): Promise<CachedHist
         if (st === 'CLOSED') {
           closedUids.add(uid);
         } else {
+          if (st === 'CANCELLED') {
+            cancelledUids.add(uid);
+          }
           activeUids.add(uid);
         }
         if (applicantEmail) {
@@ -434,6 +492,7 @@ async function fetchFreshHistoryCache(spreadsheetId: string): Promise<CachedHist
     byUid,
     uidToApplicantEmail,
     closedUids,
+    cancelledUids,
     timestamp: Date.now(),
     spreadsheetId
   };
@@ -585,6 +644,9 @@ historyRouter.post('/patch', requireFirebaseAuth, async (req, res) => {
         status: typeof body.request?.status === 'string' ? body.request.status : undefined,
         userEmail: resolvedEmail
       });
+      if (!patched) {
+        void deleteSharedServerCache(getHistorySharedCacheKey(spreadsheetId));
+      }
       return res.json({ success: true, patched });
     }
 
@@ -608,6 +670,9 @@ historyRouter.post('/patch', requireFirebaseAuth, async (req, res) => {
         action: 'delete_request',
         requestId
       });
+      if (!patched) {
+        void deleteSharedServerCache(getHistorySharedCacheKey(spreadsheetId));
+      }
       return res.json({ success: true, patched });
     }
 
@@ -629,6 +694,9 @@ historyRouter.post('/patch', requireFirebaseAuth, async (req, res) => {
         }
       }
       const patched = patchHistoryCacheAppendHistories({ spreadsheetId, records });
+      if (!patched) {
+        void deleteSharedServerCache(getHistorySharedCacheKey(spreadsheetId));
+      }
       return res.json({ success: true, patched });
     }
 

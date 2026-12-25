@@ -764,6 +764,7 @@ export default function App() {
   const [isVehicleFuelAnalysisModalOpen, setIsVehicleFuelAnalysisModalOpen] = useState(false);
   const [isBackupVerificationModalOpen, setIsBackupVerificationModalOpen] = useState(false);
   const [backupVerificationInitialTab, setBackupVerificationInitialTab] = useState<'BBM' | 'BACKUP'>('BBM');
+  const [adminSyncedBbmItems, setAdminSyncedBbmItems] = useState<UsageReportItem[] | null>(null);
   const [isNonBbmVerificationModalOpen, setIsNonBbmVerificationModalOpen] = useState(false);
   const handleCloseVehicleFuelAnalysis = useCallback(() => {
     setIsVehicleFuelAnalysisModalOpen(false);
@@ -1666,6 +1667,7 @@ export default function App() {
       const sortedReqs = synchronizedReqs.sort((a, b) => b.id.localeCompare(a.id));
       setRequests(sortedReqs); // Newest first
       setUsageItems(allItems);
+      setAdminSyncedBbmItems(null);
       setProfiles(mergedProfs);
       setItemReviewHistories(allHistories.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime()));
       safeSetJson('op_app_cached_requests', sortedReqs, 100);
@@ -2473,6 +2475,7 @@ export default function App() {
     setDriveFolderId(null);
     setRequests([]);
     setUsageItems([]);
+    setAdminSyncedBbmItems(null);
     setProfiles([]);
     setUserProfile(null);
     setActiveView('dashboard');
@@ -4879,9 +4882,20 @@ export default function App() {
   const handleRefreshBackupActivities = async () => {
     const currentToken = token || 'mock_demo_token';
     const currentSheetId = spreadsheetId || 'mock_sheet_id';
-    const allActs = await fetchUserActivities(currentToken, currentSheetId);
-    setActivities(allActs);
-    safeSetJson('op_app_cached_activities', allActs, 30);
+    try {
+      await syncAllData(currentToken, currentSheetId, {
+        invalidateServerCache: false,
+        forceHistoryRefresh: false,
+        includeSite: false,
+        includeActivity: true,
+        includeResetDeviceLog: false
+      });
+    } catch (err) {
+      console.warn('[handleRefreshBackupActivities] syncAllData fallback to fetchUserActivities:', err);
+      const allActs = await fetchUserActivities(currentToken, currentSheetId);
+      setActivities(allActs);
+      safeSetJson('op_app_cached_activities', allActs, 30);
+    }
   };
 
   // Administrator-only BBM Verification handler (updates BBMVerified & NoTransaksiBBM columns in Laporan sheet)
@@ -4905,6 +4919,7 @@ export default function App() {
       bbmVerified: nextBbmVerified,
       ...(resolvedNoTransaksi ? { noTransaksiBBM: resolvedNoTransaksi } : {})
     };
+    const targetIdUpper = updatedItem.id.trim().toUpperCase();
 
     try {
       if (!alreadyPersistedOnServer) {
@@ -4912,7 +4927,7 @@ export default function App() {
       }
       setUsageItems(prev => {
         const next = prev.map(u =>
-          u.id.toUpperCase() === updatedItem.id.toUpperCase()
+          u.id.trim().toUpperCase() === targetIdUpper
             ? {
                 ...u,
                 bbmVerified: nextBbmVerified,
@@ -4920,8 +4935,24 @@ export default function App() {
               }
             : u
         );
-        safeSetJson('op_app_cached_usage_items', next, 40);
+        safeSetJson('op_app_cached_usage_items', next, 150);
         return next;
+      });
+      setAdminSyncedBbmItems(prev => {
+        if (!prev) return prev;
+        let found = false;
+        const next = prev.map(u => {
+          if (u.id.trim().toUpperCase() === targetIdUpper) {
+            found = true;
+            return {
+              ...u,
+              bbmVerified: nextBbmVerified,
+              ...(resolvedNoTransaksi ? { noTransaksiBBM: resolvedNoTransaksi } : {})
+            };
+          }
+          return u;
+        });
+        return found ? next : [...next, updatedItem];
       });
       updateCachedBbmUsageItemInPlace(updatedItem.id, {
         bbmVerified: nextBbmVerified,
@@ -4976,6 +5007,31 @@ export default function App() {
         );
         safeSetJson('op_app_cached_usage_items', next, 150);
         return next;
+      });
+      setAdminSyncedBbmItems(prev => {
+        if (!prev) return prev;
+        let found = false;
+        const next = prev.map(u => {
+          if (u.id.trim().toUpperCase() === targetIdUpper) {
+            found = true;
+            return {
+              ...u,
+              bbmVerified: nextBbmVerified,
+              ...(resolvedNoTransaksi ? { noTransaksiBBM: resolvedNoTransaksi } : {}),
+            };
+          }
+          return u;
+        });
+        return found
+          ? next
+          : [
+              ...next,
+              {
+                ...item,
+                bbmVerified: nextBbmVerified,
+                ...(resolvedNoTransaksi ? { noTransaksiBBM: resolvedNoTransaksi } : {}),
+              }
+            ];
       });
       updateCachedBbmUsageItemInPlace(item.id, {
         bbmVerified: nextBbmVerified,
@@ -6638,6 +6694,8 @@ export default function App() {
                         ? () => setIsNonBbmVerificationModalOpen(true)
                         : undefined
                     }
+                    syncedBbmItems={activeRole === Role.ADMINISTRATOR ? adminSyncedBbmItems : null}
+                    onBbmItemsSynced={activeRole === Role.ADMINISTRATOR ? setAdminSyncedBbmItems : undefined}
                     histories={itemReviewHistories}
                     activeTab={dashboardTab}
                     onSelectTab={handleSelectDashboardTab}
@@ -8298,6 +8356,8 @@ export default function App() {
             profiles={profiles}
             requests={requests}
             usageItems={usageItems}
+            syncedBbmItems={adminSyncedBbmItems}
+            onBbmItemsSynced={setAdminSyncedBbmItems}
             spreadsheetId={spreadsheetId}
             googleToken={token || ''}
             onVerifyActivity={handleVerifyBackupActivity}

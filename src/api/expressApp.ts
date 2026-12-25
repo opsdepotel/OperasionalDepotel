@@ -10,7 +10,11 @@ import path from 'path';
 import { createLightDriveClient } from '../lib/googleRestClient.js';
 import { googleAuthRouter } from './googleRoutes.js';
 import { pushRouter } from './pushRoutes.js';
-import { historyRouter } from './historyRoutes.js';
+import {
+  historyRouter,
+  getFreshCancelledUidsFromRam,
+  getWarmCancelledUids,
+} from './historyRoutes.js';
 import {
   usageRouter,
   invalidateUsageCache,
@@ -20,10 +24,11 @@ import {
   setLaporanRowNumberInCache,
   clearLaporanRowNumberCache,
   getCachedLaporanRowNumber,
-  getCachedLaporanHeaderIndices,
+  resolveCachedLaporanHeaderIndices,
   setCachedLaporanHeaderIndices,
   getUsageCacheMutationVersion,
   getFreshUsageCacheItems,
+  getWarmUsageCacheForDuplicateCheck,
 } from './usageRoutes.js';
 import type { UsageReportItem } from '../types.js';
 import { activityRouter } from './activityRoutes.js';
@@ -1488,17 +1493,20 @@ async function loadDuplicateCheckSnapshot(
     const freshUsage = getFreshUsageCacheItems(targetSpreadsheetId, DUPLICATE_CHECK_CACHE_TTL_MS);
     if (freshUsage) {
       const rebuiltRows = buildCompactLaporanRowsFromUsageItems(freshUsage.items);
+      const ramCancelled =
+        getFreshCancelledUidsFromRam(targetSpreadsheetId, 3 * 60 * 1000) ||
+        duplicateCheckMemoryCache.cancelledUids;
       duplicateCheckMemoryCache = {
         spreadsheetId: targetSpreadsheetId,
         timestamp: now,
         mutationVersion: freshUsage.mutationVersion,
         laporanRows: rebuiltRows,
-        cancelledUids: duplicateCheckMemoryCache.cancelledUids,
+        cancelledUids: ramCancelled,
         rowIndicesReliable: false,
       };
       return {
         laporanRows: rebuiltRows,
-        cancelledUids: duplicateCheckMemoryCache.cancelledUids,
+        cancelledUids: ramCancelled,
       };
     }
   }
@@ -1510,28 +1518,36 @@ async function loadDuplicateCheckSnapshot(
 
   const fetchPromise = (async () => {
     try {
-      const activeToken = await resolveActiveSheetsToken(googleAccessToken);
-      if (!activeToken) return null;
-
-      const freshUsage = getFreshUsageCacheItems(targetSpreadsheetId, DUPLICATE_CHECK_CACHE_TTL_MS);
+      const freshUsage = await getWarmUsageCacheForDuplicateCheck(
+        targetSpreadsheetId,
+        DUPLICATE_CHECK_CACHE_TTL_MS
+      );
       let laporanRows: any[][] = [];
       let pengajuanRows: any[][] = [];
       let rowIndicesReliable = false;
+      let cancelledUids: Set<string> | null = null;
 
       if (freshUsage) {
-        // Reuse fresh Laporan data from usageRoutes and fetch ONLY Pengajuan!A:I
+        // Reuse fresh Laporan data from RAM/Firestore and check warm history cancelledUids before hitting Sheets
         laporanRows = buildCompactLaporanRowsFromUsageItems(freshUsage.items);
-        const pengajuanRes = await fetch(
-          `https://sheets.googleapis.com/v4/spreadsheets/${targetSpreadsheetId}/values/${encodeURIComponent('Pengajuan!A:I')}`,
-          {
-            headers: { Authorization: `Bearer ${activeToken}` },
-            signal: AbortSignal.timeout(6000),
-          }
-        );
-        if (!pengajuanRes.ok) return null;
-        const pJson = await pengajuanRes.json();
-        pengajuanRows = Array.isArray(pJson?.values) ? pJson.values : [];
+        cancelledUids = await getWarmCancelledUids(targetSpreadsheetId, 3 * 60 * 1000);
+        if (!cancelledUids) {
+          const activeToken = await resolveActiveSheetsToken(googleAccessToken);
+          if (!activeToken) return null;
+          const pengajuanRes = await fetch(
+            `https://sheets.googleapis.com/v4/spreadsheets/${targetSpreadsheetId}/values/${encodeURIComponent('Pengajuan!A:I')}`,
+            {
+              headers: { Authorization: `Bearer ${activeToken}` },
+              signal: AbortSignal.timeout(6000),
+            }
+          );
+          if (!pengajuanRes.ok) return null;
+          const pJson = await pengajuanRes.json();
+          pengajuanRows = Array.isArray(pJson?.values) ? pJson.values : [];
+        }
       } else {
+        const activeToken = await resolveActiveSheetsToken(googleAccessToken);
+        if (!activeToken) return null;
         const batchRes = await fetch(
           `https://sheets.googleapis.com/v4/spreadsheets/${targetSpreadsheetId}/values:batchGet?ranges=Laporan&ranges=Pengajuan!A:I`,
           {
@@ -1548,22 +1564,24 @@ async function loadDuplicateCheckSnapshot(
         rowIndicesReliable = true;
       }
 
-      const cancelledUids = new Set<string>();
-      if (pengajuanRows.length > 1) {
-        const pHeaders = (pengajuanRows[0] || []).map((h: any) =>
-          String(h || '').trim().toLowerCase().replace(/[^a-z0-9]/g, '')
-        );
-        let pUidIdx = pHeaders.findIndex((h: string) => h === 'uid' || h === 'requestid');
-        if (pUidIdx === -1) pUidIdx = 0;
-        let pStatusIdx = pHeaders.findIndex((h: string) => h === 'status');
-        if (pStatusIdx === -1) pStatusIdx = 7;
+      if (!cancelledUids) {
+        cancelledUids = new Set<string>();
+        if (pengajuanRows.length > 1) {
+          const pHeaders = (pengajuanRows[0] || []).map((h: any) =>
+            String(h || '').trim().toLowerCase().replace(/[^a-z0-9]/g, '')
+          );
+          let pUidIdx = pHeaders.findIndex((h: string) => h === 'uid' || h === 'requestid');
+          if (pUidIdx === -1) pUidIdx = 0;
+          let pStatusIdx = pHeaders.findIndex((h: string) => h === 'status');
+          if (pStatusIdx === -1) pStatusIdx = 7;
 
-        for (let i = 1; i < pengajuanRows.length; i++) {
-          const pRow = pengajuanRows[i] || [];
-          const pUid = String(pRow[pUidIdx] || '').trim().toUpperCase();
-          const pStatus = String(pRow[pStatusIdx] || '').trim().toUpperCase();
-          if (pUid && pStatus === 'CANCELLED') {
-            cancelledUids.add(pUid);
+          for (let i = 1; i < pengajuanRows.length; i++) {
+            const pRow = pengajuanRows[i] || [];
+            const pUid = String(pRow[pUidIdx] || '').trim().toUpperCase();
+            const pStatus = String(pRow[pStatusIdx] || '').trim().toUpperCase();
+            if (pUid && pStatus === 'CANCELLED') {
+              cancelledUids.add(pUid);
+            }
           }
         }
       }
@@ -1912,8 +1930,8 @@ async function updateLaporanBbmVerifiedOnServer(params: {
     let bbmColIdx = -1;
     let noTransColIdx = -1;
 
-    // 1. Check 30-min shared header indices cache first (RAM + /tmp across cold starts)
-    const sharedHdr = getCachedLaporanHeaderIndices(targetSpreadsheetId);
+    // 1. Check shared header indices cache first (RAM -> /tmp -> Firestore across cold starts)
+    const sharedHdr = await resolveCachedLaporanHeaderIndices(targetSpreadsheetId);
     if (sharedHdr) {
       bbmColIdx = sharedHdr.bbmColIdx;
       noTransColIdx = sharedHdr.noTransColIdx;
@@ -2216,6 +2234,7 @@ async function updateLaporanBbmVerifiedOnServer(params: {
     if (updateRes.ok) {
       // Update server memory caches in-place so we don't force a full Laporan sheet re-fetch on next read
       updateUsageCacheItemInPlace(cleanItemId, {
+        spreadsheetId: targetSpreadsheetId,
         bbmVerified: cleanBbmVerified,
         ...(shouldClearNoTransaksi
           ? { clearNoTransaksi: true }
@@ -2788,7 +2807,14 @@ async function updateLaporanNonBbmVerifiedOnServer(params: {
   });
 
   if (persisted) {
+    const resolvedSpreadsheetId =
+      (typeof params.spreadsheetId === 'string' &&
+      params.spreadsheetId.trim() &&
+      params.spreadsheetId !== 'mock_sheet_id'
+        ? params.spreadsheetId.trim()
+        : '') || readServerConfig().spreadsheetId;
     updateUsageCacheItemInPlace(cleanItemId, {
+      spreadsheetId: resolvedSpreadsheetId,
       bbmVerified: cleanVerified,
       nonBbmVerified: cleanVerified,
       nonBbmDetail: cleanDetail || undefined,

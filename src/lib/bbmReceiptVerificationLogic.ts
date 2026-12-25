@@ -1208,3 +1208,116 @@ export function evaluateBbmReceiptVerification(
     needsEscalation,
   };
 }
+
+export interface BbmVerifiableItemLike {
+  id: string;
+  requestId: string;
+  isBBM?: boolean;
+  bbmVerified?: string;
+  noTransaksiBBM?: string;
+}
+
+export interface BbmParentRequestLike {
+  id: string;
+  status: string;
+}
+
+export function hasBbmNoTransaksi(item: Pick<BbmVerifiableItemLike, 'noTransaksiBBM'>): boolean {
+  return Boolean(String(item.noTransaksiBBM || '').trim());
+}
+
+export function isBbmItemVerified(
+  item: Pick<BbmVerifiableItemLike, 'bbmVerified' | 'noTransaksiBBM'>
+): boolean {
+  return (
+    String(item.bbmVerified || '').trim().toLowerCase() === 'verified' &&
+    hasBbmNoTransaksi(item)
+  );
+}
+
+export function isBbmItemUnverified(
+  item: Pick<BbmVerifiableItemLike, 'bbmVerified' | 'noTransaksiBBM'>
+): boolean {
+  return String(item.bbmVerified || '').trim() === '';
+}
+
+export function isBbmItemFailedVerification(
+  item: Pick<BbmVerifiableItemLike, 'bbmVerified' | 'noTransaksiBBM'>
+): boolean {
+  const val = String(item.bbmVerified || '').trim();
+  if (!val) return false;
+  if (val.toLowerCase() !== 'verified') return true;
+  return !hasBbmNoTransaksi(item);
+}
+
+export function getBbmFailureDisplayStatus(
+  item: Pick<BbmVerifiableItemLike, 'bbmVerified' | 'noTransaksiBBM'>
+): string {
+  const val = String(item.bbmVerified || '').trim();
+  if (!val) return '';
+  if (val.toLowerCase() === 'verified' && !hasBbmNoTransaksi(item)) {
+    return 'No. Transaksi tidak terbaca';
+  }
+  return val;
+}
+
+/**
+ * Single source of truth for resolving active (non-CLOSED, non-CANCELLED) BBM usage items.
+ * Deduplicates by uppercase ItemUID (latest row wins, matching /api/laporan) and uses the fresh
+ * server BBM snapshot as authoritative when available so stale client caches never cause count drift.
+ */
+export function resolveActiveBbmUsageItems<T extends BbmVerifiableItemLike>(params: {
+  usageItems: T[];
+  serverBbmItems?: T[] | null;
+  requests: BbmParentRequestLike[];
+  localBbmOverrides?: Record<string, string>;
+  localNoTransOverrides?: Record<string, string>;
+}): T[] {
+  const {
+    usageItems,
+    serverBbmItems,
+    requests,
+    localBbmOverrides,
+    localNoTransOverrides,
+  } = params;
+
+  const activeNonClosedReqIds = new Set<string>();
+  for (const r of requests) {
+    if (!r?.id) continue;
+    const st = String(r.status || '').trim().toUpperCase();
+    if (st !== 'CLOSED' && st !== 'CANCELLED') {
+      activeNonClosedReqIds.add(r.id.trim().toUpperCase());
+    }
+  }
+
+  const byId = new Map<string, T>();
+  const sourceItems = Array.isArray(serverBbmItems) ? serverBbmItems : usageItems;
+
+  for (const item of sourceItems) {
+    if (item?.isBBM === true && item.id && item.id.trim()) {
+      byId.set(item.id.trim().toUpperCase(), item);
+    }
+  }
+
+  const result: T[] = [];
+  for (const [key, item] of byId.entries()) {
+    const reqKey = String(item.requestId || '').trim().toUpperCase();
+    if (!reqKey || !activeNonClosedReqIds.has(reqKey)) {
+      continue;
+    }
+    const overrideVal = localBbmOverrides ? localBbmOverrides[key] : undefined;
+    const overrideNoTrans = localNoTransOverrides ? localNoTransOverrides[key] : undefined;
+    if (overrideVal !== undefined || overrideNoTrans !== undefined) {
+      result.push({
+        ...item,
+        ...(overrideVal !== undefined ? { bbmVerified: overrideVal } : {}),
+        ...(overrideNoTrans !== undefined ? { noTransaksiBBM: overrideNoTrans } : {}),
+      });
+    } else {
+      result.push(item);
+    }
+  }
+
+  return result;
+}
+

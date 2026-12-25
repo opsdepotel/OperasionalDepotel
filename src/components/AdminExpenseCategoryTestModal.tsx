@@ -4,6 +4,7 @@
  */
 
 import React, { useMemo, useState, useEffect } from 'react';
+import { createPortal } from 'react-dom';
 import { BudgetRequest, UsageReportItem } from '../types';
 import {
   STANDARD_EXPENSE_CATEGORIES,
@@ -264,9 +265,9 @@ export const AdminExpenseCategoryTestModal: React.FC<AdminExpenseCategoryTestMod
     ...summary.categoryRows.map(r => r.singleCount + r.mixedCount)
   );
 
-  return (
-    <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-2 sm:p-4 overflow-y-auto">
-      <div className="bg-white rounded-3xl w-full max-w-5xl shadow-2xl border border-slate-200 overflow-hidden flex flex-col max-h-[94vh] my-auto">
+  const modalContent = (
+    <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-3 sm:p-5 w-full h-full overflow-y-auto">
+      <div className="bg-white rounded-3xl w-full max-w-7xl shadow-2xl border border-slate-200 overflow-hidden flex flex-col max-h-[94vh] my-auto">
         {/* Header */}
         <div className="bg-gradient-to-r from-slate-900 via-teal-900 to-emerald-900 text-white p-4 sm:p-5 flex items-start sm:items-center justify-between gap-3 shrink-0">
           <div className="flex items-start sm:items-center gap-3 min-w-0">
@@ -966,4 +967,9 @@ export const AdminExpenseCategoryTestModal: React.FC<AdminExpenseCategoryTestMod
       </div>
     </div>
   );
+
+  if (typeof document !== 'undefined') {
+    return createPortal(modalContent, document.body);
+  }
+  return modalContent;
 };

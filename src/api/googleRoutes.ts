@@ -33,6 +33,102 @@ import {
 
 export const googleAuthRouter = express.Router();
 
+const SERVER_BATCH_UPDATE_MAX_RANGES = 40;
+const SERVER_BATCH_UPDATE_MAX_BYTES = 350 * 1024;
+const SERVER_BATCH_UPDATE_MAX_ROWS_PER_SLICE = 1200;
+const SERVER_TRANSIENT_STATUS_CODES = new Set([429, 500, 502, 503, 504]);
+
+async function executeChunkedServerValuesBatchUpdate(
+  sheets: ReturnType<typeof createLightSheetsClient>,
+  spreadsheetId: string,
+  data: Array<{ range: string; values: any[][] }>,
+  valueInputOption: 'RAW' | 'USER_ENTERED' = 'USER_ENTERED'
+): Promise<void> {
+  if (!Array.isArray(data) || data.length === 0) return;
+
+  // 1. Expand oversized single-tab !A1 full-matrix entries into bounded row slices
+  const normalizedEntries: Array<{ range: string; values: any[][] }> = [];
+  for (const entry of data) {
+    const rows = Array.isArray(entry.values) ? entry.values : [];
+    const a1Match = String(entry.range || '').match(/^(.+)!A1$/i);
+    if (a1Match && rows.length > 0) {
+      const tabPrefix = a1Match[1];
+      let startIdx = 0;
+      while (startIdx < rows.length) {
+        let endIdx = startIdx;
+        let sliceBytes = 64 + tabPrefix.length;
+        while (
+          endIdx < rows.length &&
+          endIdx - startIdx < SERVER_BATCH_UPDATE_MAX_ROWS_PER_SLICE
+        ) {
+          const rowBytes = JSON.stringify(rows[endIdx]).length + 2;
+          if (endIdx > startIdx && sliceBytes + rowBytes > SERVER_BATCH_UPDATE_MAX_BYTES) {
+            break;
+          }
+          sliceBytes += rowBytes;
+          endIdx++;
+        }
+        normalizedEntries.push({
+          range: `${tabPrefix}!A${startIdx + 1}`,
+          values: rows.slice(startIdx, endIdx)
+        });
+        startIdx = endIdx;
+      }
+    } else {
+      normalizedEntries.push(entry);
+    }
+  }
+
+  // 2. Group normalized entries into bounded HTTP batchUpdate chunks
+  const chunks: Array<Array<{ range: string; values: any[][] }>> = [];
+  let currentChunk: Array<{ range: string; values: any[][] }> = [];
+  let currentBytes = 64;
+
+  for (const item of normalizedEntries) {
+    const itemBytes = JSON.stringify(item).length + 2;
+    if (
+      currentChunk.length > 0 &&
+      (currentChunk.length >= SERVER_BATCH_UPDATE_MAX_RANGES ||
+        currentBytes + itemBytes > SERVER_BATCH_UPDATE_MAX_BYTES)
+    ) {
+      chunks.push(currentChunk);
+      currentChunk = [];
+      currentBytes = 64;
+    }
+    currentChunk.push(item);
+    currentBytes += itemBytes;
+  }
+  if (currentChunk.length > 0) {
+    chunks.push(currentChunk);
+  }
+
+  // 3. Execute sequentially with short transient retry on 429/5xx
+  for (const chunk of chunks) {
+    let attempt = 0;
+    while (true) {
+      try {
+        await sheets.spreadsheets.values.batchUpdate({
+          spreadsheetId,
+          requestBody: {
+            valueInputOption,
+            data: chunk
+          }
+        });
+        break;
+      } catch (err: any) {
+        const status = Number(err?.status || err?.code || err?.response?.status || 0);
+        if (SERVER_TRANSIENT_STATUS_CODES.has(status) && attempt < 2) {
+          const delayMs = attempt === 0 ? 600 : 1400;
+          attempt++;
+          await new Promise((resolve) => setTimeout(resolve, delayMs));
+          continue;
+        }
+        throw err;
+      }
+    }
+  }
+}
+
 /**
  * Returns overall Google Auth status on the server and live verified Google account details.
  */
@@ -1389,13 +1485,12 @@ async function runMirrorDriveBackup(params: {
       });
 
       if (batchWriteData.length > 0) {
-        await sheets.spreadsheets.values.batchUpdate({
-          spreadsheetId: targetMirrorId,
-          requestBody: {
-            valueInputOption: 'RAW',
-            data: batchWriteData
-          }
-        });
+        await executeChunkedServerValuesBatchUpdate(
+          sheets,
+          targetMirrorId,
+          batchWriteData,
+          'RAW'
+        );
       }
     }
 
@@ -2232,15 +2327,14 @@ googleAuthRouter.post('/photo-migration', async (req, res) => {
         movedResults.push({ oldFileId, newFileId, moved });
       }
 
-      // Execute atomic batch update on Google Sheets (Master)
+      // Execute chunked batch update on Google Sheets (Master)
       if (sheetUpdateRequests.length > 0) {
-        await sheets.spreadsheets.values.batchUpdate({
+        await executeChunkedServerValuesBatchUpdate(
+          sheets,
           spreadsheetId,
-          requestBody: {
-            valueInputOption: 'USER_ENTERED',
-            data: sheetUpdateRequests
-          }
-        });
+          sheetUpdateRequests,
+          'USER_ENTERED'
+        );
       }
 
       // Also sync matching link updates to the Google Sheet Cadangan mirror (same sheet as Backup Data Cadangan)
@@ -2293,13 +2387,12 @@ googleAuthRouter.post('/photo-migration', async (req, res) => {
           }
 
           if (backupUpdateRequests.length > 0) {
-            await sheets.spreadsheets.values.batchUpdate({
-              spreadsheetId: backupSpreadsheet.id,
-              requestBody: {
-                valueInputOption: 'USER_ENTERED',
-                data: backupUpdateRequests
-              }
-            });
+            await executeChunkedServerValuesBatchUpdate(
+              sheets,
+              backupSpreadsheet.id,
+              backupUpdateRequests,
+              'USER_ENTERED'
+            );
             backupUpdatedCells = backupUpdateRequests.length;
           }
         } catch (backupSyncErr: any) {

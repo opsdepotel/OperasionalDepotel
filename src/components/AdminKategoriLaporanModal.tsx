@@ -4,6 +4,7 @@
  */
 
 import React, { useEffect, useMemo, useState, useCallback } from 'react';
+import { createPortal } from 'react-dom';
 import { KategoriLaporanRow, UsageReportItem } from '../types';
 import {
   STANDARD_EXPENSE_CATEGORIES,
@@ -262,9 +263,9 @@ export const AdminKategoriLaporanModal: React.FC<AdminKategoriLaporanModalProps>
 
   if (!isOpen) return null;
 
-  return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 backdrop-blur-xs p-2 sm:p-4">
-      <div className="bg-white w-full max-w-6xl max-h-[92vh] rounded-2xl shadow-2xl border border-slate-200 flex flex-col overflow-hidden">
+  const modalContent = (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 backdrop-blur-xs p-3 sm:p-5 w-full h-full overflow-y-auto">
+      <div className="bg-white w-full max-w-7xl max-h-[94vh] rounded-2xl shadow-2xl border border-slate-200 flex flex-col overflow-hidden my-auto">
         {/* Header */}
         <div className="px-5 py-4 border-b border-slate-200 bg-gradient-to-r from-indigo-900 via-slate-900 to-slate-800 text-white flex items-center justify-between gap-3 shrink-0">
           <div className="flex items-center gap-3 min-w-0">
@@ -624,4 +625,9 @@ export const AdminKategoriLaporanModal: React.FC<AdminKategoriLaporanModalProps>
       />
     </div>
   );
+
+  if (typeof document !== 'undefined') {
+    return createPortal(modalContent, document.body);
+  }
+  return modalContent;
 };

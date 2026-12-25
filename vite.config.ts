@@ -144,6 +144,9 @@ function lucideDirectImportPlugin(): Plugin {
       if (!changed) return null;
       return { code: transformed, map: null };
     },
+    buildEnd() {
+      iconMap = null;
+    },
   };
 }
 
@@ -178,7 +181,9 @@ export default defineConfig(({ command, mode }) => {
     build: {
       reportCompressedSize: false,
       sourcemap: false,
+      chunkSizeWarningLimit: 1200,
       rollupOptions: {
+        maxParallelFileOps: 4,
         output: {
           manualChunks(id) {
             if (id.includes('node_modules/lucide-react/')) {

@@ -811,6 +811,7 @@ export async function updateGlobalConfig(
 // due to tab naming differences (e.g. "Site" vs "SiteID" vs "Site ID") or grid-column limits (!A1:Z).
 const SHEET_TITLES_CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
 const sheetTitlesMemoryCache = new Map<string, { titles: string[]; timestamp: number }>();
+const inFlightSheetTitleRequests = new Map<string, Promise<string[] | null>>();
 
 function getCachedSpreadsheetSheetTitles(spreadsheetId: string): string[] | null {
   const now = Date.now();
@@ -870,32 +871,49 @@ async function resolveSpreadsheetSheetTitles(
     if (cached) return cached;
   }
 
-  const metaRes = await fetch(
-    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}?fields=sheets.properties.title`,
-    {
-      headers: { Authorization: `Bearer ${token}` }
+  const flightKey = `${spreadsheetId}:${forceRefresh ? 'force' : 'normal'}`;
+  const existingFlight = inFlightSheetTitleRequests.get(flightKey) || (!forceRefresh ? inFlightSheetTitleRequests.get(`${spreadsheetId}:force`) : undefined);
+  if (existingFlight) {
+    return existingFlight;
+  }
+
+  const requestPromise = (async (): Promise<string[] | null> => {
+    const metaRes = await fetch(
+      `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}?fields=sheets.properties.title`,
+      {
+        headers: { Authorization: `Bearer ${token}` }
+      }
+    );
+    if (metaRes.status === 401) {
+      throw new Error('[HTTP 401] Request had invalid authentication credentials.');
     }
-  );
-  if (metaRes.status === 401) {
-    throw new Error('[HTTP 401] Request had invalid authentication credentials.');
-  }
-  if (metaRes.status === 429) {
-    throw new Error('[HTTP 429] Batas antrean permintaan Google Sheets sementara tercapai. Silakan tunggu beberapa detik lalu coba sinkron ulang.');
-  }
-  if (!metaRes.ok) {
+    if (metaRes.status === 429) {
+      throw new Error('[HTTP 429] Batas antrean permintaan Google Sheets sementara tercapai. Silakan tunggu beberapa detik lalu coba sinkron ulang.');
+    }
+    if (!metaRes.ok) {
+      return null;
+    }
+
+    const meta = await metaRes.json().catch(() => null);
+    const titles: string[] = Array.isArray(meta?.sheets)
+      ? meta.sheets.map((s: any) => String(s?.properties?.title || '').trim()).filter(Boolean)
+      : [];
+
+    if (titles.length > 0) {
+      cacheSpreadsheetSheetTitles(spreadsheetId, titles);
+      return titles;
+    }
     return null;
-  }
+  })();
 
-  const meta = await metaRes.json().catch(() => null);
-  const titles: string[] = Array.isArray(meta?.sheets)
-    ? meta.sheets.map((s: any) => String(s?.properties?.title || '').trim()).filter(Boolean)
-    : [];
-
-  if (titles.length > 0) {
-    cacheSpreadsheetSheetTitles(spreadsheetId, titles);
-    return titles;
+  inFlightSheetTitleRequests.set(flightKey, requestPromise);
+  try {
+    return await requestPromise;
+  } finally {
+    if (inFlightSheetTitleRequests.get(flightKey) === requestPromise) {
+      inFlightSheetTitleRequests.delete(flightKey);
+    }
   }
-  return null;
 }
 
 function formatA1SheetRange(sheetTitle: string): string {
@@ -1217,6 +1235,102 @@ async function appendSheetRowsSafe(
 }
 
 const SHEETS_VERIFIED_LOCAL_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
+const BATCH_UPDATE_MAX_RANGES_PER_CALL = 35;
+const BATCH_UPDATE_MAX_BYTES_PER_CALL = 160 * 1024;
+const TRANSIENT_SHEETS_STATUS_CODES = new Set([429, 500, 502, 503, 504]);
+
+async function executeChunkedValuesBatchUpdate(
+  token: string,
+  spreadsheetId: string,
+  data: Array<{ range: string; values: any[][] }>,
+  valueInputOption: 'USER_ENTERED' | 'RAW' = 'USER_ENTERED',
+  expandGridHint?: { sheetTitle: string; minColumns: number }
+): Promise<{ ok: boolean; status: number; response?: Response }> {
+  if (!Array.isArray(data) || data.length === 0) {
+    return { ok: true, status: 200 };
+  }
+
+  const chunks: Array<Array<{ range: string; values: any[][] }>> = [];
+  let currentChunk: Array<{ range: string; values: any[][] }> = [];
+  let currentBytes = 64;
+
+  for (const item of data) {
+    const itemBytes = JSON.stringify(item).length + 2;
+    if (
+      currentChunk.length > 0 &&
+      (currentChunk.length >= BATCH_UPDATE_MAX_RANGES_PER_CALL ||
+        currentBytes + itemBytes > BATCH_UPDATE_MAX_BYTES_PER_CALL)
+    ) {
+      chunks.push(currentChunk);
+      currentChunk = [];
+      currentBytes = 64;
+    }
+    currentChunk.push(item);
+    currentBytes += itemBytes;
+  }
+  if (currentChunk.length > 0) {
+    chunks.push(currentChunk);
+  }
+
+  let gridExpandedAlready = false;
+  let lastResponse: Response | undefined;
+
+  for (const chunk of chunks) {
+    const sendOnce = () =>
+      fetch(
+        `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values:batchUpdate`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify({
+            valueInputOption,
+            data: chunk
+          }),
+          ...(typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+            ? { signal: AbortSignal.timeout(25000) }
+            : {})
+        }
+      );
+
+    let res = await sendOnce();
+
+    if (
+      res.status === 400 &&
+      !gridExpandedAlready &&
+      expandGridHint &&
+      expandGridHint.minColumns > 0
+    ) {
+      const expanded = await expandSheetGridColumnsIfNeeded(
+        token,
+        spreadsheetId,
+        expandGridHint.sheetTitle,
+        expandGridHint.minColumns
+      );
+      if (expanded) {
+        gridExpandedAlready = true;
+        res = await sendOnce();
+      }
+    }
+
+    let retryAttempt = 0;
+    while (TRANSIENT_SHEETS_STATUS_CODES.has(res.status) && retryAttempt < 2) {
+      const delayMs = retryAttempt === 0 ? 500 : 1200;
+      retryAttempt++;
+      await new Promise(resolve => setTimeout(resolve, delayMs));
+      res = await sendOnce();
+    }
+
+    lastResponse = res;
+    if (!res.ok) {
+      return { ok: false, status: res.status, response: res };
+    }
+  }
+
+  return { ok: true, status: lastResponse?.status || 200, response: lastResponse };
+}
 
 // Helper to ensure sheets exist and set headers/seeds
 export async function ensureSheetsAndHeaders(token: string, sheetId: string): Promise<void> {
@@ -1238,30 +1352,21 @@ export async function ensureSheetsAndHeaders(token: string, sheetId: string): Pr
     }
   } catch {}
 
-  const res = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${sheetId}?fields=sheets.properties.title`, {
-    headers: { Authorization: `Bearer ${token}` }
-  });
-  if (res.status === 401) {
-    throw new Error('[HTTP 401] Request had invalid authentication credentials.');
-  }
-  if (!res.ok) {
-    let errorDetails = '';
-    try {
-      const errJson = await res.json();
-      errorDetails = errJson.error?.message || JSON.stringify(errJson);
-    } catch {
-      try {
-        errorDetails = await res.text();
-      } catch {}
-    }
-    throw new Error(`Gagal memuat Google Sheet database: [HTTP ${res.status}] ${res.statusText || ''} - ${errorDetails}`);
-  }
-  const meta = await res.json();
-  const sheetTitles = meta.sheets ? meta.sheets.map((s: any) => s.properties.title) : [];
-
   const requiredSheets = ['Pengajuan', 'Laporan', 'Users', 'Activity', 'ResetDeviceLog', 'ItemReviewHistory', DEVICE_PERMISSIONS_LOG_SHEET];
-  const sheetsToAdd = requiredSheets.filter(title => !sheetTitles.includes(title));
-  cacheSpreadsheetSheetTitles(sheetId, [...sheetTitles, ...sheetsToAdd]);
+
+  // Reuse cached sheet titles first (avoids duplicate GetSpreadsheet on fresh browser/mobile tabs)
+  let sheetTitles = await resolveSpreadsheetSheetTitles(token, sheetId, false);
+  let sheetsToAdd = sheetTitles ? requiredSheets.filter(title => !sheetTitles!.includes(title)) : requiredSheets;
+
+  // If cache indicated missing sheets (or metadata wasn't cached yet), verify live once before creating tabs
+  if (!sheetTitles || sheetsToAdd.length > 0) {
+    const liveTitles = await resolveSpreadsheetSheetTitles(token, sheetId, true);
+    if (!liveTitles) {
+      throw new Error('Gagal memuat metadata Google Sheet database.');
+    }
+    sheetTitles = liveTitles;
+    sheetsToAdd = requiredSheets.filter(title => !sheetTitles!.includes(title));
+  }
 
   if (sheetsToAdd.length > 0) {
     // Add missing sheets
@@ -1279,6 +1384,7 @@ export async function ensureSheetsAndHeaders(token: string, sheetId: string): Pr
     if (!updateRes.ok) {
       throw new Error(`Gagal membuat tabel baru di spreadsheet: ${updateRes.statusText}`);
     }
+    cacheSpreadsheetSheetTitles(sheetId, [...sheetTitles, ...sheetsToAdd]);
 
     // Set headers only for newly added sheets (using unbounded row 1 range !1:1 to avoid grid limit HTTP 400)
     const headerMap: Record<string, { range: string; values: string[][] }> = {
@@ -1299,27 +1405,16 @@ export async function ensureSheetsAndHeaders(token: string, sheetId: string): Pr
       .map(title => headerMap[title]);
 
     if (headerData.length > 0) {
-      const headersRes = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${sheetId}/values:batchUpdate`, {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${token}`,
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify({
-          valueInputOption: 'USER_ENTERED',
-          data: headerData
-        })
-      });
-
-      if (!headersRes.ok) {
+      const headersBatch = await executeChunkedValuesBatchUpdate(token, sheetId, headerData, 'USER_ENTERED');
+      if (!headersBatch.ok) {
         let errDetail = '';
         try {
-          const errJson = await headersRes.json();
-          errDetail = errJson.error?.message || JSON.stringify(errJson);
+          const errJson = await headersBatch.response?.json();
+          errDetail = errJson?.error?.message || JSON.stringify(errJson);
         } catch {
-          try { errDetail = await headersRes.text(); } catch {}
+          try { errDetail = (await headersBatch.response?.text()) || ''; } catch {}
         }
-        throw new Error(`Gagal menginisialisasi header kolom: [HTTP ${headersRes.status}] ${headersRes.statusText || ''} - ${errDetail}`);
+        throw new Error(`Gagal menginisialisasi header kolom: [HTTP ${headersBatch.status}] - ${errDetail}`);
       }
     }
   }
@@ -1714,37 +1809,55 @@ export async function uploadBase64Image(token: string, folderId: string, base64D
   return await uploadReceiptFile(token, folderId, file);
 }
 
+const inFlightSingleTableReads = new Map<string, Promise<any>>();
+
+function runDedupedInFlightRead<T>(flightKey: string, factory: () => Promise<T>): Promise<T> {
+  const existing = inFlightSingleTableReads.get(flightKey);
+  if (existing) {
+    return existing as Promise<T>;
+  }
+  const promise = factory().finally(() => {
+    if (inFlightSingleTableReads.get(flightKey) === promise) {
+      inFlightSingleTableReads.delete(flightKey);
+    }
+  });
+  inFlightSingleTableReads.set(flightKey, promise);
+  return promise;
+}
+
 // Fetch Budget Requests
 export async function fetchBudgetRequests(token: string, spreadsheetId: string): Promise<BudgetRequest[]> {
   if (token === 'mock_demo_token') {
     return getMockData<BudgetRequest[]>('mock_db_pengajuan', defaultRequests);
   }
-  const res = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/Pengajuan`, {
-    cache: 'no-store',
-    headers: { Authorization: `Bearer ${token}` }
-  });
-  if (res.status === 401) {
-    throw new Error('[HTTP 401] Request had invalid authentication credentials.');
-  }
-  if (!res.ok) return [];
-  const data = await res.json();
-  try {
-    const firstRow = (data.values && data.values[0]) || [];
-    if (firstRow.length > 0) {
-      const hasAdminActionTime = firstRow.some((col: any) => String(col).toLowerCase().includes('adminactiontime') || String(col).toLowerCase().includes('admin action time'));
-      if (!hasAdminActionTime || firstRow.length < PENGAJUAN_HEADERS.length) {
-        await putSheetRowSafe(token, spreadsheetId, 'Pengajuan', 1, PENGAJUAN_HEADERS);
-      }
+  return runDedupedInFlightRead(`Pengajuan:${spreadsheetId}:${token.slice(-12)}`, async () => {
+    const res = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/Pengajuan`, {
+      cache: 'no-store',
+      headers: { Authorization: `Bearer ${token}` }
+    });
+    if (res.status === 401) {
+      throw new Error('[HTTP 401] Request had invalid authentication credentials.');
     }
-  } catch (hdrErr) {
-    console.warn('Could not auto-verify Pengajuan headers:', hdrErr);
-  }
-  const parsedReqs = parseSheetRows<BudgetRequest>(PENGAJUAN_HEADERS, data.values, mapToBudgetRequest).filter(
-    r => Boolean(r.id && r.id.trim() !== '')
-  );
-  seedKnownPengajuanUids(spreadsheetId, parsedReqs.map(r => r.id));
-  seedSheetRowIndexFromTable(spreadsheetId, 'Pengajuan', data.values || [], 'UID', ['id', 'pengajuanuid', 'request_uid', 'requestid']);
-  return parsedReqs;
+    if (!res.ok) return [];
+    const data = await res.json();
+    try {
+      const firstRow = (data.values && data.values[0]) || [];
+      if (firstRow.length > 0) {
+        const hasAdminActionTime = firstRow.some((col: any) => String(col).toLowerCase().includes('adminactiontime') || String(col).toLowerCase().includes('admin action time'));
+        if (!hasAdminActionTime || firstRow.length < PENGAJUAN_HEADERS.length) {
+          await putSheetRowSafe(token, spreadsheetId, 'Pengajuan', 1, PENGAJUAN_HEADERS);
+        }
+      }
+    } catch (hdrErr) {
+      console.warn('Could not auto-verify Pengajuan headers:', hdrErr);
+    }
+    const parsedReqs = parseSheetRows<BudgetRequest>(PENGAJUAN_HEADERS, data.values, mapToBudgetRequest).filter(
+      r => Boolean(r.id && r.id.trim() !== '')
+    );
+    seedKnownPengajuanUids(spreadsheetId, parsedReqs.map(r => r.id));
+    seedSheetRowIndexFromTable(spreadsheetId, 'Pengajuan', data.values || [], 'UID', ['id', 'pengajuanuid', 'request_uid', 'requestid']);
+    return parsedReqs;
+  });
 }
 
 // Lightweight single-row live fetch for a specific BudgetRequest UID (0 Vercel CPU; direct Google Sheets API)
@@ -1835,20 +1948,22 @@ export async function fetchUsageItems(token: string, spreadsheetId: string): Pro
   if (token === 'mock_demo_token') {
     return getMockData<UsageReportItem[]>('mock_db_laporan', defaultUsageItems);
   }
-  const res = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/Laporan`, {
-    cache: 'no-store',
-    headers: { Authorization: `Bearer ${token}` }
+  return runDedupedInFlightRead(`Laporan:${spreadsheetId}:${token.slice(-12)}`, async () => {
+    const res = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/Laporan`, {
+      cache: 'no-store',
+      headers: { Authorization: `Bearer ${token}` }
+    });
+    if (res.status === 401) {
+      throw new Error('[HTTP 401] Request had invalid authentication credentials.');
+    }
+    if (!res.ok) return [];
+    const data = await res.json();
+    seedLaporanHeadersFromSyncRow(spreadsheetId, data.values?.[0]);
+    seedSheetRowIndexFromTable(spreadsheetId, 'Laporan', data.values || [], 'ItemUID', ['id', 'item_uid']);
+    return parseSheetRows<UsageReportItem>(LAPORAN_HEADERS, data.values, mapToUsageItem).filter(
+      item => Boolean(item.id && item.id.trim() !== '' && item.requestId && item.requestId.trim() !== '')
+    );
   });
-  if (res.status === 401) {
-    throw new Error('[HTTP 401] Request had invalid authentication credentials.');
-  }
-  if (!res.ok) return [];
-  const data = await res.json();
-  seedLaporanHeadersFromSyncRow(spreadsheetId, data.values?.[0]);
-  seedSheetRowIndexFromTable(spreadsheetId, 'Laporan', data.values || [], 'ItemUID', ['id', 'item_uid']);
-  return parseSheetRows<UsageReportItem>(LAPORAN_HEADERS, data.values, mapToUsageItem).filter(
-    item => Boolean(item.id && item.id.trim() !== '' && item.requestId && item.requestId.trim() !== '')
-  );
 }
 
 // Fetch Profiles
@@ -1856,25 +1971,27 @@ export async function fetchProfiles(token: string, spreadsheetId: string): Promi
   if (token === 'mock_demo_token') {
     return getMockData<UserProfile[]>('mock_db_users', []);
   }
-  const res = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/Users`, {
-    cache: 'no-store',
-    headers: { Authorization: `Bearer ${token}` }
-  });
-  if (res.status === 401) {
-    throw new Error('[HTTP 401] Token Google API expired atau tidak valid.');
-  }
-  if (!res.ok) {
-    let errTxt = '';
-    try {
-      const errJson = await res.json();
-      errTxt = errJson.error?.message || JSON.stringify(errJson);
-    } catch {
-      errTxt = await res.text().catch(() => '');
+  return runDedupedInFlightRead(`Users:${spreadsheetId}:${token.slice(-12)}`, async () => {
+    const res = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/Users`, {
+      cache: 'no-store',
+      headers: { Authorization: `Bearer ${token}` }
+    });
+    if (res.status === 401) {
+      throw new Error('[HTTP 401] Token Google API expired atau tidak valid.');
     }
-    throw new Error(`[Google Sheets HTTP ${res.status}] ${errTxt || res.statusText || 'Gagal membaca tabel Users'}`);
-  }
-  const data = await res.json();
-  return parseSheetRows<UserProfile>(USERS_HEADERS, data.values, mapToUserProfile);
+    if (!res.ok) {
+      let errTxt = '';
+      try {
+        const errJson = await res.json();
+        errTxt = errJson.error?.message || JSON.stringify(errJson);
+      } catch {
+        errTxt = await res.text().catch(() => '');
+      }
+      throw new Error(`[Google Sheets HTTP ${res.status}] ${errTxt || res.statusText || 'Gagal membaca tabel Users'}`);
+    }
+    const data = await res.json();
+    return parseSheetRows<UserProfile>(USERS_HEADERS, data.values, mapToUserProfile);
+  });
 }
 
 // Fetch User Activities
@@ -1882,17 +1999,20 @@ export async function fetchUserActivities(token: string, spreadsheetId: string):
   if (token === 'mock_demo_token') {
     return getMockData<UserActivity[]>('mock_db_kegiatan', []);
   }
-  const res = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/Activity`, {
-    cache: 'no-store',
-    headers: { Authorization: `Bearer ${token}` }
+  return runDedupedInFlightRead(`Activity:${spreadsheetId}:${token.slice(-12)}`, async () => {
+    const res = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/Activity`, {
+      cache: 'no-store',
+      headers: { Authorization: `Bearer ${token}` }
+    });
+    if (res.status === 401) {
+      throw new Error('[HTTP 401] Request had invalid authentication credentials.');
+    }
+    if (!res.ok) return [];
+    const data = await res.json();
+    seedActivityHeadersVerifiedFromSyncRow(spreadsheetId, data.values?.[0]);
+    seedSheetRowIndexFromTable(spreadsheetId, 'Activity', data.values || [], 'ActivityID', ['id', 'activity_id']);
+    return parseSheetRows<UserActivity>(ACTIVITY_HEADERS, data.values, mapToUserActivity);
   });
-  if (res.status === 401) {
-    throw new Error('[HTTP 401] Request had invalid authentication credentials.');
-  }
-  if (!res.ok) return [];
-  const data = await res.json();
-  seedSheetRowIndexFromTable(spreadsheetId, 'Activity', data.values || [], 'ActivityID', ['id', 'activity_id']);
-  return parseSheetRows<UserActivity>(ACTIVITY_HEADERS, data.values, mapToUserActivity);
 }
 
 // Fetch Reset Device Logs
@@ -2436,9 +2556,27 @@ export async function fetchAllNonGensetBbmUsageItems(
   return [];
 }
 
-const ALL_BBM_CACHE_TTL_MS = 5 * 60 * 1000;
+const ALL_BBM_CACHE_TTL_MS = 45 * 1000;
 const allBbmUsageMemoryCache = new Map<string, { data: UsageReportItem[]; timestamp: number }>();
 const allBbmUsageInFlight = new Map<string, Promise<UsageReportItem[]>>();
+
+export function seedAllBbmUsageCacheFromItems(
+  spreadsheetId: string = SPREADSHEET_ID,
+  rawUsageItems: UsageReportItem[]
+): void {
+  if (!Array.isArray(rawUsageItems)) return;
+  const key = (spreadsheetId || SPREADSHEET_ID).trim();
+  const dedupedBbm = new Map<string, UsageReportItem>();
+  for (const item of rawUsageItems) {
+    if (item?.isBBM === true && item.id && item.id.trim()) {
+      dedupedBbm.set(item.id.trim().toUpperCase(), item);
+    }
+  }
+  allBbmUsageMemoryCache.set(key, {
+    data: Array.from(dedupedBbm.values()),
+    timestamp: Date.now()
+  });
+}
 
 export function getCachedAllBbmUsageItems(
   spreadsheetId: string = SPREADSHEET_ID
@@ -3109,6 +3247,9 @@ export async function fetchAllDatabaseTables(
     return entries;
   };
 
+  return runDedupedInFlightRead(
+    `AllTables:${spreadsheetId}:${resolvedOpts.invalidateServerCache ? 1 : 0}:${resolvedOpts.forceHistoryRefresh ? 1 : 0}:${resolvedOpts.includeSite ? 1 : 0}:${resolvedOpts.includeActivity ? 1 : 0}:${resolvedOpts.includeResetDeviceLog ? 1 : 0}:${token.slice(-12)}`,
+    async () => {
   try {
     if (resolvedOpts.invalidateServerCache) {
       clearSheetRowIndexCache(spreadsheetId);
@@ -3177,12 +3318,14 @@ export async function fetchAllDatabaseTables(
       seedSheetRowIndexFromTable(spreadsheetId, 'Pengajuan', rowsByKey.pengajuan, 'UID', ['id', 'pengajuanuid', 'request_uid', 'requestid']);
       seedSheetRowIndexFromTable(spreadsheetId, 'Laporan', rowsByKey.laporan, 'ItemUID', ['id', 'item_uid']);
       if (resolvedOpts.includeActivity) {
+        seedActivityHeadersVerifiedFromSyncRow(spreadsheetId, rowsByKey.activity?.[0]);
         seedSheetRowIndexFromTable(spreadsheetId, 'Activity', rowsByKey.activity, 'ActivityID', ['id', 'activity_id']);
       }
 
       const rawUsageItems = parseSheetRows<UsageReportItem>(LAPORAN_HEADERS, rowsByKey.laporan, mapToUsageItem).filter(
         item => Boolean(item.id && item.id.trim() !== '' && item.requestId && item.requestId.trim() !== '')
       );
+      seedAllBbmUsageCacheFromItems(spreadsheetId, rawUsageItems);
       const profiles = parseSheetRows<UserProfile>(USERS_HEADERS, rowsByKey.users, mapToUserProfile);
 
       let sites: SiteInfo[] = [];
@@ -3241,6 +3384,7 @@ export async function fetchAllDatabaseTables(
     fetchActiveItemReviewHistories(token, spreadsheetId, resolvedOpts.forceHistoryRefresh)
   ]);
 
+  seedAllBbmUsageCacheFromItems(spreadsheetId, allItems);
   const summarizedUsageItems = splitAndSummarizeUsageItems(allReqs, allItems);
 
   return {
@@ -3253,6 +3397,7 @@ export async function fetchAllDatabaseTables(
     itemReviewHistories: allHistories,
     fetchedTables
   };
+  });
 }
 
 // Helper to convert object to spreadsheet row according to header list
@@ -3825,8 +3970,9 @@ function seedKnownPengajuanUids(spreadsheetId: string, uids: string[]): void {
 }
 
 const laporanHeadersCache = new Map<string, { headers: string[]; fetchedAt: number }>();
+const inFlightLaporanHeaders = new Map<string, Promise<string[]>>();
 const LAPORAN_HEADERS_CACHE_TTL_MS = 60 * 60 * 1000; // 60 minutes in-memory TTL
-const LAPORAN_HEADERS_LOCAL_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours localStorage TTL
+const LAPORAN_HEADERS_LOCAL_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours localStorage TTL
 
 function hasAllRequiredLaporanHeaders(headers: string[]): boolean {
   if (!Array.isArray(headers) || headers.length === 0) return false;
@@ -3900,60 +4046,76 @@ async function getLiveLaporanHeaders(token: string, spreadsheetId: string): Prom
     }
   } catch {}
 
-  try {
-    const res = await fetch(
-      `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/Laporan!1:1`,
-      { headers: { Authorization: `Bearer ${token}` } }
-    );
-    if (res.ok) {
-      const json = await res.json();
-      const row0: any[] = json?.values?.[0] || [];
-      if (row0.length > 0) {
-        // Trim trailing empty cells while preserving interior positions
-        let lastNonEmpty = row0.length - 1;
-        while (lastNonEmpty >= 0 && !String(row0[lastNonEmpty] ?? '').trim()) {
-          lastNonEmpty--;
-        }
-        if (lastNonEmpty >= 0) {
-          const liveHeaders = row0.slice(0, lastNonEmpty + 1).map((h) => String(h ?? '').trim());
-          const normalizeHeader = (h: string) => String(h || '').trim().toLowerCase().replace(/[^a-z0-9]/g, '');
-          const existingNormSet = new Set(liveHeaders.map(normalizeHeader));
-
-          // Check for any missing required headers from LAPORAN_HEADERS (especially IsBBM, PlatNomorKendaraan, IsGenset, BBMVerified, NoTransaksiBBM)
-          let headersUpdated = false;
-          for (const reqHeader of LAPORAN_HEADERS) {
-            const reqNorm = normalizeHeader(reqHeader);
-            const hasAlias =
-              existingNormSet.has(reqNorm) ||
-              (reqNorm === 'bbmverified' && (existingNormSet.has('verifikasibbm') || existingNormSet.has('bbmverification'))) ||
-              (reqNorm === 'notransaksibbm' && (existingNormSet.has('notransaksi') || existingNormSet.has('nomortransaksibbm'))) ||
-              (reqNorm === 'platnomorkendaraan' && existingNormSet.has('platnomor')) ||
-              (reqNorm === 'isbbm' && existingNormSet.has('pengisianbbm'));
-            if (!hasAlias) {
-              liveHeaders.push(reqHeader);
-              existingNormSet.add(reqNorm);
-              headersUpdated = true;
-            }
-          }
-
-          if (headersUpdated) {
-            try {
-              await putSheetRowSafe(token, spreadsheetId, 'Laporan', 1, liveHeaders);
-            } catch (hdrUpdateErr) {
-              console.warn('[getLiveLaporanHeaders] Could not auto-append missing Laporan headers to Row 1:', hdrUpdateErr);
-            }
-          }
-
-          saveLaporanHeadersCache(spreadsheetId, liveHeaders);
-          return liveHeaders;
-        }
-      }
-    }
-  } catch (err) {
-    console.warn('[getLiveLaporanHeaders] Falling back to default LAPORAN_HEADERS:', err);
+  const existingFlight = inFlightLaporanHeaders.get(spreadsheetId);
+  if (existingFlight) {
+    return existingFlight;
   }
 
-  return LAPORAN_HEADERS;
+  const fetchPromise = (async (): Promise<string[]> => {
+    try {
+      const res = await fetch(
+        `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/Laporan!1:1`,
+        { headers: { Authorization: `Bearer ${token}` } }
+      );
+      if (res.ok) {
+        const json = await res.json();
+        const row0: any[] = json?.values?.[0] || [];
+        if (row0.length > 0) {
+          // Trim trailing empty cells while preserving interior positions
+          let lastNonEmpty = row0.length - 1;
+          while (lastNonEmpty >= 0 && !String(row0[lastNonEmpty] ?? '').trim()) {
+            lastNonEmpty--;
+          }
+          if (lastNonEmpty >= 0) {
+            const liveHeaders = row0.slice(0, lastNonEmpty + 1).map((h) => String(h ?? '').trim());
+            const normalizeHeader = (h: string) => String(h || '').trim().toLowerCase().replace(/[^a-z0-9]/g, '');
+            const existingNormSet = new Set(liveHeaders.map(normalizeHeader));
+
+            // Check for any missing required headers from LAPORAN_HEADERS (especially IsBBM, PlatNomorKendaraan, IsGenset, BBMVerified, NoTransaksiBBM)
+            let headersUpdated = false;
+            for (const reqHeader of LAPORAN_HEADERS) {
+              const reqNorm = normalizeHeader(reqHeader);
+              const hasAlias =
+                existingNormSet.has(reqNorm) ||
+                (reqNorm === 'bbmverified' && (existingNormSet.has('verifikasibbm') || existingNormSet.has('bbmverification'))) ||
+                (reqNorm === 'notransaksibbm' && (existingNormSet.has('notransaksi') || existingNormSet.has('nomortransaksibbm'))) ||
+                (reqNorm === 'platnomorkendaraan' && existingNormSet.has('platnomor')) ||
+                (reqNorm === 'isbbm' && existingNormSet.has('pengisianbbm'));
+              if (!hasAlias) {
+                liveHeaders.push(reqHeader);
+                existingNormSet.add(reqNorm);
+                headersUpdated = true;
+              }
+            }
+
+            if (headersUpdated) {
+              try {
+                await putSheetRowSafe(token, spreadsheetId, 'Laporan', 1, liveHeaders);
+              } catch (hdrUpdateErr) {
+                console.warn('[getLiveLaporanHeaders] Could not auto-append missing Laporan headers to Row 1:', hdrUpdateErr);
+              }
+            }
+
+            saveLaporanHeadersCache(spreadsheetId, liveHeaders);
+            return liveHeaders;
+          }
+        }
+      }
+    } catch (err) {
+      console.warn('[getLiveLaporanHeaders] Falling back to default LAPORAN_HEADERS:', err);
+    }
+
+    return LAPORAN_HEADERS;
+  })();
+
+  inFlightLaporanHeaders.set(spreadsheetId, fetchPromise);
+  try {
+    return await fetchPromise;
+  } finally {
+    if (inFlightLaporanHeaders.get(spreadsheetId) === fetchPromise) {
+      inFlightLaporanHeaders.delete(spreadsheetId);
+    }
+  }
 }
 
 function buildLaporanRowForHeaders(
@@ -4278,21 +4440,14 @@ export async function updateUsageItem(
       nowTimestamp,
       'EXCLUDE_AI_COLS'
     );
-    const updateRes = await fetch(
-      `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values:batchUpdate`,
-      {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${token}`,
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify({
-          valueInputOption: 'USER_ENTERED',
-          data: targetedRanges
-        })
-      }
+    const updateBatch = await executeChunkedValuesBatchUpdate(
+      token,
+      spreadsheetId,
+      targetedRanges,
+      'USER_ENTERED',
+      liveHeaders.length > 0 ? { sheetTitle: 'Laporan', minColumns: liveHeaders.length } : undefined
     );
-    if (!updateRes.ok) {
+    if (!updateBatch.ok) {
       throw new Error('Gagal mengupdate item laporan.');
     }
   } else {
@@ -4452,38 +4607,17 @@ export async function batchUpdateUsageItems(
     }
   }
 
-  // 2. Commit all matched rows atomically in 1 batchUpdate call
+  // 2. Commit matched rows via bounded chunked values:batchUpdate (eliminates 25s monolith spikes)
   if (batchData.length > 0) {
-    const doBatchUpdate = () =>
-      fetch(
-        `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values:batchUpdate`,
-        {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${token}`,
-            'Content-Type': 'application/json'
-          },
-          body: JSON.stringify({
-            valueInputOption: 'USER_ENTERED',
-            data: batchData
-          })
-        }
-      );
+    const batchResult = await executeChunkedValuesBatchUpdate(
+      token,
+      spreadsheetId,
+      batchData,
+      'USER_ENTERED',
+      liveHeaders.length > 0 ? { sheetTitle: 'Laporan', minColumns: liveHeaders.length } : undefined
+    );
 
-    let batchRes = await doBatchUpdate();
-    if (batchRes.status === 400 && liveHeaders.length > 0) {
-      const expanded = await expandSheetGridColumnsIfNeeded(
-        token,
-        spreadsheetId,
-        'Laporan',
-        liveHeaders.length
-      );
-      if (expanded) {
-        batchRes = await doBatchUpdate();
-      }
-    }
-
-    if (!batchRes.ok) {
+    if (!batchResult.ok) {
       throw new Error('Gagal menyimpan batch update item laporan ke Google Sheets.');
     }
   }
@@ -4598,6 +4732,31 @@ export async function deleteBudgetRequest(token: string, spreadsheetId: string, 
   });
 }
 
+const ACTIVITY_HEADERS_LOCAL_TTL_MS = 24 * 60 * 60 * 1000;
+
+function hasRequiredActivityHeaders(headerRow?: any[]): boolean {
+  if (!Array.isArray(headerRow) || headerRow.length < ACTIVITY_HEADERS.length) return false;
+  const hasVerdictHeader = headerRow.some(
+    (h: any) => String(h).toLowerCase().includes('recapture') || String(h).toLowerCase().includes('verdict')
+  );
+  const hasBackupVerifiedHeader = headerRow.some(
+    (h: any) => String(h).trim().toLowerCase().replace(/\s+/g, '') === 'backupverified'
+  );
+  return hasVerdictHeader && hasBackupVerifiedHeader;
+}
+
+function seedActivityHeadersVerifiedFromSyncRow(spreadsheetId: string, headerRow?: any[]): void {
+  if (!spreadsheetId || !hasRequiredActivityHeaders(headerRow)) return;
+  try {
+    if (typeof sessionStorage !== 'undefined') {
+      sessionStorage.setItem(`op_activity_headers_verified_v3_${spreadsheetId}`, 'true');
+    }
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(`op_activity_headers_verified_v4_${spreadsheetId}`, String(Date.now()));
+    }
+  } catch {}
+}
+
 // Create User Activity
 export async function createUserActivity(token: string, spreadsheetId: string, activity: UserActivity): Promise<void> {
   if (token === 'mock_demo_token') {
@@ -4616,28 +4775,23 @@ export async function createUserActivity(token: string, spreadsheetId: string, a
     return;
   }
 
-  // Real sync - check all existing activity IDs (unbounded column A)
-  const checkRes = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/Activity!A:A`, {
-    headers: { Authorization: `Bearer ${token}` }
-  });
-  
-  let existingIDs: string[] = [];
-  if (checkRes.ok) {
-    const data = await checkRes.json();
-    if (data.values) {
-      existingIDs = data.values.map((v: any[]) => String(v[0]).trim().toUpperCase());
+  // Real sync - read Activity!A:A ONCE for both ID collision check AND exact append anchor row
+  let anchorRow = 1;
+  try {
+    const colInfo = await readSheetColAForSafeWrite(token, spreadsheetId, 'Activity');
+    anchorRow = colInfo.lastNonEmptyRow;
+    const todayStr = activity.tanggal.replace(/-/g, '');
+    let finalId = activity.id;
+    let attempts = 0;
+    while (colInfo.rowByIdUpper.has(String(finalId || '').trim().toUpperCase()) && attempts < 25) {
+      const randomDigits = Math.floor(1000 + Math.random() * 9000);
+      finalId = `ACT-${todayStr}-${randomDigits}`;
+      attempts++;
     }
+    activity.id = finalId;
+  } catch {
+    // Fallback to anchorRow=1 (still uses INSERT_ROWS)
   }
-  
-  const todayStr = activity.tanggal.replace(/-/g, '');
-  let finalId = activity.id;
-  let isUnique = !existingIDs.includes(finalId.toUpperCase());
-  while (!isUnique) {
-    const randomDigits = Math.floor(1000 + Math.random() * 9000);
-    finalId = `ACT-${todayStr}-${randomDigits}`;
-    isUnique = !existingIDs.includes(finalId.toUpperCase());
-  }
-  activity.id = finalId;
 
   // Convert base64 data URL to Google Drive link if needed
   if (activity.buktiUrl && (activity.buktiUrl.startsWith('data:') || activity.buktiUrl.includes(';base64'))) {
@@ -4679,7 +4833,9 @@ export async function createUserActivity(token: string, spreadsheetId: string, a
     BackupVerified: activity.backupVerified === true ? 'TRUE' : activity.backupVerified === false ? 'FALSE' : ''
   });
 
-  let appendRes = await appendSheetRowsSafe(token, spreadsheetId, 'Activity', [rowData], 'RAW');
+  let appendRes = await appendSheetRowsSafe(token, spreadsheetId, 'Activity', [rowData], 'RAW', {
+    knownAnchorRow: anchorRow
+  });
   let recoveredRowIdx = -1;
 
   // Idempotent auto-retry: check Col A before retrying so timeout/5xx never appends a duplicate ActivityID
@@ -4734,12 +4890,22 @@ export async function updateUserActivity(token: string, spreadsheetId: string, a
     return;
   }
 
-  // Ensure headers once per session if row 1 does not have the 23 columns (A..W)
+  // Ensure headers once per 24h if row 1 does not have the 23 columns (A..W)
   const activityHeaderSessionKey = `op_activity_headers_verified_v3_${spreadsheetId}`;
+  const activityHeaderLocalKey = `op_activity_headers_verified_v4_${spreadsheetId}`;
   let activityHeadersAlreadyVerified = false;
   try {
     activityHeadersAlreadyVerified =
       typeof sessionStorage !== 'undefined' && sessionStorage.getItem(activityHeaderSessionKey) === 'true';
+    if (!activityHeadersAlreadyVerified && typeof localStorage !== 'undefined') {
+      const verifiedTs = Number(localStorage.getItem(activityHeaderLocalKey) || 0);
+      if (verifiedTs > 0 && Date.now() - verifiedTs < ACTIVITY_HEADERS_LOCAL_TTL_MS) {
+        activityHeadersAlreadyVerified = true;
+        try {
+          sessionStorage.setItem(activityHeaderSessionKey, 'true');
+        } catch {}
+      }
+    }
   } catch {}
 
   if (!activityHeadersAlreadyVerified) {
@@ -4750,15 +4916,12 @@ export async function updateUserActivity(token: string, spreadsheetId: string, a
       if (headerCheckRes.ok) {
         const headerData = await headerCheckRes.json();
         const existingHeaders = headerData.values?.[0] || [];
-        const hasVerdictHeader = existingHeaders.some((h: any) => String(h).toLowerCase().includes('recapture') || String(h).toLowerCase().includes('verdict'));
-        const hasBackupVerifiedHeader = existingHeaders.some(
-          (h: any) => String(h).trim().toLowerCase().replace(/\s+/g, '') === 'backupverified'
-        );
-        if (!hasVerdictHeader || !hasBackupVerifiedHeader || existingHeaders.length < ACTIVITY_HEADERS.length) {
+        if (!hasRequiredActivityHeaders(existingHeaders)) {
           await putSheetRowSafe(token, spreadsheetId, 'Activity', 1, ACTIVITY_HEADERS);
         }
         try {
           sessionStorage.setItem(activityHeaderSessionKey, 'true');
+          localStorage.setItem(activityHeaderLocalKey, String(Date.now()));
         } catch {}
       }
     } catch (headerErr) {
@@ -5358,62 +5521,64 @@ export async function fetchSites(token: string, spreadsheetId: string): Promise<
     ]);
   }
 
-  try {
-    // 1. Lightly resolve spreadsheet sheet titles using cached metadata
-    const titles = await resolveSpreadsheetSheetTitles(token, spreadsheetId, false);
-
-    let resolvedTitle = 'SiteID'; // default fallback
-    if (titles && titles.length > 0) {
-      const found = titles.find(t => {
-        const clean = t.trim().toLowerCase().replace(/[\s_-]/g, '');
-        return clean === 'siteid' || clean === 'site';
-      });
-      if (found) {
-        resolvedTitle = found;
-      } else {
-        // Neither SiteID nor Site exists on this spreadsheet — return cached sites without firing a 400 request
-        return [];
-      }
-    }
-
-    // 2. Fetch all sheet values
-    const res = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodeURIComponent(formatA1SheetRange(resolvedTitle))}`, {
-      headers: { Authorization: `Bearer ${token}` }
-    });
-    
-    if (res.status === 401) {
-      throw new Error('[HTTP 401] Request had invalid authentication credentials.');
-    }
-    
-    if (!res.ok) {
-      console.warn(`Gagal membaca sheet "${resolvedTitle}". Pastikan sheet tersebut ada di Google Sheet.`);
-      return [];
-    }
-    
-    const data = await res.json();
-    if (!data.values || data.values.length === 0) {
-      return [];
-    }
-
-    return parseSitesRows(data.values);
-  } catch (err: any) {
-    console.warn('Kendala membaca sheet SiteID dari Google Sheet, mencoba menggunakan data cache lokal:', err?.message || err);
+  return runDedupedInFlightRead(`SiteID:${spreadsheetId}:${token.slice(-12)}`, async () => {
     try {
-      if (typeof window !== 'undefined') {
-        const cached = localStorage.getItem('op_app_cached_sites');
-        if (cached) {
-          const parsed = JSON.parse(cached);
-          if (Array.isArray(parsed) && parsed.length > 0) {
-            console.log(`Fallback: Memuat ${parsed.length} SiteID dari cache lokal.`);
-            return parsed;
-          }
+      // 1. Lightly resolve spreadsheet sheet titles using cached metadata
+      const titles = await resolveSpreadsheetSheetTitles(token, spreadsheetId, false);
+
+      let resolvedTitle = 'SiteID'; // default fallback
+      if (titles && titles.length > 0) {
+        const found = titles.find(t => {
+          const clean = t.trim().toLowerCase().replace(/[\s_-]/g, '');
+          return clean === 'siteid' || clean === 'site';
+        });
+        if (found) {
+          resolvedTitle = found;
+        } else {
+          // Neither SiteID nor Site exists on this spreadsheet — return cached sites without firing a 400 request
+          return [];
         }
       }
-    } catch (cacheErr) {
-      // Ignore cache parse error
+
+      // 2. Fetch all sheet values
+      const res = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodeURIComponent(formatA1SheetRange(resolvedTitle))}`, {
+        headers: { Authorization: `Bearer ${token}` }
+      });
+
+      if (res.status === 401) {
+        throw new Error('[HTTP 401] Request had invalid authentication credentials.');
+      }
+
+      if (!res.ok) {
+        console.warn(`Gagal membaca sheet "${resolvedTitle}". Pastikan sheet tersebut ada di Google Sheet.`);
+        return [];
+      }
+
+      const data = await res.json();
+      if (!data.values || data.values.length === 0) {
+        return [];
+      }
+
+      return parseSitesRows(data.values);
+    } catch (err: any) {
+      console.warn('Kendala membaca sheet SiteID dari Google Sheet, mencoba menggunakan data cache lokal:', err?.message || err);
+      try {
+        if (typeof window !== 'undefined') {
+          const cached = localStorage.getItem('op_app_cached_sites');
+          if (cached) {
+            const parsed = JSON.parse(cached);
+            if (Array.isArray(parsed) && parsed.length > 0) {
+              console.log(`Fallback: Memuat ${parsed.length} SiteID dari cache lokal.`);
+              return parsed;
+            }
+          }
+        }
+      } catch (cacheErr) {
+        // Ignore cache parse error
+      }
+      return [];
     }
-    return [];
-  }
+  });
 }
 
 const permLogInFlightKeys = new Set<string>();
