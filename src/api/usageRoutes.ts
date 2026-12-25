@@ -18,7 +18,7 @@ interface CachedUsageData {
 }
 
 let cache: CachedUsageData | null = null;
-const CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutes TTL (invalidated immediately on /api/laporan/invalidate)
+const CACHE_TTL_MS = 3 * 60 * 1000; // 3 minutes TTL (aligned with KategoriLaporan cache; invalidated immediately on /api/laporan/invalidate)
 const FORCE_REFRESH_COOLDOWN_MS = 10 * 1000; // 10 seconds cooldown to protect Google Sheets quota & Vercel CPU
 const inFlightUsageFetches = new Map<string, Promise<CachedUsageData>>();
 
@@ -297,14 +297,20 @@ export function updateUsageCacheItemInPlace(
   const indexed = cache.byId.get(targetIdUpper);
   if (indexed) {
     applyUpdates(indexed);
+    usageCacheMutationVersion++;
     return;
   }
 
+  let updatedAny = false;
   for (const item of cache.all) {
     if (item.id.trim().toUpperCase() === targetIdUpper) {
       applyUpdates(item);
       cache.byId.set(targetIdUpper, item);
+      updatedAny = true;
     }
+  }
+  if (updatedAny) {
+    usageCacheMutationVersion++;
   }
 }
 

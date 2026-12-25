@@ -2058,22 +2058,26 @@ async function updateLaporanBbmVerifiedOnServer(params: {
     }
 
     if (rowNumber === -1) {
-      // Wait briefly and retry once in case row append just finished
-      await new Promise((r) => setTimeout(r, 1200));
-      const retryColARes = await fetch(
-        `https://sheets.googleapis.com/v4/spreadsheets/${targetSpreadsheetId}/values/Laporan!A:A`,
-        { headers: { Authorization: `Bearer ${activeToken}` } }
-      );
-      if (retryColARes.ok) {
-        const retryJson = await retryColARes.json();
-        const retryRows: any[][] = Array.isArray(retryJson?.values) ? retryJson.values : [];
-        seedLaporanRowNumbersFromColA(targetSpreadsheetId, retryRows);
-        for (let i = 1; i < retryRows.length; i++) {
-          const cellVal = String(retryRows[i]?.[0] || '').trim().toUpperCase();
-          if (cellVal === targetIdUpper) {
-            rowNumber = i + 1;
-            break;
+      // Wait briefly and retry up to 2 times in case row append just finished
+      const retryDelaysMs = [1200, 2500];
+      for (const delayMs of retryDelaysMs) {
+        await new Promise((r) => setTimeout(r, delayMs));
+        const retryColARes = await fetch(
+          `https://sheets.googleapis.com/v4/spreadsheets/${targetSpreadsheetId}/values/Laporan!A:A`,
+          { headers: { Authorization: `Bearer ${activeToken}` } }
+        );
+        if (retryColARes.ok) {
+          const retryJson = await retryColARes.json();
+          const retryRows: any[][] = Array.isArray(retryJson?.values) ? retryJson.values : [];
+          seedLaporanRowNumbersFromColA(targetSpreadsheetId, retryRows);
+          for (let i = 1; i < retryRows.length; i++) {
+            const cellVal = String(retryRows[i]?.[0] || '').trim().toUpperCase();
+            if (cellVal === targetIdUpper) {
+              rowNumber = i + 1;
+              break;
+            }
           }
+          if (rowNumber !== -1) break;
         }
       }
     }
@@ -2173,28 +2177,8 @@ async function updateLaporanBbmVerifiedOnServer(params: {
       });
     }
 
-    let updateRes = await fetch(
-      `https://sheets.googleapis.com/v4/spreadsheets/${targetSpreadsheetId}/values:batchUpdate`,
-      {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${activeToken}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          valueInputOption: 'USER_ENTERED',
-          data: batchData,
-        }),
-      }
-    );
-
-    if (updateRes.status === 400) {
-      await expandLaporanGridColumnsIfNeededOnServer(
-        activeToken,
-        targetSpreadsheetId,
-        Math.max(bbmColIdx, noTransColIdx) + 1
-      );
-      updateRes = await fetch(
+    const executeBatchUpdate = () =>
+      fetch(
         `https://sheets.googleapis.com/v4/spreadsheets/${targetSpreadsheetId}/values:batchUpdate`,
         {
           method: 'POST',
@@ -2208,6 +2192,25 @@ async function updateLaporanBbmVerifiedOnServer(params: {
           }),
         }
       );
+
+    let updateRes = await executeBatchUpdate();
+
+    if (updateRes.status === 400) {
+      await expandLaporanGridColumnsIfNeededOnServer(
+        activeToken,
+        targetSpreadsheetId,
+        Math.max(bbmColIdx, noTransColIdx) + 1
+      );
+      updateRes = await executeBatchUpdate();
+    } else if (
+      updateRes.status === 429 ||
+      updateRes.status === 500 ||
+      updateRes.status === 502 ||
+      updateRes.status === 503 ||
+      updateRes.status === 504
+    ) {
+      await new Promise((r) => setTimeout(r, 1500));
+      updateRes = await executeBatchUpdate();
     }
 
     if (updateRes.ok) {
@@ -3216,6 +3219,25 @@ Pedoman wajib agar pembacaan 100% akurat:
         },
         googleAccessToken,
       });
+
+      if (!persistedToSheet) {
+        await new Promise((r) => setTimeout(r, 1200));
+        persistedToSheet = await updateLaporanNonBbmVerifiedOnServer({
+          spreadsheetId,
+          itemId: String(itemId),
+          nonBbmVerified: finalEvaluation.nonBbmVerified,
+          nonBbmDetail: detailJson,
+          noTransaksiBBM: tollSignaturesJoined || undefined,
+          clearNoTransaksiIfEmpty: shouldClearStaleTollSignatures,
+          itemMetadata: {
+            requestId: cleanRequestId || undefined,
+            tanggalPenggunaan: cleanTanggalInput,
+            nominal: parsedNominalForSync,
+            keterangan: cleanKeteranganInput,
+          },
+          googleAccessToken,
+        });
+      }
     }
 
     let kategoriSynced = false;

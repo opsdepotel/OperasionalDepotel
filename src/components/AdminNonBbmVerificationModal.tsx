@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useMemo, useState, useDeferredValue, useEffect, useCallback } from 'react';
+import React, { useMemo, useState, useDeferredValue, useEffect, useCallback, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { BudgetRequest, KategoriLaporanRow, RequestStatus, UsageReportItem, UserProfile } from '../types';
 import { useBackHandler } from '../hooks/useBackHandler';
@@ -11,6 +11,7 @@ import { fetchAllNonBbmUsageItems, SPREADSHEET_ID } from '../lib/googleApi';
 import {
   NonBbmPersistedDetail,
   classifyNonBbmVerifiedStatus,
+  formatNonBbmRupiah,
   parseNonBbmDetail,
   parseNonBbmSummaryFromBbmVerified,
 } from '../lib/nonBbmReceiptVerificationLogic';
@@ -19,6 +20,7 @@ import {
 } from '../lib/nonBbmReceiptVerifier';
 import {
   CATEGORY_MAP,
+  SPECIAL_CATEGORY_LABELS,
   classifyTextWithRules,
   compileCategoryRules,
   getExpenseCategoryLabel,
@@ -134,6 +136,56 @@ function getEffectiveNonBbmStatus(item: UsageReportItem): string {
 
 function classifyNonBbmStatus(item: UsageReportItem): 'MATCHED' | 'MISMATCH' | 'UNCHECKED' {
   return classifyNonBbmVerifiedStatus(getEffectiveNonBbmStatus(item));
+}
+
+interface KategoriAiFallbackSummary {
+  totalNota: number;
+  receiptCount: number;
+  selisih: number;
+  isMatched: boolean;
+  reconstructedStatus: string;
+}
+
+function deriveAiSummaryFromKategoriRows(
+  rows: KategoriLaporanRow[],
+  nominalInput: number
+): KategoriAiFallbackSummary | null {
+  if (!Array.isArray(rows) || rows.length === 0) return null;
+  const aiRows = rows.filter(
+    (r) =>
+      String(r?.sumber || '').trim().toUpperCase() === 'AI_FOTO' &&
+      (Number(r?.nominal) || 0) > 0 &&
+      !/^selisih nota/i.test(String(r?.keterangan || '').trim()) &&
+      String(r?.kategori || '').trim() !== SPECIAL_CATEGORY_LABELS.SELISIH_PERLU_CEK
+  );
+  if (aiRows.length === 0) return null;
+
+  const totalNota = aiRows.reduce(
+    (sum, r) => sum + Math.max(0, Math.round(Number(r.nominal) || 0)),
+    0
+  );
+  if (totalNota <= 0) return null;
+
+  const receiptCount = aiRows.length;
+  const cleanInput = Math.max(0, Math.round(Number(nominalInput) || 0));
+  const selisih = totalNota - cleanInput;
+  const isMatched = cleanInput > 0 ? Math.abs(selisih) <= 100 : totalNota > 0;
+  const totalFmt = formatNonBbmRupiah(totalNota);
+  const bonLabel = `${receiptCount} bon`;
+  const reconstructedStatus =
+    cleanInput <= 0
+      ? `Terbaca (${totalFmt} | ${bonLabel})`
+      : isMatched
+        ? `Sesuai (${totalFmt} | ${bonLabel})`
+        : `Selisih Nominal (Nota ${totalFmt} vs Input ${formatNonBbmRupiah(cleanInput)} | ${bonLabel})`;
+
+  return {
+    totalNota,
+    receiptCount,
+    selisih,
+    isMatched,
+    reconstructedStatus,
+  };
 }
 
 const LAYER1_RULES = compileCategoryRules();
@@ -294,10 +346,15 @@ export const AdminNonBbmVerificationModal: React.FC<AdminNonBbmVerificationModal
     }
   }, [spreadsheetId]);
 
+  const hasAutoRefreshedDesyncRef = useRef(false);
+
   useEffect(() => {
     if (isOpen) {
+      hasAutoRefreshedDesyncRef.current = false;
       void loadServerItems(false);
       void loadKategoriRows(false);
+    } else {
+      hasAutoRefreshedDesyncRef.current = false;
     }
   }, [isOpen, loadServerItems, loadKategoriRows]);
 
@@ -401,6 +458,20 @@ export const AdminNonBbmVerificationModal: React.FC<AdminNonBbmVerificationModal
     },
     [hasLoadedKategori, kategoriRowsByItemId]
   );
+
+  // Self-heal once per modal open if KategoriLaporan already has AI_FOTO rows while cached Laporan status is empty
+  useEffect(() => {
+    if (!isOpen || !hasLoadedKategori || isLoadingServer || hasAutoRefreshedDesyncRef.current) return;
+    const hasStaleDesync = allNonBbmItems.some((item) => {
+      if (getEffectiveNonBbmStatus(item)) return false;
+      const rows = kategoriRowsByItemId.get(item.id.trim().toUpperCase()) || [];
+      return deriveAiSummaryFromKategoriRows(rows, item.nominal) !== null;
+    });
+    if (hasStaleDesync) {
+      hasAutoRefreshedDesyncRef.current = true;
+      void loadServerItems(true);
+    }
+  }, [isOpen, hasLoadedKategori, isLoadingServer, allNonBbmItems, kategoriRowsByItemId, loadServerItems]);
 
   const isUncheckedItem = useCallback(
     (item: UsageReportItem): boolean => {
@@ -594,6 +665,46 @@ export const AdminNonBbmVerificationModal: React.FC<AdminNonBbmVerificationModal
       setToastMsg({
         type: 'error',
         text: err?.message || 'Gagal menyimpan verifikasi manual.',
+      });
+    } finally {
+      setCheckingItemIds((prev) => {
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
+    }
+  };
+
+  const handleSyncStatusFromKategori = async (
+    item: UsageReportItem,
+    fallback: KategoriAiFallbackSummary
+  ) => {
+    const key = item.id.trim().toUpperCase();
+    setCheckingItemIds((prev) => ({ ...prev, [key]: true }));
+    setToastMsg(null);
+    try {
+      const nextStatus = fallback.reconstructedStatus;
+      const existingDetail = item.nonBbmDetail || '';
+      await onUpdateNonBbmVerified?.(item, nextStatus, existingDetail, false);
+      setLocalOverrides((prev) => ({
+        ...prev,
+        [key]: { nonBbmVerified: nextStatus, nonBbmDetail: existingDetail },
+      }));
+      setServerItems((prev) =>
+        prev.map((it) =>
+          it.id.trim().toUpperCase() === key
+            ? { ...it, bbmVerified: nextStatus, nonBbmVerified: nextStatus }
+            : it
+        )
+      );
+      setToastMsg({
+        type: 'success',
+        text: `${item.requestId}: status "${nextStatus}" berhasil disinkronkan ke sheet Laporan tanpa memanggil AI ulang.`,
+      });
+    } catch (err: any) {
+      setToastMsg({
+        type: 'error',
+        text: err?.message || 'Gagal menyinkronkan status bacaan AI ke sheet Laporan.',
       });
     } finally {
       setCheckingItemIds((prev) => {
@@ -825,13 +936,23 @@ export const AdminNonBbmVerificationModal: React.FC<AdminNonBbmVerificationModal
               const parsedSummary = !detail
                 ? parseNonBbmSummaryFromBbmVerified(effectiveStatus, item.nominal)
                 : null;
-              const displayTotalNota = detail ? detail.totalNota : parsedSummary?.totalNota ?? null;
-              const displayReceiptCount = detail
-                ? detail.receiptCount
-                : parsedSummary?.receiptCount ?? 0;
-              const displaySelisih = detail ? detail.selisih : parsedSummary?.selisih ?? 0;
               const isChecking = Boolean(checkingItemIds[itemKey]);
               const recordedKategoriRows = kategoriRowsByItemId.get(itemKey) || [];
+              const kategoriAiFallback =
+                !detail && !parsedSummary
+                  ? deriveAiSummaryFromKategoriRows(recordedKategoriRows, item.nominal)
+                  : null;
+              const displayTotalNota = detail
+                ? detail.totalNota
+                : parsedSummary?.totalNota ?? kategoriAiFallback?.totalNota ?? null;
+              const displayReceiptCount = detail
+                ? detail.receiptCount
+                : parsedSummary?.receiptCount ?? kategoriAiFallback?.receiptCount ?? 0;
+              const displaySelisih = detail
+                ? detail.selisih
+                : parsedSummary?.selisih ?? kategoriAiFallback?.selisih ?? 0;
+              const displayIsMatched =
+                cat === 'MATCHED' || (cat === 'UNCHECKED' && Boolean(kategoriAiFallback?.isMatched));
 
               const openKategoriEditor = () => {
                 const expectedNominal = Math.max(0, Math.round(Number(item.nominal) || 0));
@@ -922,6 +1043,13 @@ export const AdminNonBbmVerificationModal: React.FC<AdminNonBbmVerificationModal
                         <span className="break-words">{effectiveStatus || 'Belum Dicek'}</span>
                       </span>
 
+                      {kategoriAiFallback && !effectiveStatus && (
+                        <span className="inline-flex items-center gap-1 text-[9px] font-bold px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 border border-amber-200">
+                          <RefreshCw className="w-2.5 h-2.5 shrink-0" />
+                          <span>Status Laporan perlu disinkronkan</span>
+                        </span>
+                      )}
+
                       {hasLoadedKategori && recordedKategoriRows.length === 0 && Boolean(effectiveStatus) && (
                         <span className="inline-flex items-center gap-1 text-[9px] font-bold px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 border border-amber-200">
                           <Clock className="w-2.5 h-2.5 shrink-0" />
@@ -960,17 +1088,24 @@ export const AdminNonBbmVerificationModal: React.FC<AdminNonBbmVerificationModal
                       <span className="block text-[9px] font-bold text-slate-400 uppercase">
                         Total Bacaan AI {displayReceiptCount > 0 ? `(${displayReceiptCount} bon)` : ''}
                       </span>
-                      <span
-                        className={`text-xs font-extrabold tabular-nums ${
-                          displayTotalNota === null
-                            ? 'text-slate-400'
-                            : cat === 'MATCHED'
-                              ? 'text-emerald-700'
-                              : 'text-rose-700'
-                        }`}
-                      >
-                        {displayTotalNota !== null ? formatIDR(displayTotalNota) : '-'}
-                      </span>
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <span
+                          className={`text-xs font-extrabold tabular-nums ${
+                            displayTotalNota === null
+                              ? 'text-slate-400'
+                              : displayIsMatched
+                                ? 'text-emerald-700'
+                                : 'text-rose-700'
+                          }`}
+                        >
+                          {displayTotalNota !== null ? formatIDR(displayTotalNota) : '-'}
+                        </span>
+                        {kategoriAiFallback && (
+                          <span className="text-[9px] font-semibold text-amber-700 bg-amber-50 border border-amber-200 px-1 py-0.2 rounded">
+                            dari Kategori
+                          </span>
+                        )}
+                      </div>
                     </div>
                     {displayTotalNota !== null && displaySelisih !== 0 && (
                       <div className="col-span-2 sm:col-span-1">
@@ -1149,6 +1284,19 @@ export const AdminNonBbmVerificationModal: React.FC<AdminNonBbmVerificationModal
                       <Edit3 className="w-3.5 h-3.5" />
                       <span>{recordedKategoriRows.length > 0 ? 'Sesuaikan Kategori' : 'Catat Kategori'}</span>
                     </button>
+
+                    {kategoriAiFallback && !effectiveStatus && (
+                      <button
+                        type="button"
+                        onClick={() => void handleSyncStatusFromKategori(item, kategoriAiFallback)}
+                        disabled={isChecking || isBatchChecking}
+                        className="px-3 py-1.5 rounded-xl bg-amber-50 hover:bg-amber-100 border border-amber-200 text-amber-800 font-bold text-[11px] flex items-center gap-1.5 cursor-pointer transition-colors disabled:opacity-50"
+                        title="Tulis ulang status bacaan AI dari KategoriLaporan ke kolom BBMVerified pada sheet Laporan tanpa memanggil AI ulang"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5" />
+                        <span>Sinkronkan Status</span>
+                      </button>
+                    )}
 
                     {cat !== 'MATCHED' && (
                       <button

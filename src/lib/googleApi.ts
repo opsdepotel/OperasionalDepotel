@@ -2579,7 +2579,7 @@ export function updateCachedBbmUsageItemInPlace(
 
 const allNonBbmUsageMemoryCache = new Map<string, { data: UsageReportItem[]; timestamp: number }>();
 const allNonBbmUsageInFlight = new Map<string, Promise<UsageReportItem[]>>();
-const ALL_NON_BBM_CACHE_TTL_MS = 3 * 60 * 1000;
+const ALL_NON_BBM_CACHE_TTL_MS = 45 * 1000;
 
 export async function fetchAllNonBbmUsageItems(
   spreadsheetId: string = SPREADSHEET_ID,
@@ -2644,8 +2644,30 @@ export async function fetchAllNonBbmUsageItems(
   }
 }
 
-export function patchClientUsageCachesOnUpsert(items: UsageReportItem[]): void {
+function mergeCachedUsageItem(
+  existing: UsageReportItem,
+  incoming: UsageReportItem,
+  preserveAiWhenEmpty: boolean
+): UsageReportItem {
+  if (!preserveAiWhenEmpty) {
+    return { ...existing, ...incoming };
+  }
+  return {
+    ...existing,
+    ...incoming,
+    bbmVerified: incoming.bbmVerified || existing.bbmVerified || '',
+    noTransaksiBBM: incoming.noTransaksiBBM || existing.noTransaksiBBM || '',
+    nonBbmVerified: incoming.nonBbmVerified || existing.nonBbmVerified || '',
+    nonBbmDetail: incoming.nonBbmDetail || existing.nonBbmDetail || ''
+  };
+}
+
+export function patchClientUsageCachesOnUpsert(
+  items: UsageReportItem[],
+  options?: { preserveAiWhenEmpty?: boolean }
+): void {
   if (!Array.isArray(items) || items.length === 0) return;
+  const preserveAiWhenEmpty = Boolean(options?.preserveAiWhenEmpty);
   lastUsageCacheVersionTs = Date.now();
   const now = Date.now();
 
@@ -2657,7 +2679,10 @@ export function patchClientUsageCachesOnUpsert(items: UsageReportItem[]): void {
     if (cleanReqId && closedUsageItemsMemoryCache.has(cleanReqId)) {
       const list = closedUsageItemsMemoryCache.get(cleanReqId)!;
       const idx = list.findIndex(i => String(i.id || '').trim().toUpperCase() === cleanId);
-      const next = idx !== -1 ? list.map((x, k) => (k === idx ? { ...x, ...item } : x)) : [...list, item];
+      const next =
+        idx !== -1
+          ? list.map((x, k) => (k === idx ? mergeCachedUsageItem(x, item, preserveAiWhenEmpty) : x))
+          : [...list, item];
       closedUsageItemsMemoryCache.set(cleanReqId, next);
     }
 
@@ -2666,7 +2691,7 @@ export function patchClientUsageCachesOnUpsert(items: UsageReportItem[]): void {
       const idx = entry.data.findIndex(i => String(i.id || '').trim().toUpperCase() === cleanId);
       if (item.isBBM) {
         const next = idx !== -1
-          ? entry.data.map((x, j) => (j === idx ? { ...x, ...item } : x))
+          ? entry.data.map((x, j) => (j === idx ? mergeCachedUsageItem(x, item, preserveAiWhenEmpty) : x))
           : [...entry.data, item];
         allBbmUsageMemoryCache.set(k, { data: next, timestamp: now });
       } else if (idx !== -1) {
@@ -2682,7 +2707,7 @@ export function patchClientUsageCachesOnUpsert(items: UsageReportItem[]): void {
       const idx = entry.data.findIndex(i => String(i.id || '').trim().toUpperCase() === cleanId);
       if (!item.isBBM) {
         const next = idx !== -1
-          ? entry.data.map((x, j) => (j === idx ? { ...x, ...item } : x))
+          ? entry.data.map((x, j) => (j === idx ? mergeCachedUsageItem(x, item, preserveAiWhenEmpty) : x))
           : [...entry.data, item];
         allNonBbmUsageMemoryCache.set(k, { data: next, timestamp: now });
       } else if (idx !== -1) {
@@ -4107,8 +4132,107 @@ export async function createUsageItem(token: string, spreadsheetId: string, item
   );
 }
 
+const LAPORAN_REVIEW_ONLY_HEADER_SET = new Set([
+  'statusmanager',
+  'managercomment',
+  'catatanmanager',
+  'statusadmin',
+  'admincomment',
+  'catatanadmin',
+  'updatedat'
+]);
+
+const LAPORAN_AI_VERIFICATION_HEADER_SET = new Set([
+  'bbmverified',
+  'verifikasibbm',
+  'bbmverification',
+  'notransaksibbm',
+  'notransaksi',
+  'nomortransaksibbm',
+  'nonbbmverified',
+  'verifikasinonbbm',
+  'nonbbmdetail',
+  'detailnonbbm'
+]);
+
+function sheetColIdxToLetter(colIdx: number): string {
+  let n = colIdx + 1;
+  let letter = '';
+  while (n > 0) {
+    const rem = (n - 1) % 26;
+    letter = String.fromCharCode(65 + rem) + letter;
+    n = Math.floor((n - 1) / 26);
+  }
+  return letter;
+}
+
+/**
+ * Builds minimal contiguous A1 ranges for a single Laporan row so targeted writes
+ * (e.g. Manager/Finance review decisions or non-receipt edits) NEVER overwrite
+ * AI verification columns (`BBMVerified`, `NoTransaksiBBM`) with stale empty values.
+ */
+function buildTargetedLaporanColumnRanges(
+  sheetHeaders: string[],
+  sheetRowIdx: number,
+  item: UsageReportItem,
+  nowTimestamp: string,
+  mode: 'REVIEW_ONLY' | 'EXCLUDE_AI_COLS'
+): Array<{ range: string; values: any[][] }> {
+  const fullRow = buildLaporanRowForHeaders(sheetHeaders, item, nowTimestamp);
+  const includedIndices: number[] = [];
+
+  for (let i = 0; i < sheetHeaders.length; i++) {
+    const norm = String(sheetHeaders[i] || '').trim().toLowerCase().replace(/[^a-z0-9]/g, '');
+    if (!norm) continue;
+    if (mode === 'REVIEW_ONLY') {
+      if (LAPORAN_REVIEW_ONLY_HEADER_SET.has(norm)) includedIndices.push(i);
+    } else {
+      if (!LAPORAN_AI_VERIFICATION_HEADER_SET.has(norm)) includedIndices.push(i);
+    }
+  }
+
+  if (includedIndices.length === 0) {
+    return [{ range: `Laporan!${sheetRowIdx}:${sheetRowIdx}`, values: [fullRow] }];
+  }
+
+  const ranges: Array<{ range: string; values: any[][] }> = [];
+  let spanStart = includedIndices[0];
+  let spanEnd = includedIndices[0];
+
+  const flushSpan = () => {
+    const startCol = sheetColIdxToLetter(spanStart);
+    const endCol = sheetColIdxToLetter(spanEnd);
+    const range =
+      spanStart === spanEnd
+        ? `Laporan!${startCol}${sheetRowIdx}`
+        : `Laporan!${startCol}${sheetRowIdx}:${endCol}${sheetRowIdx}`;
+    ranges.push({
+      range,
+      values: [fullRow.slice(spanStart, spanEnd + 1)]
+    });
+  };
+
+  for (let k = 1; k < includedIndices.length; k++) {
+    const curr = includedIndices[k];
+    if (curr === spanEnd + 1) {
+      spanEnd = curr;
+    } else {
+      flushSpan();
+      spanStart = curr;
+      spanEnd = curr;
+    }
+  }
+  flushSpan();
+  return ranges;
+}
+
 // Update Laporan Item
-export async function updateUsageItem(token: string, spreadsheetId: string, item: UsageReportItem): Promise<void> {
+export async function updateUsageItem(
+  token: string,
+  spreadsheetId: string,
+  item: UsageReportItem,
+  options?: { preserveAiColumnsIfEmpty?: boolean }
+): Promise<void> {
   if (token === 'mock_demo_token') {
     const list = getMockData<UsageReportItem[]>('mock_db_laporan', []);
     const idx = list.findIndex(i => i.id === item.id);
@@ -4140,21 +4264,53 @@ export async function updateUsageItem(token: string, spreadsheetId: string, item
   item.timestamp = nowTimestamp;
 
   const sheetRowIdx = rowIdx + 1;
-  const rowData = buildLaporanRowForHeaders(liveHeaders, item, nowTimestamp);
+  const shouldSkipAiCols =
+    Boolean(options?.preserveAiColumnsIfEmpty) &&
+    !String(item.bbmVerified || '').trim() &&
+    !String(item.nonBbmVerified || '').trim() &&
+    !String(item.noTransaksiBBM || '').trim();
 
-  const updateRes = await putSheetRowSafe(
-    token,
-    spreadsheetId,
-    'Laporan',
-    sheetRowIdx,
-    rowData
-  );
+  if (shouldSkipAiCols) {
+    const targetedRanges = buildTargetedLaporanColumnRanges(
+      liveHeaders,
+      sheetRowIdx,
+      item,
+      nowTimestamp,
+      'EXCLUDE_AI_COLS'
+    );
+    const updateRes = await fetch(
+      `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values:batchUpdate`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          valueInputOption: 'USER_ENTERED',
+          data: targetedRanges
+        })
+      }
+    );
+    if (!updateRes.ok) {
+      throw new Error('Gagal mengupdate item laporan.');
+    }
+  } else {
+    const rowData = buildLaporanRowForHeaders(liveHeaders, item, nowTimestamp);
+    const updateRes = await putSheetRowSafe(
+      token,
+      spreadsheetId,
+      'Laporan',
+      sheetRowIdx,
+      rowData
+    );
 
-  if (!updateRes.ok) {
-    throw new Error('Gagal mengupdate item laporan.');
+    if (!updateRes.ok) {
+      throw new Error('Gagal mengupdate item laporan.');
+    }
   }
 
-  patchClientUsageCachesOnUpsert([item]);
+  patchClientUsageCachesOnUpsert([item], { preserveAiWhenEmpty: shouldSkipAiCols });
   notifyServerUsageCachePatched({
     spreadsheetId,
     action: 'upsert',
@@ -4167,10 +4323,12 @@ export async function updateUsageItem(token: string, spreadsheetId: string, item
 export async function batchUpdateUsageItems(
   token: string,
   spreadsheetId: string,
-  items: UsageReportItem[]
+  items: UsageReportItem[],
+  options?: { reviewOnly?: boolean }
 ): Promise<void> {
   if (!items || items.length === 0) return;
-  if (items.length === 1) {
+  const reviewOnly = Boolean(options?.reviewOnly);
+  if (items.length === 1 && !reviewOnly) {
     return updateUsageItem(token, spreadsheetId, items[0]);
   }
 
@@ -4281,12 +4439,17 @@ export async function batchUpdateUsageItems(
     item.timestamp = nowTimestamp;
 
     const sheetRowIdx = foundRowIdx + 1;
-    const rowData = buildLaporanRowForHeaders(liveHeaders, item, nowTimestamp);
-
-    batchData.push({
-      range: `Laporan!${sheetRowIdx}:${sheetRowIdx}`,
-      values: [rowData]
-    });
+    if (reviewOnly) {
+      batchData.push(
+        ...buildTargetedLaporanColumnRanges(liveHeaders, sheetRowIdx, item, nowTimestamp, 'REVIEW_ONLY')
+      );
+    } else {
+      const rowData = buildLaporanRowForHeaders(liveHeaders, item, nowTimestamp);
+      batchData.push({
+        range: `Laporan!${sheetRowIdx}:${sheetRowIdx}`,
+        values: [rowData]
+      });
+    }
   }
 
   // 2. Commit all matched rows atomically in 1 batchUpdate call
@@ -4327,10 +4490,12 @@ export async function batchUpdateUsageItems(
 
   // 3. Fallback individually only for any item whose ID wasn't in column A
   for (const unmatched of unmatchedItems) {
-    await updateUsageItem(token, spreadsheetId, unmatched);
+    await updateUsageItem(token, spreadsheetId, unmatched, {
+      preserveAiColumnsIfEmpty: reviewOnly
+    });
   }
 
-  patchClientUsageCachesOnUpsert(items);
+  patchClientUsageCachesOnUpsert(items, { preserveAiWhenEmpty: reviewOnly });
   notifyServerUsageCachePatched({
     spreadsheetId,
     action: 'batch_upsert',

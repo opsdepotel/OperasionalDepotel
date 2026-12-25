@@ -4179,6 +4179,13 @@ export default function App() {
   };
 
   const handleUpdateUsageItem = async (updatedItem: UsageReportItem) => {
+    const prevItemBeforeEdit = usageItems.find(i => i.id === updatedItem.id);
+    const didChangeReceiptOrNominal =
+      !prevItemBeforeEdit ||
+      prevItemBeforeEdit.nominal !== updatedItem.nominal ||
+      prevItemBeforeEdit.buktiFileId !== updatedItem.buktiFileId ||
+      prevItemBeforeEdit.buktiUrl !== updatedItem.buktiUrl ||
+      Boolean(prevItemBeforeEdit.isBBM) !== Boolean(updatedItem.isBBM);
     const updatedUsageItems = usageItems.map(i => i.id === updatedItem.id ? updatedItem : i);
     setUsageItems(updatedUsageItems);
 
@@ -4257,7 +4264,9 @@ export default function App() {
 
     const success = await runGoogleAction(
       async () => {
-        await updateUsageItem(currentToken, currentSheetId, updatedItem);
+        await updateUsageItem(currentToken, currentSheetId, updatedItem, {
+          preserveAiColumnsIfEmpty: !didChangeReceiptOrNominal
+        });
         if (updatedReq) {
           await updateBudgetRequest(currentToken, currentSheetId, updatedReq);
         }
@@ -5147,7 +5156,9 @@ export default function App() {
       }
 
       if (itemsToBatchUpdate.length > 0) {
-        await batchUpdateUsageItems(currentToken, currentSheetId, itemsToBatchUpdate);
+        await batchUpdateUsageItems(currentToken, currentSheetId, itemsToBatchUpdate, {
+          reviewOnly: true
+        });
       }
 
       if (historyLogs.length > 0) {
