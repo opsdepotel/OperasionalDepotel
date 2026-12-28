@@ -39,6 +39,7 @@ import { readServerConfig } from './expressApp.js';
 import { invalidateUsageCache } from './usageRoutes.js';
 import { invalidateHistoryCache } from './historyRoutes.js';
 import { invalidateKategoriRowsCache } from './kategoriLaporanService.js';
+import { invalidateServerSyncCache } from './syncRoutes.js';
 import {
   ItemStatus,
   OrphanCleanupExecuteResult,
@@ -1566,6 +1567,9 @@ export async function executeOrphanCleanupOperation(
     }
     if (kategoriModified) {
       invalidateKategoriRowsCache(spreadsheetId);
+    }
+    if (tabResults.some((t) => t.modified)) {
+      invalidateServerSyncCache(spreadsheetId);
     }
 
     return {

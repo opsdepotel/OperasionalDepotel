@@ -4,6 +4,7 @@ import { readServerConfig } from './expressApp.js';
 import { Role, UserProfile } from '../types.js';
 import { createSessionToken, verifySessionToken } from './sessionToken.js';
 import { invalidateServerRoleCache, seedServerRoleCacheFromUsersRows } from './authMiddleware.js';
+import { invalidateServerSyncCache } from './syncRoutes.js';
 
 export const authRouter = express.Router();
 
@@ -14,21 +15,120 @@ function normalizeHeader(h: string): string {
   return (h || '').toLowerCase().replace(/[^a-z0-9]/g, '');
 }
 
-// Server-side In-Memory Fallback Cache for Users sheet (used ONLY if live Google Sheets fetch fails)
+// Server-side In-Memory Cache for Users sheet:
+// - Warm TTL (60s) eliminates redundant Users GetValues bursts across concurrent logins/verify-session calls.
+// - Immediately invalidated on any profile/DeviceID edit via invalidateUsersSheetCache().
+// - Login always performs a live fallback re-fetch before rejecting an unrecognized user or wrong password.
 interface UsersSheetCache {
   spreadsheetId: string;
   timestamp: number;
   values: any[][];
 }
 let usersSheetCache: UsersSheetCache | null = null;
+const USERS_WARM_CACHE_TTL_MS = 60 * 1000; // 60 seconds warm cache (invalidated immediately on edits)
 const USERS_FALLBACK_CACHE_MAX_AGE_MS = 5 * 60 * 1000; // 5 minutes max fallback age on network error
+const inFlightUsersFetchBySheet = new Map<
+  string,
+  Promise<{ ok: boolean; values?: any[][]; status?: number; error?: string }>
+>();
 
 /**
- * Helper to invalidate Users sheet cache manually (e.g. when profiles are updated)
+ * Seeds the auth Users sheet cache from an already-fetched Users matrix (e.g. from /api/sync/tables).
+ */
+export function seedUsersSheetCacheFromRows(
+  spreadsheetId: string,
+  values: any[][],
+  timestamp = Date.now()
+): void {
+  if (!spreadsheetId || !Array.isArray(values) || values.length < 2) return;
+  usersSheetCache = {
+    spreadsheetId,
+    timestamp,
+    values
+  };
+}
+
+/**
+ * Helper to invalidate Users sheet cache manually (e.g. when profiles or DeviceID are updated)
  */
 export function invalidateUsersSheetCache() {
   usersSheetCache = null;
   invalidateServerRoleCache();
+  invalidateServerSyncCache(undefined, ['users']);
+}
+
+/**
+ * Shared live Google Sheets fetcher for Users with in-flight deduplication.
+ */
+async function fetchLiveUsersSheetRowsDeduped(
+  spreadsheetId: string
+): Promise<{ ok: boolean; values?: any[][]; status?: number; error?: string }> {
+  const existingFlight = inFlightUsersFetchBySheet.get(spreadsheetId);
+  if (existingFlight) {
+    return existingFlight;
+  }
+
+  const fetchPromise = (async (): Promise<{ ok: boolean; values?: any[][]; status?: number; error?: string }> => {
+    const tokenResult = await getServerAccessToken();
+    const token = tokenResult.token;
+    if (!token) {
+      return {
+        ok: false,
+        status: 503,
+        error: 'Google Auth token tidak tersedia di server. Pastikan Service Account atau OAuth telah dikonfigurasi.'
+      };
+    }
+
+    const sheetRes = await fetch(
+      `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/Users`,
+      {
+        cache: 'no-store',
+        headers: {
+          Authorization: `Bearer ${token}`
+        }
+      }
+    );
+
+    if (!sheetRes.ok) {
+      let errTxt = '';
+      try {
+        const errJson = await sheetRes.json();
+        errTxt = errJson.error?.message || JSON.stringify(errJson);
+      } catch {
+        errTxt = await sheetRes.text().catch(() => '');
+      }
+      console.error('[AuthLogin] Error reading Users sheet:', sheetRes.status, errTxt);
+      return {
+        ok: false,
+        status: 502,
+        error: 'Database operasional Google Sheets sedang tidak dapat dijangkau. Silakan periksa koneksi internet atau hubungi Administrator.'
+      };
+    }
+
+    const sheetData = await sheetRes.json();
+    const freshValues: any[][] = sheetData.values || [];
+
+    if (freshValues.length >= 2) {
+      const now = Date.now();
+      usersSheetCache = {
+        spreadsheetId,
+        timestamp: now,
+        values: freshValues
+      };
+      seedServerRoleCacheFromUsersRows(freshValues, now, { spreadsheetId });
+    }
+
+    return { ok: true, values: freshValues };
+  })();
+
+  inFlightUsersFetchBySheet.set(spreadsheetId, fetchPromise);
+  try {
+    return await fetchPromise;
+  } finally {
+    if (inFlightUsersFetchBySheet.get(spreadsheetId) === fetchPromise) {
+      inFlightUsersFetchBySheet.delete(spreadsheetId);
+    }
+  }
 }
 
 /**
@@ -74,80 +174,39 @@ authRouter.post('/login', async (req, res) => {
       ? customSheetId.trim()
       : config.spreadsheetId;
 
-    const fetchLiveUsersRows = async (): Promise<{ ok: boolean; values?: any[][]; status?: number; error?: string }> => {
-      const tokenResult = await getServerAccessToken();
-      const token = tokenResult.token;
-      if (!token) {
-        return {
-          ok: false,
-          status: 503,
-          error: 'Google Auth token tidak tersedia di server. Pastikan Service Account atau OAuth telah dikonfigurasi.'
-        };
-      }
-
-      const sheetRes = await fetch(
-        `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/Users`,
-        {
-          cache: 'no-store',
-          headers: {
-            Authorization: `Bearer ${token}`
-          }
-        }
-      );
-
-      if (!sheetRes.ok) {
-        let errTxt = '';
-        try {
-          const errJson = await sheetRes.json();
-          errTxt = errJson.error?.message || JSON.stringify(errJson);
-        } catch {
-          errTxt = await sheetRes.text().catch(() => '');
-        }
-        console.error('[AuthLogin] Error reading Users sheet:', sheetRes.status, errTxt);
-        return {
-          ok: false,
-          status: 502,
-          error: 'Database operasional Google Sheets sedang tidak dapat dijangkau. Silakan periksa koneksi internet atau hubungi Administrator.'
-        };
-      }
-
-      const sheetData = await sheetRes.json();
-      const freshValues: any[][] = sheetData.values || [];
-
-      if (freshValues.length >= 2) {
-        const now = Date.now();
-        usersSheetCache = {
-          spreadsheetId,
-          timestamp: now,
-          values: freshValues
-        };
-        seedServerRoleCacheFromUsersRows(freshValues, now);
-      }
-
-      return { ok: true, values: freshValues };
-    };
+    const fetchLiveUsersRows = () => fetchLiveUsersSheetRowsDeduped(spreadsheetId);
 
     let values: any[][] = [];
     let usedCache = false;
 
-    // 2. Always fetch LIVE Users sheet so edits in Google Sheets are reflected immediately
-    const liveRes = await fetchLiveUsersRows();
-    if (liveRes.ok && liveRes.values) {
-      values = liveRes.values;
-    } else if (
+    // 2. Use warm 60s RAM cache when fresh (invalidated immediately on edits; live retry runs if credentials don't match)
+    if (
       usersSheetCache &&
       usersSheetCache.spreadsheetId === spreadsheetId &&
-      Date.now() - usersSheetCache.timestamp < USERS_FALLBACK_CACHE_MAX_AGE_MS &&
+      Date.now() - usersSheetCache.timestamp < USERS_WARM_CACHE_TTL_MS &&
       usersSheetCache.values.length >= 2
     ) {
-      // Graceful fallback ONLY if live Google Sheets request fails transiently
       values = usersSheetCache.values;
       usedCache = true;
     } else {
-      return res.status(liveRes.status || 502).json({
-        success: false,
-        error: liveRes.error || 'Database operasional Google Sheets sedang tidak dapat dijangkau.'
-      });
+      const liveRes = await fetchLiveUsersRows();
+      if (liveRes.ok && liveRes.values) {
+        values = liveRes.values;
+      } else if (
+        usersSheetCache &&
+        usersSheetCache.spreadsheetId === spreadsheetId &&
+        Date.now() - usersSheetCache.timestamp < USERS_FALLBACK_CACHE_MAX_AGE_MS &&
+        usersSheetCache.values.length >= 2
+      ) {
+        // Graceful fallback ONLY if live Google Sheets request fails transiently
+        values = usersSheetCache.values;
+        usedCache = true;
+      } else {
+        return res.status(liveRes.status || 502).json({
+          success: false,
+          error: liveRes.error || 'Database operasional Google Sheets sedang tidak dapat dijangkau.'
+        });
+      }
     }
 
     if (values.length < 2) {
@@ -381,53 +440,46 @@ authRouter.post('/verify-session', async (req, res) => {
       ? customSheetId.trim()
       : config.spreadsheetId;
 
-    // 3. Always fetch LIVE Users sheet so edits in Google Sheets are reflected immediately
+    // 3. Use warm 60s RAM cache (invalidated immediately on any profile/DeviceID edit) or deduplicated live fetch
     const now = Date.now();
     let values: any[][] = [];
-    const sheetRes = await fetch(
-      `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/Users`,
-      {
-        cache: 'no-store',
-        headers: { Authorization: `Bearer ${token}` }
-      }
-    );
-
-    if (sheetRes.ok) {
-      const sheetData = await sheetRes.json();
-      values = sheetData.values || [];
-      if (values.length >= 2) {
-        usersSheetCache = {
-          spreadsheetId,
-          timestamp: now,
-          values
-        };
-        seedServerRoleCacheFromUsersRows(values, now);
-      }
-    } else if (
+    if (
       usersSheetCache &&
       usersSheetCache.spreadsheetId === spreadsheetId &&
-      now - usersSheetCache.timestamp < USERS_FALLBACK_CACHE_MAX_AGE_MS &&
+      now - usersSheetCache.timestamp < USERS_WARM_CACHE_TTL_MS &&
       usersSheetCache.values.length >= 2
     ) {
-      // Graceful fallback ONLY if live Google Sheets request fails transiently
       values = usersSheetCache.values;
     } else {
-      if (verifiedPayload) {
-        return res.json({
-          success: true,
-          user: {
-            userId: verifiedPayload.userId,
-            email: verifiedPayload.email,
-            role: verifiedPayload.role,
-            deviceId: verifiedPayload.deviceId
-          },
-          sessionToken
+      const liveRes = await fetchLiveUsersSheetRowsDeduped(spreadsheetId);
+      if (liveRes.ok && liveRes.values) {
+        values = liveRes.values;
+      } else if (
+        usersSheetCache &&
+        usersSheetCache.spreadsheetId === spreadsheetId &&
+        now - usersSheetCache.timestamp < USERS_FALLBACK_CACHE_MAX_AGE_MS &&
+        usersSheetCache.values.length >= 2
+      ) {
+        // Graceful fallback ONLY if live Google Sheets request fails transiently
+        values = usersSheetCache.values;
+      } else {
+        if (verifiedPayload) {
+          return res.json({
+            success: true,
+            user: {
+              userId: verifiedPayload.userId,
+              email: verifiedPayload.email,
+              role: verifiedPayload.role,
+              deviceId: verifiedPayload.deviceId
+            },
+            sessionToken
+          });
+        }
+        return res.status(liveRes.status || 502).json({
+          success: false,
+          error: 'Database operasional Google Sheets sedang tidak dapat dijangkau. Silakan coba beberapa saat lagi.'
         });
       }
-      return res.status(502).json({
-        success: false,
-        error: 'Database operasional Google Sheets sedang tidak dapat dijangkau. Silakan coba beberapa saat lagi.'
-      });
     }
 
     if (values.length < 2) {

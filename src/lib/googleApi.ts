@@ -809,7 +809,7 @@ export async function updateGlobalConfig(
 
 // Lightweight cache for actual spreadsheet tab titles so values:batchGet never fails with HTTP 400
 // due to tab naming differences (e.g. "Site" vs "SiteID" vs "Site ID") or grid-column limits (!A1:Z).
-const SHEET_TITLES_CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
+const SHEET_TITLES_CACHE_TTL_MS = 72 * 60 * 60 * 1000; // 72 hours (auto-heals immediately on HTTP 400)
 const sheetTitlesMemoryCache = new Map<string, { titles: string[]; timestamp: number }>();
 const inFlightSheetTitleRequests = new Map<string, Promise<string[] | null>>();
 
@@ -1161,6 +1161,11 @@ async function readSheetColAForSafeWrite(
       }
     }
   }
+  if (colARows.length > 1) {
+    seedSheetRowIndexFromColA(spreadsheetId, sheetTitle, colARows);
+  } else {
+    recordCachedSheetLastRow(spreadsheetId, sheetTitle, lastNonEmptyRow);
+  }
   return { lastNonEmptyRow, colARows, rowByIdUpper };
 }
 
@@ -1168,6 +1173,7 @@ async function readSheetColAForSafeWrite(
  * Executes a Google Sheets values:append strictly AFTER the last non-empty row in Column A
  * using insertDataOption=INSERT_ROWS so new rows are always inserted cleanly at the bottom
  * instead of overwriting existing rows or splitting the table at blank gaps.
+ * Uses warm cached lastNonEmptyRow when available to avoid redundant GetValues(!A:A) pre-reads.
  * If Google Sheets returns HTTP 400 due to grid limits, expands the grid (+500 rows) and retries once.
  */
 async function appendSheetRowsSafe(
@@ -1181,6 +1187,13 @@ async function appendSheetRowsSafe(
   const formattedSheet = formatA1SheetRange(sheetTitle);
   let anchorRow =
     options?.knownAnchorRow && options.knownAnchorRow >= 1 ? Math.floor(options.knownAnchorRow) : 0;
+
+  if (anchorRow < 1) {
+    const cachedLastRow = getCachedSheetLastRow(spreadsheetId, sheetTitle);
+    if (cachedLastRow >= 1) {
+      anchorRow = cachedLastRow;
+    }
+  }
 
   if (anchorRow < 1) {
     try {
@@ -1230,6 +1243,10 @@ async function appendSheetRowsSafe(
         res = await doAppend();
       }
     }
+  }
+  if (res.ok && rows.length > 0) {
+    const prevLast = getCachedSheetLastRow(spreadsheetId, sheetTitle);
+    recordCachedSheetLastRow(spreadsheetId, sheetTitle, Math.max(anchorRow, prevLast) + rows.length);
   }
   return res;
 }
@@ -2145,6 +2162,29 @@ export function notifyServerUsageCacheInvalidated(): void {
     fetch('/api/laporan/invalidate', {
       method: 'POST',
       headers: { Authorization: `Bearer ${sessionToken}` }
+    }).catch(() => {});
+  } catch {}
+}
+
+type ServerSyncTableKey = 'pengajuan' | 'laporan' | 'users' | 'site' | 'activity' | 'resetDeviceLog';
+
+export function notifyServerSyncCacheInvalidated(
+  spreadsheetId?: string,
+  tables?: ServerSyncTableKey[]
+): void {
+  const sessionToken = getStoredSessionToken();
+  if (!sessionToken || sessionToken === 'mock_demo_token') return;
+  try {
+    originalFetch('/api/sync/invalidate', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${sessionToken}`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({
+        spreadsheetId: spreadsheetId || undefined,
+        tables: Array.isArray(tables) && tables.length > 0 ? tables : undefined
+      })
     }).catch(() => {});
   } catch {}
 }
@@ -3260,66 +3300,117 @@ export async function fetchAllDatabaseTables(
       spreadsheetId,
       resolvedOpts.forceHistoryRefresh
     ).catch(() => []);
-    let resolvedTitles = await resolveSpreadsheetSheetTitles(token, spreadsheetId, false);
-    let batchEntries = buildBatchEntries(resolvedTitles);
 
-    const runBatchGet = async (entries: Array<{ key: BatchTableKey; range: string }>) => {
-      const query = entries.map(e => `ranges=${encodeURIComponent(e.range)}`).join('&');
-      return fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values:batchGet?${query}`, {
-        cache: 'no-store',
-        headers: { Authorization: `Bearer ${token}` },
-        timeout: 60000
-      });
-    };
+    let rowsByKey: Record<BatchTableKey, any[][]> | null = null;
 
-    let res = batchEntries.length > 0 ? await runBatchGet(batchEntries) : null;
+    // Attempt 1 (Shared Server Sync Cache): serves concurrent users from shared server RAM with per-table TTLs
+    // and instant invalidation on writes, while falling back transparently to direct Sheets values:batchGet on any error.
+    const sessionToken = getStoredSessionToken();
+    if (sessionToken && sessionToken !== 'mock_demo_token') {
+      try {
+        const syncParams = new URLSearchParams({
+          spreadsheetId,
+          includeSite: resolvedOpts.includeSite ? '1' : '0',
+          includeActivity: resolvedOpts.includeActivity ? '1' : '0',
+          includeResetDeviceLog: resolvedOpts.includeResetDeviceLog ? '1' : '0',
+          force: resolvedOpts.invalidateServerCache ? '1' : '0'
+        });
+        const syncRes = await fetch(`/api/sync/tables?${syncParams.toString()}`, {
+          cache: 'no-store',
+          headers: { Authorization: `Bearer ${sessionToken}` },
+          timeout: 30000
+        });
+        if (syncRes.ok) {
+          const syncJson = await syncRes.json().catch(() => null);
+          if (syncJson?.success && syncJson?.rowsByKey) {
+            if (Array.isArray(syncJson.sheetTitles) && syncJson.sheetTitles.length > 0) {
+              cacheSpreadsheetSheetTitles(spreadsheetId, syncJson.sheetTitles);
+            }
+            rowsByKey = {
+              pengajuan: Array.isArray(syncJson.rowsByKey.pengajuan) ? syncJson.rowsByKey.pengajuan : [],
+              laporan: Array.isArray(syncJson.rowsByKey.laporan) ? syncJson.rowsByKey.laporan : [],
+              users: Array.isArray(syncJson.rowsByKey.users) ? syncJson.rowsByKey.users : [],
+              site: Array.isArray(syncJson.rowsByKey.site) ? syncJson.rowsByKey.site : [],
+              activity: Array.isArray(syncJson.rowsByKey.activity) ? syncJson.rowsByKey.activity : [],
+              resetDeviceLog: Array.isArray(syncJson.rowsByKey.resetDeviceLog) ? syncJson.rowsByKey.resetDeviceLog : []
+            };
+          }
+        }
+      } catch (syncErr) {
+        console.warn('[fetchAllDatabaseTables] Shared server sync unavailable, falling back to direct Sheets batchGet:', syncErr);
+      }
+    }
 
-    // Self-healing: if cached tab names became stale (e.g. a tab was renamed in Sheets), refresh titles once and retry batchGet
-    if (res && res.status === 400) {
-      invalidateSpreadsheetSheetTitlesCache(spreadsheetId);
-      resolvedTitles = await resolveSpreadsheetSheetTitles(token, spreadsheetId, true);
-      batchEntries = buildBatchEntries(resolvedTitles);
-      if (batchEntries.length > 0) {
-        res = await runBatchGet(batchEntries);
+    // Attempt 2 (Direct Google Sheets values:batchGet fallback): guarantees 100% continuity if server cache is unavailable
+    if (!rowsByKey) {
+      let resolvedTitles = await resolveSpreadsheetSheetTitles(token, spreadsheetId, false);
+      let batchEntries = buildBatchEntries(resolvedTitles);
+
+      const runBatchGet = async (entries: Array<{ key: BatchTableKey; range: string }>) => {
+        const query = entries.map(e => `ranges=${encodeURIComponent(e.range)}`).join('&');
+        return fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values:batchGet?${query}`, {
+          cache: 'no-store',
+          headers: { Authorization: `Bearer ${token}` },
+          timeout: 60000
+        });
+      };
+
+      let res = batchEntries.length > 0 ? await runBatchGet(batchEntries) : null;
+
+      // Self-healing: if cached tab names became stale (e.g. a tab was renamed in Sheets), refresh titles once and retry batchGet
+      if (res && res.status === 400) {
+        invalidateSpreadsheetSheetTitlesCache(spreadsheetId);
+        resolvedTitles = await resolveSpreadsheetSheetTitles(token, spreadsheetId, true);
+        batchEntries = buildBatchEntries(resolvedTitles);
+        if (batchEntries.length > 0) {
+          res = await runBatchGet(batchEntries);
+        }
+      }
+
+      if (res && res.status === 401) {
+        throw new Error('[HTTP 401] Request had invalid authentication credentials.');
+      }
+
+      if (res && res.status === 429) {
+        throw new Error('[HTTP 429] Batas antrean permintaan Google Sheets sementara tercapai. Silakan tunggu beberapa detik lalu coba sinkron ulang.');
+      }
+
+      if (res && res.ok) {
+        const data = await res.json();
+        const valueRanges: { range?: string; values?: any[][] }[] = data.valueRanges || [];
+
+        const directRows: Record<BatchTableKey, any[][]> = {
+          pengajuan: [],
+          laporan: [],
+          users: [],
+          site: [],
+          activity: [],
+          resetDeviceLog: []
+        };
+
+        batchEntries.forEach((entry, idx) => {
+          directRows[entry.key] = valueRanges[idx]?.values || [];
+        });
+        rowsByKey = directRows;
       }
     }
 
     const activeHistories = await activeHistoriesPromise;
 
-    if (res && res.status === 401) {
-      throw new Error('[HTTP 401] Request had invalid authentication credentials.');
-    }
-
-    if (res && res.status === 429) {
-      throw new Error('[HTTP 429] Batas antrean permintaan Google Sheets sementara tercapai. Silakan tunggu beberapa detik lalu coba sinkron ulang.');
-    }
-
-    if (res && res.ok) {
-      const data = await res.json();
-      const valueRanges: { range?: string; values?: any[][] }[] = data.valueRanges || [];
-
-      const rowsByKey: Record<BatchTableKey, any[][]> = {
-        pengajuan: [],
-        laporan: [],
-        users: [],
-        site: [],
-        activity: [],
-        resetDeviceLog: []
-      };
-
-      batchEntries.forEach((entry, idx) => {
-        rowsByKey[entry.key] = valueRanges[idx]?.values || [];
-      });
-
+    if (rowsByKey) {
       const requests = parseSheetRows<BudgetRequest>(PENGAJUAN_HEADERS, rowsByKey.pengajuan, mapToBudgetRequest);
       seedKnownPengajuanUids(spreadsheetId, requests.map(r => r.id));
       seedLaporanHeadersFromSyncRow(spreadsheetId, rowsByKey.laporan?.[0]);
-      // OPTIMASI-2: Seed in-memory row index maps from batchGet so subsequent updates/approvals skip GET !A:A
+      // OPTIMASI-2: Seed in-memory row index & lastNonEmptyRow maps from sync so subsequent updates/appends skip GET !A:A
       seedSheetRowIndexFromTable(spreadsheetId, 'Pengajuan', rowsByKey.pengajuan, 'UID', ['id', 'pengajuanuid', 'request_uid', 'requestid']);
       seedSheetRowIndexFromTable(spreadsheetId, 'Laporan', rowsByKey.laporan, 'ItemUID', ['id', 'item_uid']);
+      seedSheetRowIndexFromTable(spreadsheetId, 'Users', rowsByKey.users, 'Email', ['email', 'userid']);
       if (resolvedOpts.includeActivity) {
         seedActivityHeadersVerifiedFromSyncRow(spreadsheetId, rowsByKey.activity?.[0]);
         seedSheetRowIndexFromTable(spreadsheetId, 'Activity', rowsByKey.activity, 'ActivityID', ['id', 'activity_id']);
+      }
+      if (resolvedOpts.includeResetDeviceLog) {
+        seedSheetRowIndexFromTable(spreadsheetId, 'ResetDeviceLog', rowsByKey.resetDeviceLog, 'LogID', ['id', 'log_id']);
       }
 
       const rawUsageItems = parseSheetRows<UsageReportItem>(LAPORAN_HEADERS, rowsByKey.laporan, mapToUsageItem).filter(
@@ -3520,11 +3611,15 @@ export async function createBudgetRequest(
       action: 'upsert_request',
       request: { id: req.id, status: req.status, userEmail: req.userEmail }
     });
+    notifyServerSyncCacheInvalidated(spreadsheetId, ['pengajuan']);
 }
 
-// OPTIMASI-2: Client in-memory Row Index Map cache { `${spreadsheetId}:${sheetNameLower}` -> Map<ID_UPPER, 0BasedRowIdx> }
+// OPTIMASI-2: Client in-memory Row Index Map & lastNonEmptyRow cache { `${spreadsheetId}:${sheetNameLower}` -> { rowsById, lastNonEmptyRow, seededAt } }
 const SHEET_ROW_INDEX_TTL_MS = 30 * 60 * 1000;
-const sheetRowIndexCache = new Map<string, { rowsById: Map<string, number>; seededAt: number }>();
+const sheetRowIndexCache = new Map<
+  string,
+  { rowsById: Map<string, number>; lastNonEmptyRow: number; seededAt: number }
+>();
 
 function getSheetRowIndexCacheKey(spreadsheetId: string, sheetName: string): string {
   return `${spreadsheetId}:${String(sheetName || '').trim().toLowerCase()}`;
@@ -3538,6 +3633,33 @@ export function parseStartRowIndexFromUpdatedRange(updatedRange?: string): numbe
   return Number.isFinite(rowNum1Based) && rowNum1Based >= 2 ? rowNum1Based - 1 : -1;
 }
 
+function getCachedSheetLastRow(spreadsheetId: string, sheetName: string): number {
+  if (!spreadsheetId || !sheetName) return 0;
+  const entry = sheetRowIndexCache.get(getSheetRowIndexCacheKey(spreadsheetId, sheetName));
+  if (!entry || Date.now() - entry.seededAt >= SHEET_ROW_INDEX_TTL_MS) {
+    return 0;
+  }
+  return Number.isFinite(entry.lastNonEmptyRow) && entry.lastNonEmptyRow >= 1 ? entry.lastNonEmptyRow : 0;
+}
+
+function recordCachedSheetLastRow(spreadsheetId: string, sheetName: string, lastRow1Based: number): void {
+  if (!spreadsheetId || !sheetName || !Number.isFinite(lastRow1Based) || lastRow1Based < 1) return;
+  const key = getSheetRowIndexCacheKey(spreadsheetId, sheetName);
+  const now = Date.now();
+  const entry = sheetRowIndexCache.get(key);
+  const safeRow = Math.floor(lastRow1Based);
+  if (entry && now - entry.seededAt < SHEET_ROW_INDEX_TTL_MS) {
+    entry.lastNonEmptyRow = Math.max(entry.lastNonEmptyRow || 1, safeRow);
+    entry.seededAt = now;
+  } else {
+    sheetRowIndexCache.set(key, {
+      rowsById: new Map<string, number>(),
+      lastNonEmptyRow: safeRow,
+      seededAt: now
+    });
+  }
+}
+
 function seedSheetRowIndexFromTable(
   spreadsheetId: string,
   sheetName: string,
@@ -3545,7 +3667,7 @@ function seedSheetRowIndexFromTable(
   primaryHeader: string,
   fallbackHeaders: string[] = []
 ): void {
-  if (!spreadsheetId || !sheetName || !Array.isArray(rows) || rows.length <= 1) return;
+  if (!spreadsheetId || !sheetName || !Array.isArray(rows) || rows.length === 0) return;
   const sheetHeaders = (rows[0] || []).map((h) => String(h || '').trim());
   const searchHeaders = [primaryHeader, ...fallbackHeaders].map((h) =>
     h.toLowerCase().replace(/[^a-z0-9]/g, '')
@@ -3562,14 +3684,20 @@ function seedSheetRowIndexFromTable(
   if (colIdx === -1) colIdx = 0;
 
   const map = new Map<string, number>();
+  let lastNonEmptyRow = 1;
   for (let i = 1; i < rows.length; i++) {
+    const colACell = String(rows[i]?.[0] ?? '').trim();
     const cellVal = String(rows[i]?.[colIdx] || '').trim().toUpperCase();
+    if (colACell || cellVal) {
+      lastNonEmptyRow = i + 1;
+    }
     if (cellVal) {
       map.set(cellVal, i);
     }
   }
   sheetRowIndexCache.set(getSheetRowIndexCacheKey(spreadsheetId, sheetName), {
     rowsById: map,
+    lastNonEmptyRow,
     seededAt: Date.now()
   });
 }
@@ -3579,16 +3707,21 @@ function seedSheetRowIndexFromColA(
   sheetName: string,
   colARows: any[][]
 ): void {
-  if (!spreadsheetId || !sheetName || !Array.isArray(colARows) || colARows.length <= 1) return;
+  if (!spreadsheetId || !sheetName || !Array.isArray(colARows) || colARows.length === 0) return;
   const map = new Map<string, number>();
-  for (let i = 1; i < colARows.length; i++) {
-    const cellVal = String(colARows[i]?.[0] || '').trim().toUpperCase();
-    if (cellVal) {
-      map.set(cellVal, i);
+  let lastNonEmptyRow = 1;
+  for (let i = 0; i < colARows.length; i++) {
+    const cellRaw = String(colARows[i]?.[0] || '').trim();
+    if (cellRaw) {
+      lastNonEmptyRow = i + 1;
+      if (i >= 1) {
+        map.set(cellRaw.toUpperCase(), i);
+      }
     }
   }
   sheetRowIndexCache.set(getSheetRowIndexCacheKey(spreadsheetId, sheetName), {
     rowsById: map,
+    lastNonEmptyRow,
     seededAt: Date.now()
   });
 }
@@ -3631,13 +3764,15 @@ function setCachedSheetRowIndex(
   const idUpper = String(targetValue).trim().toUpperCase();
   const entry = sheetRowIndexCache.get(key);
   const now = Date.now();
+  const rowNum1Based = rowIdx + 1;
   if (entry && now - entry.seededAt < SHEET_ROW_INDEX_TTL_MS) {
     entry.rowsById.set(idUpper, rowIdx);
+    entry.lastNonEmptyRow = Math.max(entry.lastNonEmptyRow || 1, rowNum1Based);
     entry.seededAt = now;
   } else {
     const rowsById = new Map<string, number>();
     rowsById.set(idUpper, rowIdx);
-    sheetRowIndexCache.set(key, { rowsById, seededAt: now });
+    sheetRowIndexCache.set(key, { rowsById, lastNonEmptyRow: rowNum1Based, seededAt: now });
   }
 }
 
@@ -3660,6 +3795,7 @@ function shiftOrRecordCachedRowOnInsert(
   const entry = sheetRowIndexCache.get(key);
   const now = Date.now();
   const idUpper = String(targetValue || '').trim().toUpperCase();
+  const insertedEndRow1Based = insertedRowIdx + Math.max(1, rowCount);
   if (entry && now - entry.seededAt < SHEET_ROW_INDEX_TTL_MS) {
     if (rowCount > 0 && (!idUpper || !entry.rowsById.has(idUpper))) {
       for (const [k, idx] of entry.rowsById.entries()) {
@@ -3667,6 +3803,9 @@ function shiftOrRecordCachedRowOnInsert(
           entry.rowsById.set(k, idx + rowCount);
         }
       }
+      entry.lastNonEmptyRow = Math.max((entry.lastNonEmptyRow || 1) + rowCount, insertedEndRow1Based);
+    } else {
+      entry.lastNonEmptyRow = Math.max(entry.lastNonEmptyRow || 1, insertedEndRow1Based);
     }
     if (idUpper) {
       entry.rowsById.set(idUpper, insertedRowIdx);
@@ -3675,7 +3814,7 @@ function shiftOrRecordCachedRowOnInsert(
   } else if (idUpper) {
     const rowsById = new Map<string, number>();
     rowsById.set(idUpper, insertedRowIdx);
-    sheetRowIndexCache.set(key, { rowsById, seededAt: now });
+    sheetRowIndexCache.set(key, { rowsById, lastNonEmptyRow: insertedEndRow1Based, seededAt: now });
   }
 }
 
@@ -3944,6 +4083,7 @@ export async function updateBudgetRequest(token: string, spreadsheetId: string, 
     action: 'upsert_request',
     request: { id: req.id, status: req.status, userEmail: req.userEmail }
   });
+  notifyServerSyncCacheInvalidated(spreadsheetId, ['pengajuan']);
 }
 
 // Convert 0-based column index to A1 column letter (0 -> A, 14 -> O, 16 -> Q, 26 -> AA)
@@ -4209,26 +4349,42 @@ export async function createUsageItem(token: string, spreadsheetId: string, item
   const nowTimestamp = item.timestamp ? formatTimestamp(item.timestamp) : formatTimestamp(new Date());
   item.timestamp = nowTimestamp;
 
-  // Check live Column A once for: (1) ItemUID collision safety and (2) exact bottom row anchor
-  let anchorRow = 1;
-  try {
-    const colInfo = await readSheetColAForSafeWrite(token, spreadsheetId, 'Laporan');
-    anchorRow = colInfo.lastNonEmptyRow;
+  // Use warm cached bottom-row anchor & ID map when available (saves 1 GetValues !A:A per item);
+  // falls back to live Col A scan on cold cache and always verifies live Col A on retry if append fails.
+  let anchorRow = getCachedSheetLastRow(spreadsheetId, 'Laporan');
+  if (anchorRow >= 1) {
     let finalId = String(item.id || '').trim();
-    if (!finalId || colInfo.rowByIdUpper.has(finalId.toUpperCase())) {
+    if (!finalId || getCachedSheetRowIndex(spreadsheetId, 'Laporan', finalId) >= 1) {
       let candidate = `ITEM-${Date.now()}-${Math.floor(100000 + Math.random() * 900000)}`;
       let attempts = 0;
-      while (colInfo.rowByIdUpper.has(candidate.toUpperCase()) && attempts < 20) {
+      while (getCachedSheetRowIndex(spreadsheetId, 'Laporan', candidate) >= 1 && attempts < 20) {
         candidate = `ITEM-${Date.now()}-${Math.floor(100000 + Math.random() * 900000)}`;
         attempts++;
       }
       finalId = candidate;
       item.id = finalId;
     }
-  } catch {
-    // Keep anchorRow=1 fallback; appendSheetRowsSafe still uses INSERT_ROWS
-    if (!item.id) {
-      item.id = `ITEM-${Date.now()}-${Math.floor(100000 + Math.random() * 900000)}`;
+  } else {
+    anchorRow = 1;
+    try {
+      const colInfo = await readSheetColAForSafeWrite(token, spreadsheetId, 'Laporan');
+      anchorRow = colInfo.lastNonEmptyRow;
+      let finalId = String(item.id || '').trim();
+      if (!finalId || colInfo.rowByIdUpper.has(finalId.toUpperCase())) {
+        let candidate = `ITEM-${Date.now()}-${Math.floor(100000 + Math.random() * 900000)}`;
+        let attempts = 0;
+        while (colInfo.rowByIdUpper.has(candidate.toUpperCase()) && attempts < 20) {
+          candidate = `ITEM-${Date.now()}-${Math.floor(100000 + Math.random() * 900000)}`;
+          attempts++;
+        }
+        finalId = candidate;
+        item.id = finalId;
+      }
+    } catch {
+      // Keep anchorRow=1 fallback; appendSheetRowsSafe still uses INSERT_ROWS
+      if (!item.id) {
+        item.id = `ITEM-${Date.now()}-${Math.floor(100000 + Math.random() * 900000)}`;
+      }
     }
   }
 
@@ -4292,6 +4448,7 @@ export async function createUsageItem(token: string, spreadsheetId: string, item
     },
     true
   );
+  notifyServerSyncCacheInvalidated(spreadsheetId, ['laporan']);
 }
 
 const LAPORAN_REVIEW_ONLY_HEADER_SET = new Set([
@@ -4472,6 +4629,7 @@ export async function updateUsageItem(
     item,
     rowNumber: sheetRowIdx
   });
+  notifyServerSyncCacheInvalidated(spreadsheetId, ['laporan']);
 }
 
 // Batch Update multiple Laporan Items using cached row indices (0 read requests when warm) + 1 values:batchUpdate request
@@ -4635,6 +4793,7 @@ export async function batchUpdateUsageItems(
     action: 'batch_upsert',
     items
   });
+  notifyServerSyncCacheInvalidated(spreadsheetId, ['laporan']);
 }
 
 // Delete Laporan Item
@@ -4682,6 +4841,7 @@ export async function deleteUsageItem(token: string, spreadsheetId: string, item
     action: 'delete',
     itemId
   });
+  notifyServerSyncCacheInvalidated(spreadsheetId, ['laporan']);
 }
 
 // Delete Budget Request (Pengajuan UID)
@@ -4730,6 +4890,7 @@ export async function deleteBudgetRequest(token: string, spreadsheetId: string, 
     action: 'delete_request',
     requestId
   });
+  notifyServerSyncCacheInvalidated(spreadsheetId, ['pengajuan']);
 }
 
 const ACTIVITY_HEADERS_LOCAL_TTL_MS = 24 * 60 * 60 * 1000;
@@ -5020,6 +5181,7 @@ export async function createResetDeviceLog(token: string, spreadsheetId: string,
     const txt = await appendRes.text();
     throw new Error(`Gagal menyimpan Riwayat Reset Device ID: ${txt}`);
   }
+  notifyServerSyncCacheInvalidated(spreadsheetId, ['resetDeviceLog']);
 }
 
 // Create single Item Review History
@@ -5069,22 +5231,35 @@ export async function createBatchItemReviewHistories(token: string, spreadsheetI
   const historySheetTitle = await resolveHistorySheetTitle(token, spreadsheetId);
   let rowsToAppend = rowsData;
   let logsToAppend = logs;
-  let anchorRow = 0;
+  let anchorRow = getCachedSheetLastRow(spreadsheetId, historySheetTitle);
 
-  try {
-    const colInfo = await readSheetColAForSafeWrite(token, spreadsheetId, historySheetTitle);
-    anchorRow = colInfo.lastNonEmptyRow;
+  if (anchorRow >= 1) {
+    // Fast path: warm bottom-row cache skips redundant GetValues(!A:A) while checking cached IDs
     const filteredPairs = logs
       .map((log, i) => ({ log, row: rowsData[i] }))
-      .filter(({ log }) => !log.id || !colInfo.rowByIdUpper.has(log.id.toUpperCase()));
+      .filter(({ log }) => !log.id || getCachedSheetRowIndex(spreadsheetId, historySheetTitle, log.id) < 1);
     if (filteredPairs.length === 0) {
       patchClientHistoriesOnAppend(logs);
       return;
     }
     logsToAppend = filteredPairs.map(p => p.log);
     rowsToAppend = filteredPairs.map(p => p.row);
-  } catch {
-    anchorRow = 0;
+  } else {
+    try {
+      const colInfo = await readSheetColAForSafeWrite(token, spreadsheetId, historySheetTitle);
+      anchorRow = colInfo.lastNonEmptyRow;
+      const filteredPairs = logs
+        .map((log, i) => ({ log, row: rowsData[i] }))
+        .filter(({ log }) => !log.id || !colInfo.rowByIdUpper.has(log.id.toUpperCase()));
+      if (filteredPairs.length === 0) {
+        patchClientHistoriesOnAppend(logs);
+        return;
+      }
+      logsToAppend = filteredPairs.map(p => p.log);
+      rowsToAppend = filteredPairs.map(p => p.row);
+    } catch {
+      anchorRow = 0;
+    }
   }
 
   let appendRes = await appendSheetRowsSafe(
@@ -5332,10 +5507,11 @@ export async function saveUserProfile(token: string, spreadsheetId: string, prof
     await appendSheetRowsSafe(token, spreadsheetId, 'Users', [rowData], 'USER_ENTERED');
   }
 
-  // Invalidate backend Users/Role fallback caches immediately after any profile change
+  // Invalidate backend Users/Role & shared sync caches immediately after any profile change
   if (typeof window !== 'undefined') {
     fetch('/api/auth/invalidate-users-cache', { method: 'POST' }).catch(() => {});
   }
+  notifyServerSyncCacheInvalidated(spreadsheetId, ['users']);
 }
 
 /**
@@ -5583,6 +5759,7 @@ export async function fetchSites(token: string, spreadsheetId: string): Promise<
 
 const permLogInFlightKeys = new Set<string>();
 const permLogSheetEnsuredSet = new Set<string>();
+const PERM_LOG_ENSURED_LOCAL_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 
 function sanitizePermissionSheetCell(value: unknown, maxLen = 250): string {
   const str = String(value ?? '').replace(/[\r\n\t]+/g, ' ').trim().slice(0, maxLen);
@@ -5600,6 +5777,17 @@ async function ensureDevicePermissionsLogSheet(
   if (permLogSheetEnsuredSet.has(spreadsheetId)) {
     return { ready: true, createdNow: false };
   }
+
+  const ensuredKey = `op_perm_log_sheet_ensured_v1_${spreadsheetId}`;
+  try {
+    if (typeof localStorage !== 'undefined') {
+      const ts = Number(localStorage.getItem(ensuredKey) || '0');
+      if (ts > 0 && Date.now() - ts < PERM_LOG_ENSURED_LOCAL_TTL_MS) {
+        permLogSheetEnsuredSet.add(spreadsheetId);
+        return { ready: true, createdNow: false };
+      }
+    }
+  } catch {}
 
   try {
     const titles = await resolveSpreadsheetSheetTitles(token, spreadsheetId, false);
@@ -5640,9 +5828,15 @@ async function ensureDevicePermissionsLogSheet(
         DEVICE_PERMISSIONS_LOG_HEADERS,
         'RAW'
       );
+      recordCachedSheetLastRow(spreadsheetId, DEVICE_PERMISSIONS_LOG_SHEET, 1);
     }
 
     permLogSheetEnsuredSet.add(spreadsheetId);
+    try {
+      if (typeof localStorage !== 'undefined') {
+        localStorage.setItem(ensuredKey, String(Date.now()));
+      }
+    } catch {}
     return { ready: true, createdNow };
   } catch {
     return { ready: false, createdNow: false };
@@ -5653,7 +5847,7 @@ async function fetchLatestDevicePermissionSignatureForUser(
   token: string,
   spreadsheetId: string,
   normalizedEmail: string
-): Promise<{ signature: string | null; failed: boolean }> {
+): Promise<{ signature: string | null; failed: boolean; lastNonEmptyRow?: number }> {
   try {
     // Unbounded sheet read avoids HTTP 400 if column count < L
     const range = encodeURIComponent(formatA1SheetRange(DEVICE_PERMISSIONS_LOG_SHEET));
@@ -5670,6 +5864,15 @@ async function fetchLatestDevicePermissionSignatureForUser(
 
     const data = await res.json().catch(() => null);
     const allRows: any[][] = Array.isArray(data?.values) ? data.values : [];
+    let lastNonEmptyRow = 1;
+    for (let i = allRows.length - 1; i >= 0; i--) {
+      if (String(allRows[i]?.[0] ?? '').trim()) {
+        lastNonEmptyRow = i + 1;
+        break;
+      }
+    }
+    recordCachedSheetLastRow(spreadsheetId, DEVICE_PERMISSIONS_LOG_SHEET, lastNonEmptyRow);
+
     const rows: any[][] = allRows.length > 1 ? allRows.slice(1).map(r => (Array.isArray(r) ? r.slice(2, 12) : [])) : [];
 
     for (let i = rows.length - 1; i >= 0; i--) {
@@ -5687,11 +5890,11 @@ async function fetchLatestDevicePermissionSignatureForUser(
             infoBrowser: String(row?.[9] || '').trim()
           }
         );
-        return { signature: sig, failed: false };
+        return { signature: sig, failed: false, lastNonEmptyRow };
       }
     }
 
-    return { signature: null, failed: false };
+    return { signature: null, failed: false, lastNonEmptyRow };
   } catch {
     return { signature: null, failed: true };
   }
@@ -5755,6 +5958,10 @@ export async function syncDevicePermissionLogIfChanged(
 
       // 4. When local cache is empty (fresh device or cleared browser storage) and sheet already existed,
       // check the latest row in sheet once so we never write redundant duplicate rows.
+      let knownAnchorRow = sheetState.createdNow
+        ? 1
+        : getCachedSheetLastRow(spreadsheetId, DEVICE_PERMISSIONS_LOG_SHEET);
+
       if (!cachedSignature && !sheetState.createdNow) {
         const remote = await fetchLatestDevicePermissionSignatureForUser(
           token,
@@ -5763,6 +5970,9 @@ export async function syncDevicePermissionLogIfChanged(
         );
         if (remote.failed) {
           return false;
+        }
+        if (remote.lastNonEmptyRow && remote.lastNonEmptyRow >= 1) {
+          knownAnchorRow = remote.lastNonEmptyRow;
         }
         if (remote.signature === currentSignature) {
           try {
@@ -5801,7 +6011,8 @@ export async function syncDevicePermissionLogIfChanged(
         spreadsheetId,
         DEVICE_PERMISSIONS_LOG_SHEET,
         [rowData],
-        'RAW'
+        'RAW',
+        { knownAnchorRow: knownAnchorRow >= 1 ? knownAnchorRow : 1 }
       );
 
       if (!appendRes.ok) {

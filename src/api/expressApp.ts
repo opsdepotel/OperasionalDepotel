@@ -38,6 +38,7 @@ import { authRouter } from './authRoutes.js';
 import { kategoriLaporanRouter } from './kategoriLaporanRoutes.js';
 import { archiveRouter } from './archiveRoutes.js';
 import { orphanCleanupRouter } from './orphanCleanupRoutes.js';
+import { syncRouter, invalidateServerSyncCache } from './syncRoutes.js';
 import {
   getFewShotKategoriPromptBlock,
   syncKategoriLaporanForUsageItem
@@ -664,6 +665,10 @@ expressApp.use('/archive', archiveRouter);
 // Administrator Orphan Data Cleanup & Empty Row Compaction Endpoints (/api/admin/orphan-cleanup)
 expressApp.use('/api/admin/orphan-cleanup', orphanCleanupRouter);
 expressApp.use('/admin/orphan-cleanup', orphanCleanupRouter);
+
+// Shared Server-Side Database Sync Cache Endpoints (/api/sync/tables, /api/sync/invalidate)
+expressApp.use('/api/sync', syncRouter);
+expressApp.use('/sync', syncRouter);
 
 // AI Screen Recapture & Spoofing Detection Endpoint
 const handleCheckScreenRecapture = async (req: express.Request, res: express.Response) => {
@@ -2273,6 +2278,7 @@ async function updateLaporanBbmVerifiedOnServer(params: {
         shouldClearNoTransaksi,
         params.itemMetadata
       );
+      invalidateServerSyncCache(targetSpreadsheetId, ['laporan']);
       return true;
     }
     return false;

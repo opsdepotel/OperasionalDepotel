@@ -22,6 +22,7 @@ import {
   KATEGORI_LAPORAN_SHEET,
   invalidateKategoriRowsCache
 } from './kategoriLaporanService.js';
+import { invalidateServerSyncCache } from './syncRoutes.js';
 import {
   deleteSharedServerCache,
   getSharedServerCache,
@@ -2029,6 +2030,7 @@ export async function executeArchiveOperation(
       await appendRowsChunked(token, sid, ARCHIVE_META_SHEET, [archiveBatchToRow(batch)]);
 
       invalidateArchiveCaches(sid);
+      invalidateServerSyncCache(sid, ['activity', 'resetDeviceLog']);
       const updatedSummary = await getArchiveSummary(sid, true);
 
       return {
@@ -2187,6 +2189,7 @@ export async function executeArchiveOperation(
     invalidateHistoryCache(sid);
     invalidateKategoriRowsCache(sid);
     invalidateArchiveCaches(sid);
+    invalidateServerSyncCache(sid);
 
     const updatedSummary = await getArchiveSummary(sid, true);
     return {
