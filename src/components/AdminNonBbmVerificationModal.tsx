@@ -212,6 +212,39 @@ const KATEGORI_STATUS_BADGE: Record<string, string> = {
   PERLU_CEK: 'bg-amber-50 text-amber-800 border-amber-200',
 };
 
+function getUidStatusMeta(status?: RequestStatus): { label: string; className: string } {
+  switch (status) {
+    case RequestStatus.PENDING_APPROVAL:
+      return { label: 'PENDING APPROVAL', className: 'bg-amber-50 text-amber-800 border-amber-200' };
+    case RequestStatus.PARTIALLY_APPROVED:
+      return { label: 'DISETUJUI SEBAGIAN', className: 'bg-blue-50 text-blue-700 border-blue-200' };
+    case RequestStatus.APPROVED:
+      return { label: 'DISETUJUI', className: 'bg-blue-50 text-blue-700 border-blue-200' };
+    case RequestStatus.PENDING_PENGAJUAN_TRANSFER:
+      return { label: 'MENUNGGU TRANSFER', className: 'bg-amber-50 text-amber-800 border-amber-200' };
+    case RequestStatus.PENDING_TALANGAN_TRANSFER:
+      return { label: 'MENUNGGU REIMBURSE', className: 'bg-orange-50 text-orange-800 border-orange-200' };
+    case RequestStatus.TRANSFERRED:
+      return { label: 'SUDAH DITRANSFER', className: 'bg-purple-50 text-purple-800 border-purple-200' };
+    case RequestStatus.TRANSFER_BERTAHAP:
+      return { label: 'TRANSFER BERTAHAP', className: 'bg-fuchsia-50 text-fuchsia-800 border-fuchsia-200' };
+    case RequestStatus.REPORTING:
+      return { label: 'PROSES LAPORAN', className: 'bg-sky-50 text-sky-800 border-sky-200' };
+    case RequestStatus.REVIEW_MANAGER:
+      return { label: 'REVIEW MANAGER', className: 'bg-cyan-50 text-cyan-800 border-cyan-200' };
+    case RequestStatus.REVIEW_ADMIN:
+      return { label: 'REVIEW FINANCE', className: 'bg-indigo-50 text-indigo-800 border-indigo-200' };
+    case RequestStatus.CLOSED:
+      return { label: 'CLOSED', className: 'bg-emerald-50 text-emerald-800 border-emerald-200' };
+    case RequestStatus.REJECTED:
+      return { label: 'DITOLAK', className: 'bg-rose-50 text-rose-700 border-rose-200' };
+    case RequestStatus.CANCELLED:
+      return { label: 'DIBATALKAN', className: 'bg-slate-100 text-slate-600 border-slate-300' };
+    default:
+      return { label: 'STATUS TIDAK DITEMUKAN', className: 'bg-slate-100 text-slate-500 border-slate-200' };
+  }
+}
+
 function inferSubItemCategoryLabel(
   sub: { jenis?: string; kategori?: string; catatan?: string; isToll?: boolean },
   parentKeterangan?: string,
@@ -511,6 +544,8 @@ export const AdminNonBbmVerificationModal: React.FC<AdminNonBbmVerificationModal
         .join(' ');
       const haystack = [
         item.requestId,
+        req?.status || '',
+        getUidStatusMeta(req?.status).label,
         item.id,
         item.keterangan,
         item.tanggalPenggunaan,
@@ -1015,6 +1050,19 @@ export const AdminNonBbmVerificationModal: React.FC<AdminNonBbmVerificationModal
                           {formatDisplayDate(item.tanggalPenggunaan)}
                         </span>
                       </div>
+                      {(() => {
+                        const uidStatus = getUidStatusMeta(req?.status);
+                        return (
+                          <div className="pt-0.5">
+                            <span
+                              className={`inline-flex items-center text-[9px] font-bold px-1.5 py-0.5 rounded border tracking-wide uppercase ${uidStatus.className}`}
+                              title={req?.status ? `Status UID: ${req.status}` : 'Data induk Pengajuan belum termuat'}
+                            >
+                              {uidStatus.label}
+                            </span>
+                          </div>
+                        );
+                      })()}
                       <p className="text-xs font-bold text-slate-900">
                         {item.keterangan || '(Tanpa keterangan)'}
                       </p>

@@ -3,7 +3,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React from 'react';
+import React, { useState } from 'react';
+import type { ArchiveRollupSummary } from '../../types';
 import {
   Clock,
   CheckCircle2,
@@ -51,6 +52,7 @@ export interface DirekturDashboardViewProps {
   onOpenResponseTimeModal: () => void;
   formatIDR: (num: any) => string;
   renderVehicleFuelAnalysisCard: (cardId: string, extraClassName?: string) => React.ReactNode;
+  archiveSummary?: ArchiveRollupSummary | null;
 }
 
 export const DirekturDashboardView: React.FC<DirekturDashboardViewProps> = ({
@@ -69,8 +71,10 @@ export const DirekturDashboardView: React.FC<DirekturDashboardViewProps> = ({
   onOpenUserUidMonitoringModal,
   onOpenResponseTimeModal,
   formatIDR,
-  renderVehicleFuelAnalysisCard
+  renderVehicleFuelAnalysisCard,
+  archiveSummary = null
 }) => {
+  const [reconciliationMode, setReconciliationMode] = useState<'CUMULATIVE' | 'ACTIVE'>('CUMULATIVE');
   const {
     pendingBudgetReview,
     pendingReportReview,
@@ -504,41 +508,97 @@ export const DirekturDashboardView: React.FC<DirekturDashboardViewProps> = ({
           {renderVehicleFuelAnalysisCard('direktur-vehicle-fuel-analysis-card')}
 
           {/* Total Financial Summary Card */}
-          <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm space-y-3">
-            <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">IKHTISAR REKONSILIASI KEUANGAN</p>
-            <div className="grid grid-cols-2 gap-4 pt-2 border-t border-slate-100">
-              <div>
-                <span className="text-[9px] text-slate-400 block font-semibold uppercase tracking-wider">Total Pengajuan</span>
-                <span className="text-base font-extrabold font-display text-slate-800 mt-0.5 block">
-                  {formatIDR(totalPengajuan)}
-                </span>
-              </div>
-              <div>
-                <span className="text-[9px] text-slate-400 block font-semibold uppercase tracking-wider">Total Dana Ditransfer</span>
-                <span className="text-base font-extrabold font-display text-indigo-600 mt-0.5 block">
-                  {formatIDR(totalTransferred)}
-                </span>
-              </div>
-              <div className="col-span-2 grid grid-cols-2 gap-4 pt-3 border-t border-slate-100">
-                <div>
-                  <span className="text-[9px] text-slate-400 block font-semibold uppercase tracking-wider">
-                    Total Closing Terverifikasi
-                  </span>
-                  <span className="text-base font-extrabold font-display text-emerald-600 mt-0.5 block">
-                    {formatIDR(totalClosed)}
-                  </span>
+          {(() => {
+            const hasFinancialArchive = Boolean(archiveSummary && archiveSummary.financialBatchCount > 0);
+            const isCumulative = hasFinancialArchive && reconciliationMode === 'CUMULATIVE';
+            const displayPengajuan = isCumulative
+              ? totalPengajuan + (archiveSummary!.archivedTotalPengajuan || 0)
+              : totalPengajuan;
+            const displayTransferred = isCumulative
+              ? totalTransferred - (archiveSummary!.totalCarryForwardAmount || 0) + (archiveSummary!.archivedTotalTransferred || 0)
+              : totalTransferred;
+            const displayClosed = isCumulative
+              ? totalClosed + (archiveSummary!.archivedTotalClosed || 0)
+              : totalClosed;
+            const displaySelisih = displayTransferred - displayClosed;
+
+            return (
+              <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm space-y-3">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <div>
+                    <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">
+                      IKHTISAR REKONSILIASI KEUANGAN
+                    </p>
+                    {hasFinancialArchive && (
+                      <p className="text-[10px] text-slate-500 mt-0.5">
+                        {isCumulative
+                          ? `Akumulasi Aktif + ${archiveSummary!.financialBatchCount} Batch Arsip (${(archiveSummary!.archivedClosedCount + archiveSummary!.archivedCancelledCount).toLocaleString('id-ID')} UID)`
+                          : 'Menampilkan transaksi aktif pada database berjalan'}
+                      </p>
+                    )}
+                  </div>
+                  {hasFinancialArchive && (
+                    <div className="inline-flex items-center bg-slate-100 p-0.5 rounded-lg border border-slate-200/80 text-[10px] font-bold">
+                      <button
+                        type="button"
+                        onClick={() => setReconciliationMode('CUMULATIVE')}
+                        className={`px-2.5 py-1 rounded-md transition-all cursor-pointer ${
+                          reconciliationMode === 'CUMULATIVE'
+                            ? 'bg-white text-indigo-700 shadow-2xs'
+                            : 'text-slate-500 hover:text-slate-800'
+                        }`}
+                      >
+                        Semua Periode
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setReconciliationMode('ACTIVE')}
+                        className={`px-2.5 py-1 rounded-md transition-all cursor-pointer ${
+                          reconciliationMode === 'ACTIVE'
+                            ? 'bg-white text-indigo-700 shadow-2xs'
+                            : 'text-slate-500 hover:text-slate-800'
+                        }`}
+                      >
+                        Periode Aktif
+                      </button>
+                    </div>
+                  )}
                 </div>
-                <div>
-                  <span className="text-[9px] text-slate-400 block font-semibold uppercase tracking-wider">
-                    Selisih Belum Closing
-                  </span>
-                  <span className="text-base font-extrabold font-display text-amber-600 mt-0.5 block">
-                    {formatIDR(totalTransferred - totalClosed)}
-                  </span>
+                <div className="grid grid-cols-2 gap-4 pt-2 border-t border-slate-100">
+                  <div>
+                    <span className="text-[9px] text-slate-400 block font-semibold uppercase tracking-wider">Total Pengajuan</span>
+                    <span className="text-base font-extrabold font-display text-slate-800 mt-0.5 block">
+                      {formatIDR(displayPengajuan)}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-[9px] text-slate-400 block font-semibold uppercase tracking-wider">Total Dana Ditransfer</span>
+                    <span className="text-base font-extrabold font-display text-indigo-600 mt-0.5 block">
+                      {formatIDR(displayTransferred)}
+                    </span>
+                  </div>
+                  <div className="col-span-2 grid grid-cols-2 gap-4 pt-3 border-t border-slate-100">
+                    <div>
+                      <span className="text-[9px] text-slate-400 block font-semibold uppercase tracking-wider">
+                        Total Closing Terverifikasi
+                      </span>
+                      <span className="text-base font-extrabold font-display text-emerald-600 mt-0.5 block">
+                        {formatIDR(displayClosed)}
+                      </span>
+                    </div>
+                    <div>
+                      <span className="text-[9px] text-slate-400 block font-semibold uppercase tracking-wider">
+                        Selisih Belum Closing
+                      </span>
+                      <span className="text-base font-extrabold font-display text-amber-600 mt-0.5 block">
+                        {formatIDR(displaySelisih)}
+                      </span>
+                    </div>
+                  </div>
                 </div>
               </div>
-            </div>
-          </div>
+            );
+          })()}
         </div>
       )}
     </>

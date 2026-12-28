@@ -83,7 +83,8 @@ import { triggerKategoriLaporanSyncForItem, triggerKategoriLaporanDelete } from 
 import { BbmVehicleType } from './lib/bbmReceiptVerificationLogic';
 import { summarizeUidReceiptAiChecks } from './lib/userReceiptAiSummary';
 import { sanitizePlatNomor, buildKnownPlatIndex } from './lib/platNomorUtils';
-import { BudgetRequest, UsageReportItem, UserProfile, Role, RequestStatus, ItemStatus, SiteInfo, UserActivity, ResetDeviceLog, ItemReviewHistory, formatTimestamp } from './types';
+import { BudgetRequest, UsageReportItem, UserProfile, Role, RequestStatus, ItemStatus, SiteInfo, UserActivity, ResetDeviceLog, ItemReviewHistory, ArchiveRollupSummary, ArchivedBudgetRequestRecord, formatTimestamp } from './types';
+import { fetchArchiveSummary, searchArchivedFinancial, fetchArchivedRequestDetail, clearArchiveClientCache } from './lib/archiveClient';
 import { validateDeviceAccessAndBind, requestPersistentStorage, isMobileDevice, generateHardwareFingerprint, isCurrentDeviceValidForUserSync, getBrowserAgnosticHardwareSignature } from './lib/deviceUtils';
 import { safeSetItem, safeSetJson } from './lib/storage';
 import {
@@ -162,7 +163,7 @@ import {
   Briefcase, MessageSquare, ExternalLink, CheckSquare, XCircle, ArrowRight, Edit2,
   Database, ArrowLeft, ArrowRightLeft, Paperclip, Filter, Fuel, X,
   Settings, LogOut, ShieldCheck, History, UserCheck, ShieldAlert, Share2, UploadCloud,
-  ChevronDown, ChevronUp, ChevronLeft, ChevronRight, Smartphone
+  ChevronDown, ChevronUp, ChevronLeft, ChevronRight, Smartphone, Archive, Loader2
 } from 'lucide-react';
 
 export const isOpBiasaRequest = (req: BudgetRequest) => {
@@ -787,9 +788,61 @@ export default function App() {
   const [isDiomsLogoModalOpen, setIsDiomsLogoModalOpen] = useState(false);
   const [previewDocument, setPreviewDocument] = useState<{ url: string; fileId?: string; title: string } | null>(null);
 
+  // Archive Roll-up Summary & View-Only Financial Archive browsing state
+  const [archiveSummary, setArchiveSummary] = useState<ArchiveRollupSummary | null>(null);
+  const [showArchivedInList, setShowArchivedInList] = useState(false);
+  const [archivedRequestsResult, setArchivedRequestsResult] = useState<ArchivedBudgetRequestRecord[]>([]);
+  const [isSearchingArchiveList, setIsSearchingArchiveList] = useState(false);
+  const [archiveListError, setArchiveListError] = useState<string | null>(null);
+  const [archiveListSearchedOnce, setArchiveListSearchedOnce] = useState(false);
+  const [activeArchivedDetail, setActiveArchivedDetail] = useState<{
+    request: ArchivedBudgetRequestRecord;
+    usageItems: UsageReportItem[];
+    histories: ItemReviewHistory[];
+  } | null>(null);
+  const [isLoadingArchivedDetailUid, setIsLoadingArchivedDetailUid] = useState<string | null>(null);
+
+  // Load Archive Roll-up Summary once authenticated or spreadsheetId changes
+  useEffect(() => {
+    if (!userProfile?.email) {
+      setArchiveSummary(null);
+      return;
+    }
+    let active = true;
+    fetchArchiveSummary(spreadsheetId || undefined)
+      .then((summary) => {
+        if (active && summary) setArchiveSummary(summary);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [userProfile?.email, spreadsheetId]);
+
+  const handleOpenArchivedRequestDetail = useCallback(async (archReq: ArchivedBudgetRequestRecord) => {
+    if (!archReq?.id) return;
+    setIsLoadingArchivedDetailUid(archReq.id);
+    setArchiveListError(null);
+    try {
+      const detail = await fetchArchivedRequestDetail(
+        archReq.id,
+        spreadsheetId || undefined,
+        archReq.archiveSpreadsheetId || undefined
+      );
+      setSelectedRequest(null);
+      setActiveArchivedDetail(detail);
+      setActiveView('report-usage');
+    } catch (err: any) {
+      setArchiveListError(err?.message || `Gagal membuka detail arsip UID ${archReq.id}.`);
+    } finally {
+      setIsLoadingArchivedDetailUid(null);
+    }
+  }, [spreadsheetId]);
+
   // Mobile Device Back Button Navigation Shortcuts
   useBackHandler(activeView !== 'dashboard', () => setActiveView('dashboard'), 'activeView');
   useBackHandler(!!selectedRequest, () => setSelectedRequest(null), 'selectedRequest');
+  useBackHandler(!!activeArchivedDetail, () => setActiveArchivedDetail(null), 'activeArchivedDetail');
   useBackHandler(!!reviewBudgetReq, () => setReviewBudgetReq(null), 'reviewBudgetReq');
   useBackHandler(!!reviewReportReq, () => setReviewReportReq(null), 'reviewReportReq');
   useBackHandler(!!transferReq, () => setTransferReq(null), 'transferReq');
@@ -865,6 +918,35 @@ export default function App() {
   const [searchQuery, setSearchQuery] = useState('');
   const deferredSearchQuery = useDeferredValue(searchQuery);
   const [statusFilter, setStatusFilter] = useState<string>('ALL');
+
+  // Reset inline archive search results when returning to dashboard
+  useEffect(() => {
+    if (statusFilter === 'ALL') {
+      setShowArchivedInList(false);
+      setArchiveListError(null);
+    }
+  }, [statusFilter]);
+
+  const handleSearchArchiveList = useCallback(async (overrideQuery?: string) => {
+    const q = (overrideQuery !== undefined ? overrideQuery : searchQuery).trim();
+    setShowArchivedInList(true);
+    setIsSearchingArchiveList(true);
+    setArchiveListError(null);
+    try {
+      const res = await searchArchivedFinancial({
+        spreadsheetId: spreadsheetId || undefined,
+        query: q || undefined,
+        status: statusFilter === 'CLOSED' ? 'CLOSED' : undefined,
+        limit: 250
+      });
+      setArchivedRequestsResult(res.data || []);
+      setArchiveListSearchedOnce(true);
+    } catch (err: any) {
+      setArchiveListError(err?.message || 'Gagal mencari data pada arsip finansial.');
+    } finally {
+      setIsSearchingArchiveList(false);
+    }
+  }, [searchQuery, spreadsheetId, statusFilter]);
   const [dashboardTab, setDashboardTab] = useState<'APPROVAL' | 'SUBMISSION'>(() => {
     try {
       const saved = localStorage.getItem('applet_last_dashboard_tab');
@@ -6439,11 +6521,11 @@ export default function App() {
               profiles={profiles}
             />
           </Suspense>
-        ) : activeView === 'report-usage' && selectedRequest ? (
+        ) : activeView === 'report-usage' && (selectedRequest || activeArchivedDetail) ? (
           <Suspense fallback={ViewSuspenseFallback}>
             <UsageReportForm
-              request={selectedRequest}
-              items={usageItems}
+              request={activeArchivedDetail ? activeArchivedDetail.request : selectedRequest!}
+              items={activeArchivedDetail ? activeArchivedDetail.usageItems : usageItems}
               googleToken={token || ''}
               driveFolderId={driveFolderId || ''}
               onAddItem={handleAddUsageItem}
@@ -6453,6 +6535,7 @@ export default function App() {
               onSubmitReview={handleReviewUsageItems}
               onClose={() => {
                 setSelectedRequest(null);
+                setActiveArchivedDetail(null);
                 setActiveView('dashboard');
               }}
               role={activeRole}
@@ -6461,15 +6544,18 @@ export default function App() {
               activities={activities}
               profiles={profiles}
               requests={requests}
-              histories={itemReviewHistories}
+              histories={activeArchivedDetail ? activeArchivedDetail.histories : itemReviewHistories}
               onPreviewDocument={setPreviewDocument}
               userProfile={userProfile}
-              offlineUsageItems={offlineUsageList}
+              offlineUsageItems={activeArchivedDetail ? [] : offlineUsageList}
               onRefreshOfflineQueues={refreshOfflineQueues}
               onSyncOffline={syncOfflineReports}
               isSyncingOffline={isSyncingOfflineReports}
               onPostSaveBbmVerified={handlePostSaveBbmVerified}
               onPostSaveNonBbmVerified={handlePostSaveNonBbmVerified}
+              readOnlyArchive={!!activeArchivedDetail}
+              archiveFileName={activeArchivedDetail?.request?.archiveFileName}
+              archiveCutoffDate={activeArchivedDetail?.request?.archiveCutoffDate}
             />
           </Suspense>
         ) : activeView === 'adjustment' && userProfile ? (
@@ -6533,6 +6619,8 @@ export default function App() {
               onUpdateActivity={handleUpdateActivity}
               onSaveManualActivity={handleSaveManualActivity}
               onBack={() => setActiveView('dashboard')}
+              spreadsheetId={spreadsheetId}
+              archiveSummary={archiveSummary}
             />
           </Suspense>
         ) : activeView === 'push-test' && userProfile ? (
@@ -6728,6 +6816,27 @@ export default function App() {
                         }).catch(() => {});
                       }
                     }}
+                    archiveSummary={archiveSummary}
+                    onArchiveCompleted={(summary) => {
+                      setArchiveSummary(summary);
+                      clearArchiveClientCache();
+                      setArchivedRequestsResult([]);
+                      setArchiveListSearchedOnce(false);
+                      if (token) {
+                        handleManualRefresh({
+                          bypassCooldown: true,
+                          forceFull: true
+                        }).catch(() => {});
+                      }
+                    }}
+                    onOrphanCleanupCompleted={() => {
+                      if (token) {
+                        handleManualRefresh({
+                          bypassCooldown: true,
+                          forceFull: true
+                        }).catch(() => {});
+                      }
+                    }}
                   />
                 </Suspense>
               </>
@@ -6788,6 +6897,53 @@ export default function App() {
                           >
                             <X className="w-3.5 h-3.5" />
                           </button>
+                        )}
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <button
+                            type="button"
+                            onClick={() => handleSearchArchiveList(searchQuery)}
+                            disabled={isSearchingArchiveList}
+                            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-[11px] font-bold border transition-all cursor-pointer disabled:opacity-60 ${
+                              showArchivedInList
+                                ? 'bg-amber-600 text-white border-amber-600 shadow-2xs'
+                                : 'bg-amber-50 hover:bg-amber-100 text-amber-900 border-amber-200'
+                            }`}
+                          >
+                            {isSearchingArchiveList ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            ) : (
+                              <Archive className="w-3.5 h-3.5" />
+                            )}
+                            <span>
+                              {showArchivedInList
+                                ? (searchQuery.trim() ? 'Cari Ulang di Arsip (View Only)' : 'Muat Ulang Data Arsip (View Only)')
+                                : 'Cari di Data Arsip (View Only)'}
+                            </span>
+                            {(archiveSummary?.totalArchivedFinancialUids || 0) > 0 && (
+                              <span className={`px-1.5 py-0.5 rounded text-[9px] font-mono ${
+                                showArchivedInList ? 'bg-amber-700 text-amber-100' : 'bg-amber-200/70 text-amber-900'
+                              }`}>
+                                {archiveSummary?.totalArchivedFinancialUids} UID
+                              </span>
+                            )}
+                          </button>
+                          {showArchivedInList && (
+                            <button
+                              type="button"
+                              onClick={() => setShowArchivedInList(false)}
+                              className="text-[11px] font-bold text-slate-500 hover:text-slate-800 px-2 py-1 rounded-lg hover:bg-slate-100 cursor-pointer"
+                            >
+                              Tutup Arsip
+                            </button>
+                          )}
+                        </div>
+                        {archiveSummary && archiveSummary.financialBatchCount > 0 && (
+                          <span className="text-[10px] text-slate-500 font-medium">
+                            {archiveSummary.financialBatchCount} file arsip finansial tersedia
+                          </span>
                         )}
                       </div>
 
@@ -7043,10 +7199,21 @@ export default function App() {
 
                     {/* Request Cards Grid */}
                     {displayedRequests.length === 0 ? (
-                      <div className="bg-slate-50 border border-slate-150 rounded-2xl py-12 px-4 text-center text-slate-400 text-xs font-medium">
-                        <ClipboardList className="w-10 h-10 text-slate-300 mx-auto mb-2.5" />
-                        <p>Tidak ditemukan pengajuan dana.</p>
-                        <p className="text-[10px] text-slate-400 mt-1">Sesuaikan filter status atau cari kata kunci lain.</p>
+                      <div className="bg-slate-50 border border-slate-150 rounded-2xl py-10 px-4 text-center text-slate-400 text-xs font-medium space-y-2.5">
+                        <ClipboardList className="w-10 h-10 text-slate-300 mx-auto" />
+                        <div>
+                          <p>Tidak ditemukan pengajuan dana pada data aktif.</p>
+                          <p className="text-[10px] text-slate-400 mt-1">Sesuaikan filter status, kata kunci, atau cek di Data Arsip (UID &gt;60 hari).</p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => handleSearchArchiveList(searchQuery)}
+                          disabled={isSearchingArchiveList}
+                          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold shadow-sm transition-all cursor-pointer disabled:opacity-60"
+                        >
+                          {isSearchingArchiveList ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Archive className="w-3.5 h-3.5" />}
+                          <span>Cari di Data Arsip (View Only)</span>
+                        </button>
                       </div>
                     ) : (
                       <div className="space-y-3">
@@ -8163,6 +8330,130 @@ export default function App() {
                         )}
                       </div>
                     )}
+
+                    {/* View-Only Archived Financial UIDs Section */}
+                    {showArchivedInList && (
+                      <div className="mt-4 pt-4 border-t-2 border-dashed border-amber-200 space-y-3">
+                        <div className="flex items-center justify-between gap-2 flex-wrap bg-amber-50 border border-amber-200 rounded-xl px-3.5 py-2.5">
+                          <div className="flex items-center gap-2 min-w-0">
+                            <Archive className="w-4 h-4 text-amber-600 shrink-0" />
+                            <div>
+                              <h4 className="text-xs font-extrabold text-amber-950 uppercase tracking-wide">
+                                Data Arsip Finansial (View Only)
+                              </h4>
+                              <p className="text-[10px] text-amber-800">
+                                {isSearchingArchiveList
+                                  ? 'Mencari UID di file arsip...'
+                                  : `Menampilkan ${archivedRequestsResult.length} UID arsip (CLOSED / CANCELLED >60 hari) sesuai hak akses Anda.`}
+                              </p>
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => handleSearchArchiveList(searchQuery)}
+                            disabled={isSearchingArchiveList}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white hover:bg-amber-100 border border-amber-300 text-amber-900 text-[10px] font-bold cursor-pointer disabled:opacity-50"
+                          >
+                            <RefreshCw className={`w-3 h-3 ${isSearchingArchiveList ? 'animate-spin' : ''}`} />
+                            <span>Refresh Arsip</span>
+                          </button>
+                        </div>
+
+                        {archiveListError && (
+                          <div className="rounded-xl bg-rose-50 border border-rose-200 p-3 text-xs text-rose-800 font-medium">
+                            {archiveListError}
+                          </div>
+                        )}
+
+                        {isSearchingArchiveList ? (
+                          <div className="bg-white border border-amber-200 rounded-2xl py-8 text-center space-y-2">
+                            <Loader2 className="w-6 h-6 text-amber-600 animate-spin mx-auto" />
+                            <p className="text-xs text-slate-600 font-semibold">Membaca Spreadsheet Arsip...</p>
+                          </div>
+                        ) : archiveListSearchedOnce && archivedRequestsResult.length === 0 ? (
+                          <div className="bg-slate-50 border border-slate-200 rounded-2xl py-8 px-4 text-center text-xs text-slate-500">
+                            Tidak ditemukan UID arsip yang cocok dengan kata kunci <span className="font-bold text-slate-700">{searchQuery.trim() || '(semua)'}</span>.
+                          </div>
+                        ) : (
+                          <div className="space-y-2.5">
+                            {archivedRequestsResult.map((archReq) => {
+                              const requesterProfile = profilesByEmailMap.get((archReq.userEmail || '').toLowerCase());
+                              const requesterName = requesterProfile?.nama || requesterProfile?.userId || archReq.userEmail;
+                              const isLoadingThis = isLoadingArchivedDetailUid === archReq.id;
+
+                              return (
+                                <div
+                                  key={`${archReq.archiveSpreadsheetId || 'arch'}-${archReq.id}`}
+                                  className="bg-amber-50/30 border border-amber-200 border-l-4 border-l-amber-500 rounded-2xl p-4 shadow-2xs space-y-2.5"
+                                >
+                                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                                    <div className="flex items-center gap-1.5 flex-wrap">
+                                      <span className="text-[9px] font-extrabold bg-amber-100 text-amber-900 border border-amber-300 px-1.5 py-0.5 rounded uppercase inline-flex items-center gap-1">
+                                        <Archive className="w-2.5 h-2.5" />
+                                        ARSIP (VIEW ONLY)
+                                      </span>
+                                      <span className="text-[10px] font-mono font-bold text-slate-700">{archReq.id}</span>
+                                    </div>
+                                    <span className={`text-[9px] font-mono font-bold px-2 py-0.5 rounded border ${
+                                      archReq.status === RequestStatus.CANCELLED
+                                        ? 'bg-rose-50 text-rose-700 border-rose-200'
+                                        : 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                    }`}>
+                                      {archReq.status}
+                                    </span>
+                                  </div>
+
+                                  <div className="space-y-1">
+                                    <div className="flex items-center justify-between gap-2 flex-wrap text-xs">
+                                      <span className="font-bold text-slate-800">{requesterName}</span>
+                                      <span className="text-[10px] font-mono text-slate-500">
+                                        {archReq.tanggalPemakaian || archReq.createdAt || '-'}
+                                      </span>
+                                    </div>
+                                    <p className="text-[11px] font-semibold text-indigo-700 font-mono">
+                                      Site: {archReq.siteId || '-'}
+                                    </p>
+                                    <p className="text-xs text-slate-700 leading-relaxed line-clamp-2">
+                                      {archReq.keterangan || '-'}
+                                    </p>
+                                  </div>
+
+                                  <div className="grid grid-cols-2 gap-2 bg-white border border-amber-100 rounded-xl p-2.5 text-[11px]">
+                                    <div>
+                                      <span className="text-[9px] font-bold text-slate-400 uppercase block">Pengajuan</span>
+                                      <span className="font-mono font-bold text-slate-800">{formatIDR(archReq.jumlahPengajuan || 0)}</span>
+                                    </div>
+                                    <div>
+                                      <span className="text-[9px] font-bold text-slate-400 uppercase block">Ditransfer Finance</span>
+                                      <span className="font-mono font-bold text-emerald-700">{formatIDR(archReq.adminActionAmount || 0)}</span>
+                                    </div>
+                                  </div>
+
+                                  <div className="flex items-center justify-between gap-2 pt-1 flex-wrap">
+                                    <span className="text-[10px] font-mono text-amber-800 truncate max-w-[240px]" title={archReq.archiveFileName}>
+                                      {archReq.archiveFileName || 'Spreadsheet Arsip'}
+                                    </span>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleOpenArchivedRequestDetail(archReq)}
+                                      disabled={isLoadingThis}
+                                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-bold transition-all cursor-pointer disabled:opacity-60"
+                                    >
+                                      {isLoadingThis ? (
+                                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                      ) : (
+                                        <Eye className="w-3.5 h-3.5 text-amber-300" />
+                                      )}
+                                      <span>{isLoadingThis ? 'Memuat Detail...' : 'Lihat Detail & Nota (Arsip)'}</span>
+                                    </button>
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    )}
                   </div>
                 )}
               </>
@@ -8395,6 +8686,8 @@ export default function App() {
             usageItems={usageItems}
             profiles={profiles}
             role={activeRole}
+            spreadsheetId={spreadsheetId}
+            archiveSummary={archiveSummary}
           />
         </Suspense>
       )}

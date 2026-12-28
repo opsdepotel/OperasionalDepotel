@@ -332,25 +332,158 @@ function normalizeTabKey(name: string): string {
     .replace(/[^a-z0-9]/g, '');
 }
 
+export interface ArchiveMetaBackupTarget {
+  archiveSpreadsheetId: string;
+  archiveFileName: string;
+  type: 'FINANCIAL' | 'NON_FINANCIAL';
+}
+
+const ARCHIVABLE_CRITICAL_TABS_NORMALIZED = new Set([
+  'pengajuan',
+  'laporan',
+  'activity',
+  'itemreviewhistory',
+]);
+
+/**
+ * Extracts unique, valid completed Archive Spreadsheets from Master `ArchiveMeta` rows
+ * so Backup Database can automatically mirror every archive file into the Backup Folder.
+ */
+export function extractArchiveTargetsFromMetaRows(rows?: any[][]): ArchiveMetaBackupTarget[] {
+  if (!Array.isArray(rows) || rows.length < 2) return [];
+  const header = Array.isArray(rows[0]) ? rows[0].map((h) => normalizeTabKey(String(h ?? ''))) : [];
+  const colIdx = (keys: string[], fallback: number): number => {
+    for (const k of keys) {
+      const i = header.indexOf(k);
+      if (i >= 0) return i;
+    }
+    return fallback;
+  };
+
+  const typeCol = colIdx(['type'], 1);
+  const idCol = colIdx(['archivespreadsheetid'], 6);
+  const nameCol = colIdx(['archivefilename'], 7);
+  const statusCol = colIdx(['status'], 18);
+
+  const byId = new Map<string, ArchiveMetaBackupTarget>();
+  for (let r = 1; r < rows.length; r++) {
+    const row = rows[r];
+    if (!Array.isArray(row)) continue;
+    const status = String(row[statusCol] ?? 'COMPLETED').trim().toUpperCase();
+    if (status && status !== 'COMPLETED') continue;
+
+    const archiveSpreadsheetId = String(row[idCol] ?? '').trim();
+    if (!isValidGoogleDriveId(archiveSpreadsheetId)) continue;
+
+    const rawType = String(row[typeCol] ?? '').trim().toUpperCase();
+    const type: 'FINANCIAL' | 'NON_FINANCIAL' =
+      rawType === 'NON_FINANCIAL' ? 'NON_FINANCIAL' : 'FINANCIAL';
+    const archiveFileName =
+      String(row[nameCol] ?? '').trim() ||
+      (type === 'FINANCIAL' ? 'DIOMS_ARSIP_FINANSIAL' : 'DIOMS_ARSIP_NON_FINANSIAL');
+
+    if (!byId.has(archiveSpreadsheetId)) {
+      byId.set(archiveSpreadsheetId, {
+        archiveSpreadsheetId,
+        archiveFileName,
+        type,
+      });
+    }
+  }
+  return Array.from(byId.values());
+}
+
+function sumArchivedRowsByNormalizedTab(rows?: any[][]): Record<string, number> {
+  const totals: Record<string, number> = {};
+  if (!Array.isArray(rows) || rows.length < 2) return totals;
+  const header = Array.isArray(rows[0]) ? rows[0].map((h) => normalizeTabKey(String(h ?? ''))) : [];
+  const colIdx = (keys: string[], fallback: number): number => {
+    for (const k of keys) {
+      const i = header.indexOf(k);
+      if (i >= 0) return i;
+    }
+    return fallback;
+  };
+
+  const idCol = colIdx(['archivespreadsheetid'], 6);
+  const countsCol = colIdx(['rowcountsjson'], 9);
+  const statusCol = colIdx(['status'], 18);
+
+  for (let r = 1; r < rows.length; r++) {
+    const row = rows[r];
+    if (!Array.isArray(row)) continue;
+    const status = String(row[statusCol] ?? 'COMPLETED').trim().toUpperCase();
+    if (status && status !== 'COMPLETED') continue;
+    const archiveId = String(row[idCol] ?? '').trim();
+    if (!isValidGoogleDriveId(archiveId)) continue;
+
+    const rawJson = String(row[countsCol] ?? '').trim();
+    if (!rawJson) continue;
+    try {
+      const parsed = JSON.parse(rawJson);
+      if (parsed && typeof parsed === 'object') {
+        for (const [tabName, countVal] of Object.entries(parsed)) {
+          const norm = normalizeTabKey(tabName);
+          if (!ARCHIVABLE_CRITICAL_TABS_NORMALIZED.has(norm)) continue;
+          const n = Math.max(0, Math.floor(Number(countVal) || 0));
+          if (n > 0) {
+            totals[norm] = (totals[norm] || 0) + n;
+          }
+        }
+      }
+    } catch {
+      // Ignore malformed JSON rows
+    }
+  }
+  return totals;
+}
+
+/**
+ * Computes verified per-tab row shrinkage allowance caused strictly by NEW completed
+ * archive batches recorded in Master `ArchiveMeta` since the previous Backup Mirror run.
+ * Never grants allowance to `Users`.
+ */
+export function computeArchivedRowAllowanceByTab(
+  masterArchiveMetaRows?: any[][],
+  backupArchiveMetaRows?: any[][]
+): Record<string, number> {
+  const masterSums = sumArchivedRowsByNormalizedTab(masterArchiveMetaRows);
+  const backupSums = sumArchivedRowsByNormalizedTab(backupArchiveMetaRows);
+  const allowance: Record<string, number> = {};
+  for (const norm of ARCHIVABLE_CRITICAL_TABS_NORMALIZED) {
+    const delta = Math.max(0, (masterSums[norm] || 0) - (backupSums[norm] || 0));
+    if (delta > 0) {
+      allowance[norm] = delta;
+    }
+  }
+  return allowance;
+}
+
 /**
  * Evaluates the Anti-Wipe & Anti-Mass-Shrink Safety Guard before overwriting the fixed
  * 1-on-1 Backup Spreadsheet.
  *
  * Blocks overwriting if:
  * 1. Any critical tab (Pengajuan, Laporan, Users, Activity, ItemReviewHistory) had data rows
- *    in Backup (> 1 row) but became empty / header-only in Master (<= 1 row).
+ *    in Backup (> 1 row) but became empty / header-only in Master (<= 1 row) without verified archive allowance.
  * 2. Any critical tab with >= 10 rows in Backup shrank by more than `maxAllowedShrinkRatio`
- *    (default 20%) in Master.
+ *    (default 20%) in Master beyond verified archived rows recorded in `ArchiveMeta`.
  * 3. Total rows across Master is empty/header-only (<= 1) while Backup has > 5 rows.
  */
 export function evaluateMirrorSafetyGuard(
   masterRowCounts: Record<string, number>,
   backupRowCounts: Record<string, number>,
-  options?: { maxAllowedShrinkRatio?: number; minRowsForShrinkCheck?: number }
+  options?: {
+    maxAllowedShrinkRatio?: number;
+    minRowsForShrinkCheck?: number;
+    archivedRowAllowanceByTab?: Record<string, number>;
+  }
 ): MirrorSafetyGuardResult {
   const maxShrink = options?.maxAllowedShrinkRatio ?? 0.2;
   const minRowsForShrink = options?.minRowsForShrinkCheck ?? 10;
+  const archivedAllowanceMap = options?.archivedRowAllowanceByTab || {};
   const violations: MirrorSafetyViolation[] = [];
+  let usedArchiveAllowance = false;
 
   const masterByNorm = new Map<string, { name: string; count: number }>();
   let totalMasterRows = 0;
@@ -370,9 +503,17 @@ export function evaluateMirrorSafetyGuard(
 
     const masterEntry = masterByNorm.get(norm);
     const masterCount = masterEntry ? masterEntry.count : 0;
+    const archivedAllowance = ARCHIVABLE_CRITICAL_TABS_NORMALIZED.has(norm)
+      ? Math.max(0, Math.floor(Number(archivedAllowanceMap[norm]) || 0))
+      : 0;
+    const effectiveMasterCount = masterCount + archivedAllowance;
+    if (archivedAllowance > 0 && masterCount < backupCount) {
+      usedArchiveAllowance = true;
+    }
 
-    // Rule 1: Critical tab wiped or missing in Master
-    if (backupCount > 1 && masterCount <= 1) {
+    // Rule 1: Critical tab wiped or missing in Master (unless header remains and all rows moved to verified archive)
+    const isHeaderPreservedAndArchived = masterCount === 1 && archivedAllowance > 0 && effectiveMasterCount >= Math.floor(backupCount * (1 - maxShrink));
+    if (backupCount > 1 && masterCount <= 1 && !isHeaderPreservedAndArchived) {
       violations.push({
         tabName: backupTabName,
         masterRows: masterCount,
@@ -383,17 +524,17 @@ export function evaluateMirrorSafetyGuard(
       continue;
     }
 
-    // Rule 2: Critical tab shrank drastically (> 20%)
+    // Rule 2: Critical tab shrank drastically (> 20%) beyond verified archived rows
     if (backupCount >= minRowsForShrink) {
       const minSafeMasterRows = Math.floor(backupCount * (1 - maxShrink));
-      if (masterCount < minSafeMasterRows) {
-        const dropPercent = Math.round(((backupCount - masterCount) / backupCount) * 100);
+      if (effectiveMasterCount < minSafeMasterRows) {
+        const dropPercent = Math.round(((backupCount - effectiveMasterCount) / backupCount) * 100);
         violations.push({
           tabName: backupTabName,
           masterRows: masterCount,
           backupRows: backupCount,
           dropPercent,
-          reason: `Tab "${backupTabName}" di Master menyusut ${dropPercent}% (${backupCount} -> ${masterCount} baris, melebihi batas aman ${Math.round(maxShrink * 100)}%).`,
+          reason: `Tab "${backupTabName}" di Master menyusut ${dropPercent}% (${backupCount} -> ${masterCount} baris${archivedAllowance > 0 ? ` + ${archivedAllowance} baris arsip` : ''}, melebihi batas aman ${Math.round(maxShrink * 100)}%).`,
         });
       }
     }
@@ -421,7 +562,9 @@ export function evaluateMirrorSafetyGuard(
   return {
     safe: true,
     violations: [],
-    summary: 'Safety Guard lolos: seluruh tab utama valid dan tidak mengalami penyusutan drastis.',
+    summary: usedArchiveAllowance
+      ? 'Safety Guard lolos: penyusutan baris tervalidasi sesuai data pengarsipan pada ArchiveMeta.'
+      : 'Safety Guard lolos: seluruh tab utama valid dan tidak mengalami penyusutan drastis.',
   };
 }
 

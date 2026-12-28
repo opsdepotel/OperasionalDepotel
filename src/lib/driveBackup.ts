@@ -129,6 +129,12 @@ export interface BackupExecutionResult {
     failed: number;
     remaining?: number;
   };
+  archivedSheetsSummary?: {
+    totalArchives: number;
+    synced: number;
+    upToDate: number;
+    failed: number;
+  };
   details: string[];
   error?: string;
 }
@@ -338,7 +344,7 @@ export async function scanDriveBackup({
     let sourceFiles: Array<{ id: string; name: string; size?: string }> = [];
     let sourcePageToken: string | null = null;
     do {
-      const pageUrl: string = `https://www.googleapis.com/drive/v3/files?q='${sourceFolderId}'+in+parents+and+mimeType!='application/vnd.google-apps.folder'+and+trashed=false&pageSize=1000&supportsAllDrives=true&includeItemsFromAllDrives=true&fields=nextPageToken,files(id,name,size)${sourcePageToken ? `&pageToken=${encodeURIComponent(sourcePageToken)}` : ''}`;
+      const pageUrl: string = `https://www.googleapis.com/drive/v3/files?q='${sourceFolderId}'+in+parents+and+mimeType!='application/vnd.google-apps.folder'+and+mimeType!='application/vnd.google-apps.spreadsheet'+and+trashed=false&pageSize=1000&supportsAllDrives=true&includeItemsFromAllDrives=true&fields=nextPageToken,files(id,name,size)${sourcePageToken ? `&pageToken=${encodeURIComponent(sourcePageToken)}` : ''}`;
       const sourceFilesRes: Response = await fetch(pageUrl, { headers: { Authorization: `Bearer ${activeToken}` } });
       if (sourceFilesRes.ok) {
         const pageData: any = await sourceFilesRes.json();
@@ -588,7 +594,7 @@ export async function executeDriveBackup({
       const sourceFiles: Array<{ id: string; name: string }> = [];
       let sourcePageToken: string | null = null;
       do {
-        const pageUrl: string = `https://www.googleapis.com/drive/v3/files?q='${sourceFolderId}'+in+parents+and+mimeType!='application/vnd.google-apps.folder'+and+trashed=false&pageSize=1000&supportsAllDrives=true&includeItemsFromAllDrives=true&fields=nextPageToken,files(id,name)${sourcePageToken ? `&pageToken=${encodeURIComponent(sourcePageToken)}` : ''}`;
+        const pageUrl: string = `https://www.googleapis.com/drive/v3/files?q='${sourceFolderId}'+in+parents+and+mimeType!='application/vnd.google-apps.folder'+and+mimeType!='application/vnd.google-apps.spreadsheet'+and+trashed=false&pageSize=1000&supportsAllDrives=true&includeItemsFromAllDrives=true&fields=nextPageToken,files(id,name)${sourcePageToken ? `&pageToken=${encodeURIComponent(sourcePageToken)}` : ''}`;
         const res: Response = await fetch(pageUrl, { headers: { Authorization: `Bearer ${activeToken}` } });
         if (res.ok) {
           const data: any = await res.json();

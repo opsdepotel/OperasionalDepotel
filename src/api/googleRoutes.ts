@@ -18,8 +18,10 @@ import {
   MirrorSafetyGuardResult,
   PersistedMirrorBackupMeta,
   buildPhotoIdReplacementMap,
+  computeArchivedRowAllowanceByTab,
   computeIncrementalBackupCutoffIso,
   evaluateMirrorSafetyGuard,
+  extractArchiveTargetsFromMetaRows,
   extractHistoricalPhotoIdMap,
   findFixedMirrorSpreadsheet,
   formatWibDateKey,
@@ -34,25 +36,196 @@ import {
 export const googleAuthRouter = express.Router();
 
 const SERVER_BATCH_UPDATE_MAX_RANGES = 40;
-const SERVER_BATCH_UPDATE_MAX_BYTES = 350 * 1024;
-const SERVER_BATCH_UPDATE_MAX_ROWS_PER_SLICE = 1200;
+const SERVER_BATCH_UPDATE_MAX_BYTES = 2 * 1024 * 1024; // 2 MB (safely below 10 MB Google Sheets API limit)
+const SERVER_BATCH_UPDATE_MAX_ROWS_PER_SLICE = 4000;
+const SERVER_BATCH_UPDATE_INTER_CHUNK_DELAY_MS = 300;
+const SERVER_DIFF_MAX_RANGES_PER_TAB = 15;
 const SERVER_TRANSIENT_STATUS_CODES = new Set([429, 500, 502, 503, 504]);
+
+function getHttpErrorStatus(err: any): number {
+  return Number(err?.status || err?.code || err?.response?.status || 0);
+}
+
+function getRetryAfterDelayMs(err: any): number | null {
+  const headers = err?.response?.headers;
+  const raw =
+    typeof headers?.get === 'function'
+      ? headers.get('retry-after')
+      : headers?.['retry-after'] ?? headers?.['Retry-After'];
+  if (!raw) return null;
+  const asSeconds = Number(String(raw).trim());
+  if (Number.isFinite(asSeconds) && asSeconds > 0) {
+    return Math.min(20_000, Math.round(asSeconds * 1000));
+  }
+  const asDateMs = Date.parse(String(raw).trim());
+  if (Number.isFinite(asDateMs)) {
+    const diff = asDateMs - Date.now();
+    if (diff > 0) return Math.min(20_000, diff);
+  }
+  return null;
+}
+
+function areRowCellsEqual(a: any[] = [], b: any[] = []): boolean {
+  const maxLen = Math.max(a.length, b.length);
+  for (let c = 0; c < maxLen; c++) {
+    if (String(a[c] ?? '') !== String(b[c] ?? '')) return false;
+  }
+  return true;
+}
+
+function padRowToWidth(row: any[] = [], targetWidth: number): any[] {
+  if (row.length >= targetWidth) return row;
+  const padded = row.slice();
+  while (padded.length < targetWidth) padded.push('');
+  return padded;
+}
+
+/**
+ * Computes minimal diff write ranges & trailing row clear range between target Master rows
+ * and existing Mirror rows so nightly backups avoid full-tab rewrites and stay far below
+ * Google Sheets API's 60 write requests/minute/user quota.
+ */
+function buildSmartTabMirrorDiff(
+  tabTitle: string,
+  newRows: any[][],
+  existingRows?: any[][]
+): {
+  changed: boolean;
+  clearRange: string | null;
+  writeEntries: Array<{ range: string; values: any[][] }>;
+} {
+  const quoted = quoteSheetTabName(tabTitle);
+  const oldRows = Array.isArray(existingRows) ? existingRows : [];
+  const nextRows = Array.isArray(newRows) ? newRows : [];
+
+  if (oldRows.length === 0) {
+    if (nextRows.length === 0) return { changed: false, clearRange: null, writeEntries: [] };
+    return {
+      changed: true,
+      clearRange: null,
+      writeEntries: [{ range: `${quoted}!A1`, values: nextRows }]
+    };
+  }
+
+  const clearRange =
+    oldRows.length > nextRows.length
+      ? `${quoted}!${nextRows.length + 1}:${oldRows.length}`
+      : null;
+
+  const dirtyIndices: number[] = [];
+  for (let r = 0; r < nextRows.length; r++) {
+    if (r >= oldRows.length || !areRowCellsEqual(nextRows[r] || [], oldRows[r] || [])) {
+      dirtyIndices.push(r);
+    }
+  }
+
+  if (dirtyIndices.length === 0) {
+    return { changed: Boolean(clearRange), clearRange, writeEntries: [] };
+  }
+
+  const firstDirty = dirtyIndices[0];
+  const lastDirty = dirtyIndices[dirtyIndices.length - 1];
+
+  const materializeSlice = (startIdx: number, endIdxInclusive: number): any[][] => {
+    const out: any[][] = [];
+    for (let r = startIdx; r <= endIdxInclusive; r++) {
+      const targetRow = nextRows[r] || [];
+      const prevWidth = r < oldRows.length ? (oldRows[r] || []).length : 0;
+      out.push(padRowToWidth(targetRow, prevWidth));
+    }
+    return out;
+  };
+
+  // Group nearby dirty rows (gap <= 2 rows merges into 1 contiguous write range)
+  const segments: Array<{ start: number; end: number }> = [];
+  for (const idx of dirtyIndices) {
+    const lastSeg = segments[segments.length - 1];
+    if (lastSeg && idx <= lastSeg.end + 3) {
+      lastSeg.end = idx;
+    } else {
+      segments.push({ start: idx, end: idx });
+    }
+  }
+
+  // Collapse to a single suffix write when many disjoint blocks or most tail rows changed
+  const tailLen = lastDirty - firstDirty + 1;
+  const shouldCollapseSuffix =
+    segments.length > SERVER_DIFF_MAX_RANGES_PER_TAB ||
+    (tailLen >= 200 && dirtyIndices.length / tailLen > 0.55);
+
+  if (shouldCollapseSuffix) {
+    return {
+      changed: true,
+      clearRange,
+      writeEntries: [
+        {
+          range: `${quoted}!A${firstDirty + 1}`,
+          values: materializeSlice(firstDirty, nextRows.length - 1)
+        }
+      ]
+    };
+  }
+
+  return {
+    changed: true,
+    clearRange,
+    writeEntries: segments.map((seg) => ({
+      range: `${quoted}!A${seg.start + 1}`,
+      values: materializeSlice(seg.start, seg.end)
+    }))
+  };
+}
+
+async function executeServerValuesBatchClearWithRetry(
+  sheets: ReturnType<typeof createLightSheetsClient>,
+  spreadsheetId: string,
+  ranges: string[],
+  deadlineMs?: number
+): Promise<void> {
+  if (!Array.isArray(ranges) || ranges.length === 0) return;
+  let attempt = 0;
+  while (true) {
+    try {
+      await sheets.spreadsheets.values.batchClear({
+        spreadsheetId,
+        requestBody: { ranges }
+      });
+      return;
+    } catch (err: any) {
+      const status = getHttpErrorStatus(err);
+      const isRetryable = SERVER_TRANSIENT_STATUS_CODES.has(status);
+      if (isRetryable && attempt < 2) {
+        const baseDelay = status === 429 ? (getRetryAfterDelayMs(err) ?? (attempt === 0 ? 4000 : 10000)) : (attempt === 0 ? 1000 : 2500);
+        const remainingBudget = deadlineMs ? deadlineMs - Date.now() - 2500 : baseDelay;
+        if (remainingBudget >= 800) {
+          const waitMs = Math.min(baseDelay, remainingBudget);
+          attempt++;
+          await new Promise((resolve) => setTimeout(resolve, waitMs));
+          continue;
+        }
+      }
+      throw err;
+    }
+  }
+}
 
 async function executeChunkedServerValuesBatchUpdate(
   sheets: ReturnType<typeof createLightSheetsClient>,
   spreadsheetId: string,
   data: Array<{ range: string; values: any[][] }>,
-  valueInputOption: 'RAW' | 'USER_ENTERED' = 'USER_ENTERED'
+  valueInputOption: 'RAW' | 'USER_ENTERED' = 'USER_ENTERED',
+  deadlineMs?: number
 ): Promise<void> {
   if (!Array.isArray(data) || data.length === 0) return;
 
-  // 1. Expand oversized single-tab !A1 full-matrix entries into bounded row slices
+  // 1. Expand oversized single-tab !A<startRow> entries into bounded row slices
   const normalizedEntries: Array<{ range: string; values: any[][] }> = [];
   for (const entry of data) {
     const rows = Array.isArray(entry.values) ? entry.values : [];
-    const a1Match = String(entry.range || '').match(/^(.+)!A1$/i);
+    const a1Match = String(entry.range || '').match(/^(.+)!A(\d+)$/i);
     if (a1Match && rows.length > 0) {
       const tabPrefix = a1Match[1];
+      const baseRowNumber = Math.max(1, Number(a1Match[2]) || 1);
       let startIdx = 0;
       while (startIdx < rows.length) {
         let endIdx = startIdx;
@@ -69,7 +242,7 @@ async function executeChunkedServerValuesBatchUpdate(
           endIdx++;
         }
         normalizedEntries.push({
-          range: `${tabPrefix}!A${startIdx + 1}`,
+          range: `${tabPrefix}!A${baseRowNumber + startIdx}`,
           values: rows.slice(startIdx, endIdx)
         });
         startIdx = endIdx;
@@ -102,8 +275,12 @@ async function executeChunkedServerValuesBatchUpdate(
     chunks.push(currentChunk);
   }
 
-  // 3. Execute sequentially with short transient retry on 429/5xx
-  for (const chunk of chunks) {
+  // 3. Execute sequentially with polite pacing & quota-aware retry on 429/5xx
+  for (let chunkIdx = 0; chunkIdx < chunks.length; chunkIdx++) {
+    if (chunkIdx > 0 && SERVER_BATCH_UPDATE_INTER_CHUNK_DELAY_MS > 0) {
+      await new Promise((resolve) => setTimeout(resolve, SERVER_BATCH_UPDATE_INTER_CHUNK_DELAY_MS));
+    }
+    const chunk = chunks[chunkIdx];
     let attempt = 0;
     while (true) {
       try {
@@ -116,12 +293,19 @@ async function executeChunkedServerValuesBatchUpdate(
         });
         break;
       } catch (err: any) {
-        const status = Number(err?.status || err?.code || err?.response?.status || 0);
+        const status = getHttpErrorStatus(err);
         if (SERVER_TRANSIENT_STATUS_CODES.has(status) && attempt < 2) {
-          const delayMs = attempt === 0 ? 600 : 1400;
-          attempt++;
-          await new Promise((resolve) => setTimeout(resolve, delayMs));
-          continue;
+          const baseDelay =
+            status === 429
+              ? (getRetryAfterDelayMs(err) ?? (attempt === 0 ? 4500 : 11000))
+              : (attempt === 0 ? 1000 : 2500);
+          const remainingBudget = deadlineMs ? deadlineMs - Date.now() - 2500 : baseDelay;
+          if (remainingBudget >= 800) {
+            const waitMs = Math.min(baseDelay, remainingBudget);
+            attempt++;
+            await new Promise((resolve) => setTimeout(resolve, waitMs));
+            continue;
+          }
         }
         throw err;
       }
@@ -1216,6 +1400,12 @@ async function runMirrorDriveBackup(params: {
   let safetyGuardResult: MirrorSafetyGuardResult | null = null;
   let syncedTabsCount = 0;
   let totalReplacedLinks = 0;
+  let archivedSheetsSummary: {
+    totalArchives: number;
+    synced: number;
+    upToDate: number;
+    failed: number;
+  } | undefined = undefined;
 
   if (copySpreadsheet) {
     let targetMirrorId = existingMirror?.id || '';
@@ -1331,8 +1521,15 @@ async function runMirrorDriveBackup(params: {
     });
 
     // Enforce Anti-Wipe & Anti-Mass-Shrink Safety Guard on existing fixed Mirror
+    // (accounting strictly for verified newly archived rows recorded in Master ArchiveMeta)
     if (!isNewMirror) {
-      safetyGuardResult = evaluateMirrorSafetyGuard(masterRowCounts, backupRowCounts);
+      const archivedRowAllowanceByTab = computeArchivedRowAllowanceByTab(
+        masterRowsByTab.get('ArchiveMeta'),
+        backupRowsByTab.get('ArchiveMeta')
+      );
+      safetyGuardResult = evaluateMirrorSafetyGuard(masterRowCounts, backupRowCounts, {
+        archivedRowAllowanceByTab
+      });
       if (!safetyGuardResult.safe) {
         const blockedMeta: PersistedMirrorBackupMeta = {
           version: 1,
@@ -1414,19 +1611,6 @@ async function runMirrorDriveBackup(params: {
       details.push(`Menambahkan ${missingTabs.length} tab baru ke Spreadsheet Backup: ${missingTabs.join(', ')}.`);
     }
 
-    const areRowsIdentical = (a: any[][], b?: any[][]): boolean => {
-      if (!b || a.length !== b.length) return false;
-      for (let r = 0; r < a.length; r++) {
-        const rowA = a[r] || [];
-        const rowB = b[r] || [];
-        if (rowA.length !== rowB.length) return false;
-        for (let c = 0; c < rowA.length; c++) {
-          if (String(rowA[c] ?? '') !== String(rowB[c] ?? '')) return false;
-        }
-      }
-      return true;
-    };
-
     // Merge historical Master->Backup photo mappings (extracted from existing Mirror tabs at 0 Drive API cost)
     // with authoritative recent mappings from the incremental/full scan so 100% of photo links stay pointed to Backup Drive.
     const photoIdMap = new Map<string, string>();
@@ -1442,10 +1626,11 @@ async function runMirrorDriveBackup(params: {
     }
 
     // Rewrite 100% of Master photo File IDs -> Backup photo File IDs directly in server memory,
-    // and only clear/write tabs that actually changed (massive speedup on Google Sheets API).
+    // and write ONLY changed rows / trailing clears to minimize Google Sheets API write requests.
     const rangesToClear: string[] = [];
     const batchWriteData: Array<{ range: string; values: any[][] }> = [];
     let changedTabsCount = 0;
+    const mirrorWriteDeadlineMs = runStartedAt + 54_000;
 
     for (const title of masterTabTitles) {
       const rawRows = masterRowsByTab.get(title) || [];
@@ -1455,43 +1640,41 @@ async function runMirrorDriveBackup(params: {
       if (isNewMirror) {
         // Freshly copied sheet already mirrors Master verbatim; only rewrite tabs whose photo links changed
         if (replacementsCount > 0 && rewrittenRows.length > 0) {
-          changedTabsCount++;
-          rangesToClear.push(quoteSheetTabName(title));
-          batchWriteData.push({
-            range: `${quoteSheetTabName(title)}!A1`,
-            values: rewrittenRows
-          });
+          const diff = buildSmartTabMirrorDiff(title, rewrittenRows, rawRows);
+          if (diff.changed) {
+            changedTabsCount++;
+            if (diff.clearRange) rangesToClear.push(diff.clearRange);
+            batchWriteData.push(...diff.writeEntries);
+          }
         }
       } else {
         const existingRows = backupRowsByTab.get(title);
-        if (!areRowsIdentical(rewrittenRows, existingRows)) {
+        const diff = buildSmartTabMirrorDiff(title, rewrittenRows, existingRows);
+        if (diff.changed) {
           changedTabsCount++;
-          rangesToClear.push(quoteSheetTabName(title));
-          if (rewrittenRows.length > 0) {
-            batchWriteData.push({
-              range: `${quoteSheetTabName(title)}!A1`,
-              values: rewrittenRows
-            });
-          }
+          if (diff.clearRange) rangesToClear.push(diff.clearRange);
+          batchWriteData.push(...diff.writeEntries);
         }
       }
     }
 
-    // Clear ONLY changed tabs, then write fresh mirrored data (RAW preserves exact dates/zeros/IDs)
+    // Clear ONLY trailing removed rows (if any), then write minimal changed row ranges (RAW preserves dates/zeros/IDs)
+    if (batchWriteData.length > 0) {
+      await executeChunkedServerValuesBatchUpdate(
+        sheets,
+        targetMirrorId,
+        batchWriteData,
+        'RAW',
+        mirrorWriteDeadlineMs
+      );
+    }
     if (rangesToClear.length > 0) {
-      await sheets.spreadsheets.values.batchClear({
-        spreadsheetId: targetMirrorId,
-        requestBody: { ranges: rangesToClear }
-      });
-
-      if (batchWriteData.length > 0) {
-        await executeChunkedServerValuesBatchUpdate(
-          sheets,
-          targetMirrorId,
-          batchWriteData,
-          'RAW'
-        );
-      }
+      await executeServerValuesBatchClearWithRetry(
+        sheets,
+        targetMirrorId,
+        rangesToClear,
+        mirrorWriteDeadlineMs
+      );
     }
 
     syncedTabsCount = masterTabTitles.length;
@@ -1566,6 +1749,256 @@ async function runMirrorDriveBackup(params: {
       modifiedTime: finalMeta.timestamp
     };
 
+    // Step C: 1-on-1 Mirror Backup of all Archive Spreadsheets (DIOMS_ARSIP_*) stored in Folder Utama -> Folder Backup
+    const archiveTargets = extractArchiveTargetsFromMetaRows(masterRowsByTab.get('ArchiveMeta')).filter(
+      (t) => t.archiveSpreadsheetId !== spreadsheetId && t.archiveSpreadsheetId !== targetMirrorId
+    );
+    if (archiveTargets.length > 0) {
+      archivedSheetsSummary = {
+        totalArchives: archiveTargets.length,
+        synced: 0,
+        upToDate: 0,
+        failed: 0
+      };
+
+      let existingBackupSheets: DriveFileBasic[] = [];
+      try {
+        const listRes: any = await drive.files.list({
+          q: `'${targetBackupFolderId}' in parents and mimeType = '${GOOGLE_SHEETS_MIME}' and trashed = false`,
+          pageSize: 100,
+          supportsAllDrives: true,
+          includeItemsFromAllDrives: true,
+          fields: 'files(id, name, mimeType, webViewLink, modifiedTime)'
+        });
+        existingBackupSheets = (listRes?.data?.files as DriveFileBasic[]) || [];
+      } catch (listArchiveErr: any) {
+        console.warn('[backup] Could not list backup folder sheets for archive mirror:', listArchiveErr?.message || listArchiveErr);
+      }
+
+      for (const archTarget of archiveTargets) {
+        if (Date.now() - runStartedAt >= 48_000) {
+          details.push('Sinkronisasi sebagian file arsip dijeda aman untuk menjaga batas waktu server dan akan dilanjutkan pada backup berikutnya.');
+          break;
+        }
+        try {
+          const sourceArchMetaRes = await drive.files.get({
+            fileId: archTarget.archiveSpreadsheetId,
+            supportsAllDrives: true,
+            fields: 'id, name, modifiedTime'
+          });
+          const sourceArchName = String(sourceArchMetaRes?.data?.name || archTarget.archiveFileName).trim();
+          const sourceArchModMs = Date.parse(String(sourceArchMetaRes?.data?.modifiedTime || ''));
+          const expectedArchMirrorName = getMirrorBackupSpreadsheetTitle(sourceArchName);
+          const existingArchMirror = findFixedMirrorSpreadsheet(existingBackupSheets, sourceArchName);
+
+          if (!existingArchMirror) {
+            // First-time copy of Archive Spreadsheet into Folder Backup
+            const copiedArch = await drive.files.copy({
+              fileId: archTarget.archiveSpreadsheetId,
+              requestBody: {
+                name: expectedArchMirrorName,
+                parents: [targetBackupFolderId]
+              },
+              supportsAllDrives: true,
+              fields: 'id, name, webViewLink, modifiedTime'
+            });
+            const newArchMirrorId = String(copiedArch?.data?.id || '');
+            if (newArchMirrorId && photoIdMap.size > 0) {
+              const archMeta = await sheets.spreadsheets.get({
+                spreadsheetId: newArchMirrorId,
+                fields: 'sheets(properties(title))'
+              });
+              const archTabs = ((archMeta.data?.sheets as any[]) || [])
+                .map((s) => String(s?.properties?.title || '').trim())
+                .filter(Boolean);
+              if (archTabs.length > 0) {
+                const archValsRes = await sheets.spreadsheets.values.batchGet({
+                  spreadsheetId: newArchMirrorId,
+                  ranges: archTabs.map((t) => quoteSheetTabName(t))
+                });
+                const valRanges: any[] = Array.isArray(archValsRes.data?.valueRanges)
+                  ? archValsRes.data.valueRanges
+                  : [];
+                const archBatchData: Array<{ range: string; values: any[][] }> = [];
+                const archClearRanges: string[] = [];
+                archTabs.forEach((tabTitle, idx) => {
+                  const rows: any[][] = Array.isArray(valRanges[idx]?.values) ? valRanges[idx].values : [];
+                  const { rows: rewritten, replacementsCount } = rewriteSheetRowsPhotoLinks(rows, photoIdMap);
+                  if (replacementsCount > 0 && rewritten.length > 0) {
+                    totalReplacedLinks += replacementsCount;
+                    const diff = buildSmartTabMirrorDiff(tabTitle, rewritten, rows);
+                    if (diff.changed) {
+                      if (diff.clearRange) archClearRanges.push(diff.clearRange);
+                      archBatchData.push(...diff.writeEntries);
+                    }
+                  }
+                });
+                if (archBatchData.length > 0) {
+                  await executeChunkedServerValuesBatchUpdate(
+                    sheets,
+                    newArchMirrorId,
+                    archBatchData,
+                    'RAW',
+                    mirrorWriteDeadlineMs
+                  );
+                }
+                if (archClearRanges.length > 0) {
+                  await executeServerValuesBatchClearWithRetry(
+                    sheets,
+                    newArchMirrorId,
+                    archClearRanges,
+                    mirrorWriteDeadlineMs
+                  );
+                }
+              }
+            }
+            archivedSheetsSummary.synced++;
+          } else {
+            // Existing Archive Mirror: skip if unmodified and no new photos were copied on this run
+            const mirrorModMs = Date.parse(String(existingArchMirror.modifiedTime || ''));
+            if (
+              Number.isFinite(sourceArchModMs) &&
+              Number.isFinite(mirrorModMs) &&
+              mirrorModMs >= sourceArchModMs &&
+              copiedPhotosCount === 0
+            ) {
+              archivedSheetsSummary.upToDate++;
+              continue;
+            }
+
+            const [srcArchSheetMeta, mirArchSheetMeta] = await Promise.all([
+              sheets.spreadsheets.get({
+                spreadsheetId: archTarget.archiveSpreadsheetId,
+                fields: 'sheets(properties(title))'
+              }),
+              sheets.spreadsheets.get({
+                spreadsheetId: existingArchMirror.id,
+                fields: 'sheets(properties(title))'
+              })
+            ]);
+
+            const srcTabs = ((srcArchSheetMeta.data?.sheets as any[]) || [])
+              .map((s) => String(s?.properties?.title || '').trim())
+              .filter(Boolean);
+            const mirTabs = ((mirArchSheetMeta.data?.sheets as any[]) || [])
+              .map((s) => String(s?.properties?.title || '').trim())
+              .filter(Boolean);
+
+            if (srcTabs.length === 0) {
+              archivedSheetsSummary.upToDate++;
+              continue;
+            }
+
+            const [srcValsRes, mirValsRes] = await Promise.all([
+              sheets.spreadsheets.values.batchGet({
+                spreadsheetId: archTarget.archiveSpreadsheetId,
+                ranges: srcTabs.map((t) => quoteSheetTabName(t))
+              }),
+              mirTabs.length > 0
+                ? sheets.spreadsheets.values.batchGet({
+                    spreadsheetId: existingArchMirror.id,
+                    ranges: mirTabs.map((t) => quoteSheetTabName(t))
+                  })
+                : Promise.resolve({ data: { valueRanges: [] } })
+            ]);
+
+            const srcValRanges: any[] = Array.isArray(srcValsRes.data?.valueRanges) ? srcValsRes.data.valueRanges : [];
+            const mirValRanges: any[] = Array.isArray(mirValsRes.data?.valueRanges) ? mirValsRes.data.valueRanges : [];
+
+            const srcMap = new Map<string, any[][]>();
+            srcTabs.forEach((t, idx) => {
+              srcMap.set(t, Array.isArray(srcValRanges[idx]?.values) ? srcValRanges[idx].values : []);
+            });
+            const mirMap = new Map<string, any[][]>();
+            mirTabs.forEach((t, idx) => {
+              mirMap.set(t, Array.isArray(mirValRanges[idx]?.values) ? mirValRanges[idx].values : []);
+            });
+
+            // Archive files are append-only: protect backup copy against accidental wipe/shrink
+            let archiveShrinkDetected = false;
+            for (const [tabName, existingMirRows] of mirMap.entries()) {
+              const newSrcRows = srcMap.get(tabName) || [];
+              if (existingMirRows.length > 1 && newSrcRows.length < existingMirRows.length) {
+                archiveShrinkDetected = true;
+                break;
+              }
+            }
+            if (archiveShrinkDetected) {
+              archivedSheetsSummary.failed++;
+              details.push(`Safety Guard Arsip: penimpaan backup "${expectedArchMirrorName}" dilewati karena jumlah baris arsip sumber berkurang.`);
+              continue;
+            }
+
+            const mirTabSet = new Set(mirTabs);
+            const missingArchTabs = srcTabs.filter((t) => !mirTabSet.has(t));
+            if (missingArchTabs.length > 0) {
+              await sheets.spreadsheets.batchUpdate({
+                spreadsheetId: existingArchMirror.id,
+                requestBody: {
+                  requests: missingArchTabs.map((title) => ({ addSheet: { properties: { title } } }))
+                }
+              });
+            }
+
+            const archPhotoIdMap = new Map<string, string>(photoIdMap);
+            const archHistoricalPhotoMap = extractHistoricalPhotoIdMap(srcMap, mirMap);
+            for (const [mId, bId] of archHistoricalPhotoMap.entries()) {
+              if (!archPhotoIdMap.has(mId)) {
+                archPhotoIdMap.set(mId, bId);
+              }
+            }
+
+            const archRangesToClear: string[] = [];
+            const archBatchWrite: Array<{ range: string; values: any[][] }> = [];
+            for (const tabTitle of srcTabs) {
+              const rawRows = srcMap.get(tabTitle) || [];
+              const { rows: rewrittenRows, replacementsCount } = rewriteSheetRowsPhotoLinks(rawRows, archPhotoIdMap);
+              totalReplacedLinks += replacementsCount;
+              const existingRows = mirMap.get(tabTitle);
+              const diff = buildSmartTabMirrorDiff(tabTitle, rewrittenRows, existingRows);
+              if (diff.changed) {
+                if (diff.clearRange) archRangesToClear.push(diff.clearRange);
+                archBatchWrite.push(...diff.writeEntries);
+              }
+            }
+
+            if (archBatchWrite.length > 0 || archRangesToClear.length > 0) {
+              if (archBatchWrite.length > 0) {
+                await executeChunkedServerValuesBatchUpdate(
+                  sheets,
+                  existingArchMirror.id,
+                  archBatchWrite,
+                  'RAW',
+                  mirrorWriteDeadlineMs
+                );
+              }
+              if (archRangesToClear.length > 0) {
+                await executeServerValuesBatchClearWithRetry(
+                  sheets,
+                  existingArchMirror.id,
+                  archRangesToClear,
+                  mirrorWriteDeadlineMs
+                );
+              }
+              archivedSheetsSummary.synced++;
+            } else {
+              archivedSheetsSummary.upToDate++;
+            }
+          }
+        } catch (archSyncErr: any) {
+          archivedSheetsSummary.failed++;
+          console.warn(
+            `[backup] Archive mirror sync failed for ${archTarget.archiveFileName} (${archTarget.archiveSpreadsheetId}):`,
+            archSyncErr?.message || archSyncErr
+          );
+        }
+      }
+
+      details.push(
+        `Backup File Arsip: ${archivedSheetsSummary.totalArchives} file diperiksa (${archivedSheetsSummary.synced} disalin/diperbarui, ${archivedSheetsSummary.upToDate} sudah sinkron${archivedSheetsSummary.failed > 0 ? `, ${archivedSheetsSummary.failed} gagal` : ''}).`
+      );
+    }
+
     await drive.files
       .update({
         fileId: targetMirrorId,
@@ -1603,6 +2036,7 @@ async function runMirrorDriveBackup(params: {
         failed: failedPhotosCount,
         remaining: remainingToCopy
       },
+      ...(archivedSheetsSummary ? { archivedSheetsSummary } : {}),
       timingsMs: {
         listFoldersMs,
         copyPhotosMs,

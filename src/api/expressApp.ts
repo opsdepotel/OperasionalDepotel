@@ -26,6 +26,8 @@ import {
   getCachedLaporanRowNumber,
   resolveCachedLaporanHeaderIndices,
   setCachedLaporanHeaderIndices,
+  isSafeLaporanAiHeaderIndices,
+  MIN_VALID_LAPORAN_AI_COL_IDX,
   getUsageCacheMutationVersion,
   getFreshUsageCacheItems,
   getWarmUsageCacheForDuplicateCheck,
@@ -34,6 +36,8 @@ import type { UsageReportItem } from '../types.js';
 import { activityRouter } from './activityRoutes.js';
 import { authRouter } from './authRoutes.js';
 import { kategoriLaporanRouter } from './kategoriLaporanRoutes.js';
+import { archiveRouter } from './archiveRoutes.js';
+import { orphanCleanupRouter } from './orphanCleanupRoutes.js';
 import {
   getFewShotKategoriPromptBlock,
   syncKategoriLaporanForUsageItem
@@ -652,6 +656,14 @@ expressApp.use('/activities', activityRouter);
 // Web Push Notifications Endpoints (VAPID)
 expressApp.use('/api/push', pushRouter);
 expressApp.use('/push', pushRouter);
+
+// Database Archiving & View-Only Archive Reader Endpoints (/api/archive)
+expressApp.use('/api/archive', archiveRouter);
+expressApp.use('/archive', archiveRouter);
+
+// Administrator Orphan Data Cleanup & Empty Row Compaction Endpoints (/api/admin/orphan-cleanup)
+expressApp.use('/api/admin/orphan-cleanup', orphanCleanupRouter);
+expressApp.use('/admin/orphan-cleanup', orphanCleanupRouter);
 
 // AI Screen Recapture & Spoofing Detection Endpoint
 const handleCheckScreenRecapture = async (req: express.Request, res: express.Response) => {
@@ -1352,6 +1364,7 @@ interface DuplicateCheckCacheEntry {
   laporanRows: any[][];
   cancelledUids: Set<string>;
   rowIndicesReliable: boolean;
+  headerIndicesReliable: boolean;
 }
 
 interface DuplicateItemMetadata {
@@ -1503,6 +1516,7 @@ async function loadDuplicateCheckSnapshot(
         laporanRows: rebuiltRows,
         cancelledUids: ramCancelled,
         rowIndicesReliable: false,
+        headerIndicesReliable: false,
       };
       return {
         laporanRows: rebuiltRows,
@@ -1593,6 +1607,7 @@ async function loadDuplicateCheckSnapshot(
         laporanRows,
         cancelledUids,
         rowIndicesReliable,
+        headerIndicesReliable: rowIndicesReliable,
       };
       if (rowIndicesReliable) {
         seedLaporanRowAndHeaderCacheFromRows(targetSpreadsheetId, laporanRows);
@@ -1932,7 +1947,7 @@ async function updateLaporanBbmVerifiedOnServer(params: {
 
     // 1. Check shared header indices cache first (RAM -> /tmp -> Firestore across cold starts)
     const sharedHdr = await resolveCachedLaporanHeaderIndices(targetSpreadsheetId);
-    if (sharedHdr) {
+    if (sharedHdr && isSafeLaporanAiHeaderIndices(sharedHdr.bbmColIdx, sharedHdr.noTransColIdx)) {
       bbmColIdx = sharedHdr.bbmColIdx;
       noTransColIdx = sharedHdr.noTransColIdx;
     }
@@ -1946,6 +1961,8 @@ async function updateLaporanBbmVerifiedOnServer(params: {
     }
 
     // 2. Check warm duplicateCheckMemoryCache (populated moments earlier during duplicate check).
+    // CRITICAL: NEVER read header indices from synthetic compact rows (headerIndicesReliable === false),
+    // because buildCompactLaporanRowsFromUsageItems places BBMVerified/NoTransaksiBBM at indices 7/8 (Cols H/I).
     if (
       (rowNumber === -1 || bbmColIdx === -1 || noTransColIdx === -1) &&
       duplicateCheckMemoryCache &&
@@ -1954,7 +1971,7 @@ async function updateLaporanBbmVerifiedOnServer(params: {
       duplicateCheckMemoryCache.laporanRows.length > 1
     ) {
       const memRows = duplicateCheckMemoryCache.laporanRows;
-      if (bbmColIdx === -1 || noTransColIdx === -1) {
+      if ((bbmColIdx === -1 || noTransColIdx === -1) && duplicateCheckMemoryCache.headerIndicesReliable) {
         const memHeaders = (memRows[0] || []).map((h: any) => String(h || '').trim());
         const foundBbm = memHeaders.findIndex((h) => {
           const norm = h.toLowerCase().replace(/[^a-z0-9]/g, '');
@@ -1964,7 +1981,7 @@ async function updateLaporanBbmVerifiedOnServer(params: {
           const norm = h.toLowerCase().replace(/[^a-z0-9]/g, '');
           return norm === 'notransaksibbm' || norm === 'notransaksi' || norm === 'nomortransaksibbm';
         });
-        if (foundBbm !== -1 && foundNoTrans !== -1) {
+        if (isSafeLaporanAiHeaderIndices(foundBbm, foundNoTrans)) {
           bbmColIdx = foundBbm;
           noTransColIdx = foundNoTrans;
           setCachedLaporanHeaderIndices(targetSpreadsheetId, bbmColIdx, noTransColIdx);
@@ -2113,7 +2130,7 @@ async function updateLaporanBbmVerifiedOnServer(params: {
     }
 
     if (bbmColIdx === -1) {
-      bbmColIdx = rawHeaders.length > 0 ? rawHeaders.length : 16; // default col Q
+      bbmColIdx = Math.max(rawHeaders.length > 0 ? rawHeaders.length : 16, MIN_VALID_LAPORAN_AI_COL_IDX); // default col Q (16)
       rawHeaders[bbmColIdx] = 'BBMVerified';
       await expandLaporanGridColumnsIfNeededOnServer(activeToken, targetSpreadsheetId, bbmColIdx + 1);
       const headerColLetter = columnIndexToLetter(bbmColIdx);
@@ -2138,7 +2155,7 @@ async function updateLaporanBbmVerifiedOnServer(params: {
     }
 
     if (noTransColIdx === -1) {
-      noTransColIdx = Math.max(rawHeaders.length, bbmColIdx + 1); // default col R (17)
+      noTransColIdx = Math.max(rawHeaders.length, bbmColIdx + 1, MIN_VALID_LAPORAN_AI_COL_IDX + 1); // default col R (17)
       rawHeaders[noTransColIdx] = 'NoTransaksiBBM';
       await expandLaporanGridColumnsIfNeededOnServer(activeToken, targetSpreadsheetId, noTransColIdx + 1);
       const noTransHeaderLetter = columnIndexToLetter(noTransColIdx);
@@ -2173,6 +2190,14 @@ async function updateLaporanBbmVerifiedOnServer(params: {
           );
         }
       }
+    }
+
+    // Final hard guard: NEVER write AI verification columns into core Laporan columns A..M (indices 0..12)
+    if (!isSafeLaporanAiHeaderIndices(bbmColIdx, noTransColIdx)) {
+      console.error(
+        `[verify-bbm-receipt] Aborted write for ${cleanItemId}: unsafe column indices bbmColIdx=${bbmColIdx}, noTransColIdx=${noTransColIdx}.`
+      );
+      return false;
     }
 
     setCachedLaporanHeaderIndices(targetSpreadsheetId, bbmColIdx, noTransColIdx);

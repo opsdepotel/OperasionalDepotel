@@ -164,6 +164,39 @@ function buildGoogleMapsUrl(coords: { lat: number; lng: number }): string {
   return `https://www.google.com/maps?q=${encodeURIComponent(`${coords.lat},${coords.lng}`)}`;
 }
 
+function getUidStatusMeta(status?: RequestStatus): { label: string; className: string } {
+  switch (status) {
+    case RequestStatus.PENDING_APPROVAL:
+      return { label: 'PENDING APPROVAL', className: 'bg-amber-50 text-amber-800 border-amber-200' };
+    case RequestStatus.PARTIALLY_APPROVED:
+      return { label: 'DISETUJUI SEBAGIAN', className: 'bg-blue-50 text-blue-700 border-blue-200' };
+    case RequestStatus.APPROVED:
+      return { label: 'DISETUJUI', className: 'bg-blue-50 text-blue-700 border-blue-200' };
+    case RequestStatus.PENDING_PENGAJUAN_TRANSFER:
+      return { label: 'MENUNGGU TRANSFER', className: 'bg-amber-50 text-amber-800 border-amber-200' };
+    case RequestStatus.PENDING_TALANGAN_TRANSFER:
+      return { label: 'MENUNGGU REIMBURSE', className: 'bg-orange-50 text-orange-800 border-orange-200' };
+    case RequestStatus.TRANSFERRED:
+      return { label: 'SUDAH DITRANSFER', className: 'bg-purple-50 text-purple-800 border-purple-200' };
+    case RequestStatus.TRANSFER_BERTAHAP:
+      return { label: 'TRANSFER BERTAHAP', className: 'bg-fuchsia-50 text-fuchsia-800 border-fuchsia-200' };
+    case RequestStatus.REPORTING:
+      return { label: 'PROSES LAPORAN', className: 'bg-sky-50 text-sky-800 border-sky-200' };
+    case RequestStatus.REVIEW_MANAGER:
+      return { label: 'REVIEW MANAGER', className: 'bg-cyan-50 text-cyan-800 border-cyan-200' };
+    case RequestStatus.REVIEW_ADMIN:
+      return { label: 'REVIEW FINANCE', className: 'bg-indigo-50 text-indigo-800 border-indigo-200' };
+    case RequestStatus.CLOSED:
+      return { label: 'CLOSED', className: 'bg-emerald-50 text-emerald-800 border-emerald-200' };
+    case RequestStatus.REJECTED:
+      return { label: 'DITOLAK', className: 'bg-rose-50 text-rose-700 border-rose-200' };
+    case RequestStatus.CANCELLED:
+      return { label: 'DIBATALKAN', className: 'bg-slate-100 text-slate-600 border-slate-300' };
+    default:
+      return { label: 'STATUS TIDAK DITEMUKAN', className: 'bg-slate-100 text-slate-500 border-slate-200' };
+  }
+}
+
 export type BbmVerificationStatusFilter = 'ALL' | 'UNVERIFIED' | 'FAILED';
 
 export const AdminBackupVerificationModal: React.FC<AdminBackupVerificationModalProps> = ({
@@ -347,6 +380,8 @@ export const AdminBackupVerificationModal: React.FC<AdminBackupVerificationModal
       const haystack = [
         item.id,
         item.requestId,
+        row.parentReq?.status || '',
+        getUidStatusMeta(row.parentReq?.status).label,
         siteId,
         userName,
         userDivisi,
@@ -961,8 +996,21 @@ export const AdminBackupVerificationModal: React.FC<AdminBackupVerificationModal
                               >
                                 {item.requestId}
                               </div>
+                              {(() => {
+                                const uidStatus = getUidStatusMeta(row.parentReq?.status);
+                                return (
+                                  <div className="mt-1">
+                                    <span
+                                      className={`inline-flex items-center text-[9px] font-bold px-1.5 py-0.5 rounded border tracking-wide uppercase ${uidStatus.className}`}
+                                      title={row.parentReq?.status ? `Status UID: ${row.parentReq.status}` : 'Data induk Pengajuan belum termuat'}
+                                    >
+                                      {uidStatus.label}
+                                    </span>
+                                  </div>
+                                );
+                              })()}
                               <div
-                                className="text-[10px] text-slate-500 mt-0.5 break-words line-clamp-2"
+                                className="text-[10px] text-slate-500 mt-1 break-words line-clamp-2"
                                 title={siteId}
                               >
                                 Site: <strong className="text-slate-700">{siteId}</strong>
@@ -1148,7 +1196,19 @@ export const AdminBackupVerificationModal: React.FC<AdminBackupVerificationModal
                             <div className="font-mono font-bold text-xs text-indigo-700">
                               {item.requestId}
                             </div>
-                            <div className="text-[11px] text-slate-600 truncate">
+                            {(() => {
+                              const uidStatus = getUidStatusMeta(row.parentReq?.status);
+                              return (
+                                <div className="mt-0.5">
+                                  <span
+                                    className={`inline-flex items-center text-[9px] font-bold px-1.5 py-0.5 rounded border tracking-wide uppercase ${uidStatus.className}`}
+                                  >
+                                    {uidStatus.label}
+                                  </span>
+                                </div>
+                              );
+                            })()}
+                            <div className="text-[11px] text-slate-600 truncate mt-0.5">
                               Site: <strong className="text-slate-800">{siteId}</strong>
                             </div>
                           </div>

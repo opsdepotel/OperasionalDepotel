@@ -43,7 +43,21 @@ const laporanHeaderIndicesCache = new Map<
   string,
   { bbmColIdx: number; noTransColIdx: number; cachedAt: number }
 >();
-const LAPORAN_HEADERS_TMP_FILE = path.join(os.tmpdir(), 'dioms_laporan_headers_v1.json');
+const LAPORAN_HEADERS_TMP_FILE = path.join(os.tmpdir(), 'dioms_laporan_headers_v2.json');
+const LEGACY_LAPORAN_HEADERS_TMP_FILE = path.join(os.tmpdir(), 'dioms_laporan_headers_v1.json');
+
+// Core Laporan columns A..M (indices 0..12: ItemUID..Timestamp) must NEVER be written as AI verification columns.
+export const MIN_VALID_LAPORAN_AI_COL_IDX = 13;
+
+export function isSafeLaporanAiHeaderIndices(bbmColIdx: number, noTransColIdx: number): boolean {
+  return (
+    Number.isInteger(bbmColIdx) &&
+    Number.isInteger(noTransColIdx) &&
+    bbmColIdx >= MIN_VALID_LAPORAN_AI_COL_IDX &&
+    noTransColIdx >= MIN_VALID_LAPORAN_AI_COL_IDX &&
+    bbmColIdx !== noTransColIdx
+  );
+}
 
 function getUsageSharedCacheKey(spreadsheetId?: string): string {
   const sid = (spreadsheetId || lastUsageSpreadsheetId || readServerConfig().spreadsheetId || 'default').trim();
@@ -51,6 +65,11 @@ function getUsageSharedCacheKey(spreadsheetId?: string): string {
 }
 
 function getLaporanHeaderSharedCacheKey(spreadsheetId?: string): string {
+  const sid = (spreadsheetId || lastUsageSpreadsheetId || readServerConfig().spreadsheetId || 'default').trim();
+  return `laporan_hdr_idx_v2_${sid}`;
+}
+
+function getLegacyLaporanHeaderSharedCacheKey(spreadsheetId?: string): string {
   const sid = (spreadsheetId || lastUsageSpreadsheetId || readServerConfig().spreadsheetId || 'default').trim();
   return `laporan_hdr_idx_${sid}`;
 }
@@ -117,6 +136,7 @@ function loadLaporanHeadersFromTmp(
       typeof entry.bbmColIdx === 'number' &&
       typeof entry.noTransColIdx === 'number' &&
       typeof entry.cachedAt === 'number' &&
+      isSafeLaporanAiHeaderIndices(entry.bbmColIdx, entry.noTransColIdx) &&
       Date.now() - entry.cachedAt < LAPORAN_HEADER_INDICES_TTL_MS
     ) {
       return entry;
@@ -163,24 +183,29 @@ export function seedLaporanRowAndHeaderCacheFromRows(spreadsheetId: string, rows
     colMap.get('nomortransaksibbm') ??
     -1;
 
-  if (bbmIdx !== -1 || noTransIdx !== -1) {
+  const safeBbmIdx = bbmIdx >= MIN_VALID_LAPORAN_AI_COL_IDX ? bbmIdx : -1;
+  const safeNoTransIdx = noTransIdx >= MIN_VALID_LAPORAN_AI_COL_IDX ? noTransIdx : -1;
+
+  if (safeBbmIdx !== -1 || safeNoTransIdx !== -1) {
     const existingHdr = laporanHeaderIndicesCache.get(spreadsheetId);
-    const nextBbm = bbmIdx !== -1 ? bbmIdx : (existingHdr?.bbmColIdx ?? -1);
-    const nextNoTrans = noTransIdx !== -1 ? noTransIdx : (existingHdr?.noTransColIdx ?? -1);
-    const indicesChanged =
-      !existingHdr || existingHdr.bbmColIdx !== nextBbm || existingHdr.noTransColIdx !== nextNoTrans;
-    laporanHeaderIndicesCache.set(spreadsheetId, {
-      bbmColIdx: nextBbm,
-      noTransColIdx: nextNoTrans,
-      cachedAt: now
-    });
-    if (indicesChanged && nextBbm !== -1 && nextNoTrans !== -1) {
-      persistLaporanHeadersToTmp();
-      void setSharedServerCache(
-        getLaporanHeaderSharedCacheKey(spreadsheetId),
-        { bbmColIdx: nextBbm, noTransColIdx: nextNoTrans },
-        SHARED_LAPORAN_HEADER_INDICES_TTL_MS
-      );
+    const nextBbm = safeBbmIdx !== -1 ? safeBbmIdx : (existingHdr?.bbmColIdx ?? -1);
+    const nextNoTrans = safeNoTransIdx !== -1 ? safeNoTransIdx : (existingHdr?.noTransColIdx ?? -1);
+    if (isSafeLaporanAiHeaderIndices(nextBbm, nextNoTrans)) {
+      const indicesChanged =
+        !existingHdr || existingHdr.bbmColIdx !== nextBbm || existingHdr.noTransColIdx !== nextNoTrans;
+      laporanHeaderIndicesCache.set(spreadsheetId, {
+        bbmColIdx: nextBbm,
+        noTransColIdx: nextNoTrans,
+        cachedAt: now
+      });
+      if (indicesChanged) {
+        persistLaporanHeadersToTmp();
+        void setSharedServerCache(
+          getLaporanHeaderSharedCacheKey(spreadsheetId),
+          { bbmColIdx: nextBbm, noTransColIdx: nextNoTrans },
+          SHARED_LAPORAN_HEADER_INDICES_TTL_MS
+        );
+      }
     }
   }
 
@@ -273,9 +298,13 @@ export function getCachedLaporanHeaderIndices(
 ): { bbmColIdx: number; noTransColIdx: number } | null {
   if (!spreadsheetId) return null;
   let entry = laporanHeaderIndicesCache.get(spreadsheetId);
-  if (!entry || Date.now() - entry.cachedAt >= LAPORAN_HEADER_INDICES_TTL_MS) {
+  if (
+    !entry ||
+    !isSafeLaporanAiHeaderIndices(entry.bbmColIdx, entry.noTransColIdx) ||
+    Date.now() - entry.cachedAt >= LAPORAN_HEADER_INDICES_TTL_MS
+  ) {
     const fromTmp = loadLaporanHeadersFromTmp(spreadsheetId);
-    if (fromTmp) {
+    if (fromTmp && isSafeLaporanAiHeaderIndices(fromTmp.bbmColIdx, fromTmp.noTransColIdx)) {
       laporanHeaderIndicesCache.set(spreadsheetId, fromTmp);
       entry = fromTmp;
     } else {
@@ -289,10 +318,10 @@ export async function resolveCachedLaporanHeaderIndices(
   spreadsheetId: string
 ): Promise<{ bbmColIdx: number; noTransColIdx: number } | null> {
   const localHit = getCachedLaporanHeaderIndices(spreadsheetId);
-  if (localHit && localHit.bbmColIdx !== -1 && localHit.noTransColIdx !== -1) {
+  if (localHit && isSafeLaporanAiHeaderIndices(localHit.bbmColIdx, localHit.noTransColIdx)) {
     return localHit;
   }
-  if (!spreadsheetId) return localHit;
+  if (!spreadsheetId) return null;
 
   const shared = await getSharedServerCache<{ bbmColIdx: number; noTransColIdx: number }>(
     getLaporanHeaderSharedCacheKey(spreadsheetId)
@@ -300,9 +329,8 @@ export async function resolveCachedLaporanHeaderIndices(
   if (
     shared?.data &&
     typeof shared.data.bbmColIdx === 'number' &&
-    shared.data.bbmColIdx !== -1 &&
     typeof shared.data.noTransColIdx === 'number' &&
-    shared.data.noTransColIdx !== -1
+    isSafeLaporanAiHeaderIndices(shared.data.bbmColIdx, shared.data.noTransColIdx)
   ) {
     laporanHeaderIndicesCache.set(spreadsheetId, {
       bbmColIdx: shared.data.bbmColIdx,
@@ -315,7 +343,7 @@ export async function resolveCachedLaporanHeaderIndices(
       noTransColIdx: shared.data.noTransColIdx
     };
   }
-  return localHit;
+  return null;
 }
 
 export function setCachedLaporanHeaderIndices(
@@ -324,6 +352,12 @@ export function setCachedLaporanHeaderIndices(
   noTransColIdx: number
 ): void {
   if (!spreadsheetId) return;
+  if (!isSafeLaporanAiHeaderIndices(bbmColIdx, noTransColIdx)) {
+    console.warn(
+      `[usageRoutes] Rejected unsafe Laporan AI header indices (bbmColIdx=${bbmColIdx}, noTransColIdx=${noTransColIdx}) to protect core columns A-M.`
+    );
+    return;
+  }
   const existing = laporanHeaderIndicesCache.get(spreadsheetId);
   const changed =
     !existing || existing.bbmColIdx !== bbmColIdx || existing.noTransColIdx !== noTransColIdx;
@@ -332,7 +366,7 @@ export function setCachedLaporanHeaderIndices(
     noTransColIdx,
     cachedAt: Date.now()
   });
-  if (changed && bbmColIdx !== -1 && noTransColIdx !== -1) {
+  if (changed) {
     persistLaporanHeadersToTmp();
     void setSharedServerCache(
       getLaporanHeaderSharedCacheKey(spreadsheetId),
@@ -400,9 +434,13 @@ export function invalidateUsageCache(spreadsheetId?: string): void {
     if (fs.existsSync(LAPORAN_HEADERS_TMP_FILE)) {
       fs.unlinkSync(LAPORAN_HEADERS_TMP_FILE);
     }
+    if (fs.existsSync(LEGACY_LAPORAN_HEADERS_TMP_FILE)) {
+      fs.unlinkSync(LEGACY_LAPORAN_HEADERS_TMP_FILE);
+    }
   } catch {}
   void deleteSharedServerCache(getUsageSharedCacheKey(targetSid));
   void deleteSharedServerCache(getLaporanHeaderSharedCacheKey(targetSid));
+  void deleteSharedServerCache(getLegacyLaporanHeaderSharedCacheKey(targetSid));
 }
 
 export function updateUsageCacheItemInPlace(

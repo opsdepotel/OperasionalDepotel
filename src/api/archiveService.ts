@@ -1,0 +1,2769 @@
+/**
+ * Server-side Database Archiving Engine (Financial & Non-Financial) + View-Only Archive Reader.
+ *
+ * Safeguards:
+ * - Strict separation between NON_FINANCIAL (>60 days: Activity, ResetDeviceLog, DevicePermissionsLog)
+ *   and FINANCIAL (>60 days CLOSED / CANCELLED UIDs with linked Laporan, ItemReviewHistory, KategoriLaporan).
+ * - Mandatory Per-User & Global Zero-Diff Balance Verification before removing ANY financial row.
+ * - Synthetic Carry-Forward rows (`ADJ-CF-*`, `siteId: 'ADJUSTMENT'`, `jumlahPengajuan: 0`) preserve
+ *   locked Operational Balance formulas (`Total Transfer + Total Adjustment - Total Laporan Disetujui`)
+ *   with Rp 0 drift, and are never re-archived so Opsi B cumulative roll-up stays exact across unlimited batches.
+ * - Copy-First -> Verify-Archive-Written -> Compact-Active-Tabs -> Persist-ArchiveMeta sequence guarantees
+ *   zero data loss on transient network/API errors.
+ * - All writes use `valueInputOption=RAW` to prevent spreadsheet formula injection.
+ */
+
+import { getServerAccessToken } from '../lib/serverGoogleAuth.js';
+import { readServerConfig } from './expressApp.js';
+import { invalidateUsageCache } from './usageRoutes.js';
+import { invalidateHistoryCache } from './historyRoutes.js';
+import {
+  KATEGORI_LAPORAN_HEADERS,
+  KATEGORI_LAPORAN_SHEET,
+  invalidateKategoriRowsCache
+} from './kategoriLaporanService.js';
+import {
+  deleteSharedServerCache,
+  getSharedServerCache,
+  setSharedServerCache
+} from './firestoreServerCache.js';
+import {
+  ArchiveBatchMeta,
+  ArchiveCarryForwardPreviewItem,
+  ArchiveCategoryType,
+  ArchiveExecuteResult,
+  ArchivePreviewResult,
+  ArchiveRollupSummary,
+  ArchivedActivityRecord,
+  ArchivedBudgetRequestRecord,
+  BudgetRequest,
+  ItemReviewHistory,
+  ItemStatus,
+  RequestStatus,
+  Role,
+  UsageReportItem,
+  UserActivity
+} from '../types.js';
+
+export const ARCHIVE_META_SHEET = 'ArchiveMeta';
+const DEFAULT_BACKUP_FOLDER_ID = '1RZHDhcGEdrEu1S1OJh24Za1qkxfU-1kE';
+const ARCHIVE_META_HEADERS = [
+  'ArchiveID',
+  'Type',
+  'CutoffDate',
+  'MinAgeDays',
+  'ExecutedAt',
+  'ExecutedBy',
+  'ArchiveSpreadsheetId',
+  'ArchiveFileName',
+  'ArchiveWebUrl',
+  'RowCountsJson',
+  'ArchivedTotalPengajuan',
+  'ArchivedTotalTransferred',
+  'ArchivedTotalClosed',
+  'CarryForwardCount',
+  'CarryForwardTotal',
+  'ArchivedClosedCount',
+  'ArchivedCancelledCount',
+  'ZeroDiffVerified',
+  'Status',
+  'Notes'
+];
+
+const PENGAJUAN_DEFAULT_HEADERS = [
+  'UID', 'UserEmail', 'ManagerEmail', 'TanggalPemakaian', 'SiteID',
+  'JumlahPengajuan', 'Keterangan', 'Status', 'ManagerActionAmount',
+  'ManagerComment', 'AdminActionAmount', 'AdminComment', 'CreatedAt', 'BuktiTransferUrl', 'BuktiTransferFileId',
+  'AdminActionTime', 'Timestamp'
+];
+
+const LAPORAN_DEFAULT_HEADERS = [
+  'ItemUID', 'UID', 'TanggalPenggunaan', 'Nominal', 'Keterangan',
+  'BuktiUrl', 'BuktiFileId', 'StatusManager', 'ManagerComment',
+  'StatusAdmin', 'AdminComment', 'UpdatedAt', 'Timestamp',
+  'IsBBM', 'PlatNomorKendaraan', 'IsGenset', 'BBMVerified', 'NoTransaksiBBM'
+];
+
+const ITEM_REVIEW_HISTORY_DEFAULT_HEADERS = [
+  'HistoryID', 'ItemUID', 'RequestUID', 'Timestamp', 'ActorRole', 'ActorEmail', 'ActorNama',
+  'ActionType', 'Status', 'Catatan', 'TanggalPenggunaan', 'Nominal', 'Keterangan', 'BuktiFileId', 'BuktiUrl'
+];
+
+const ACTIVITY_DEFAULT_HEADERS = [
+  'ActivityID', 'UserEmail', 'Tanggal', 'CreatedAt', 'SiteID', 'SiteName', 'CoordinatesDb', 'CoordinatesActual',
+  'Keterangan', 'BuktiUrl', 'BuktiFileId', 'IndikasiFake', 'FakeReason',
+  'AiRecaptureVerdict', 'AiRecaptureConfidence', 'AiRecaptureSummary', 'AiRecaptureIndicators', 'AiRecaptureCheckedAt',
+  'Timestamp', 'JenisKendaraan', 'PlatNomor', 'IsBackup', 'BackupVerified'
+];
+
+const RESET_DEVICE_LOG_DEFAULT_HEADERS = [
+  'LogID', 'Timestamp', 'AdminEmail', 'AdminNama', 'TargetUserEmail', 'TargetUserNama', 'OldDeviceId', 'Keterangan'
+];
+
+const DEVICE_PERMISSIONS_LOG_SHEET = 'DevicePermissionsLog';
+const DEVICE_PERMISSIONS_LOG_DEFAULT_HEADERS = [
+  'LogID', 'Timestamp', 'UserEmail', 'UserNama', 'Role', 'DivisiSubDivisi',
+  'IzinKamera', 'IzinLokasi', 'IzinNotifikasi', 'SemuaDiizinkan',
+  'TipePerangkat', 'InfoBrowser', 'UserAgent'
+];
+
+const ARCHIVE_META_RAM_TTL_MS = 5 * 60 * 1000;
+const ARCHIVE_META_SHARED_TTL_MS = 10 * 60 * 1000;
+const ARCHIVE_READ_RAM_TTL_MS = 10 * 60 * 1000;
+const USERS_SUBORDINATE_TTL_MS = 5 * 60 * 1000;
+const CHUNK_MAX_ROWS = 400;
+const CHUNK_MAX_BYTES = 220 * 1024;
+const TRANSIENT_STATUS_CODES = new Set([429, 500, 502, 503, 504]);
+
+const archiveSummaryRamCache = new Map<string, { summary: ArchiveRollupSummary; cachedAt: number }>();
+const archiveFinancialDataCache = new Map<
+  string,
+  {
+    requests: ArchivedBudgetRequestRecord[];
+    usageItemsByUid: Map<string, UsageReportItem[]>;
+    historiesByUid: Map<string, ItemReviewHistory[]>;
+    cachedAt: number;
+  }
+>();
+const archiveActivityDataCache = new Map<
+  string,
+  {
+    activities: ArchivedActivityRecord[];
+    cachedAt: number;
+  }
+>();
+const managerSubordinatesCache = new Map<
+  string,
+  { map: Map<string, Set<string>>; divisiByEmail: Map<string, string>; cachedAt: number }
+>();
+const activeArchiveLocks = new Set<string>();
+
+function getArchiveMetaSharedKey(spreadsheetId: string): string {
+  return `archive_meta_${spreadsheetId.trim()}`;
+}
+
+export function invalidateArchiveCaches(spreadsheetId?: string): void {
+  if (!spreadsheetId) {
+    const keys = Array.from(archiveSummaryRamCache.keys());
+    archiveSummaryRamCache.clear();
+    archiveFinancialDataCache.clear();
+    archiveActivityDataCache.clear();
+    for (const sid of keys) {
+      void deleteSharedServerCache(getArchiveMetaSharedKey(sid));
+    }
+    return;
+  }
+  archiveSummaryRamCache.delete(spreadsheetId);
+  archiveFinancialDataCache.clear();
+  archiveActivityDataCache.clear();
+  void deleteSharedServerCache(getArchiveMetaSharedKey(spreadsheetId));
+}
+
+function normalizeHeaderKey(h: unknown): string {
+  return String(h ?? '').trim().toLowerCase().replace(/[^a-z0-9]/g, '');
+}
+
+function buildHeaderIndexMap(headerRow: any[]): Map<string, number> {
+  const map = new Map<string, number>();
+  if (!Array.isArray(headerRow)) return map;
+  headerRow.forEach((h, i) => {
+    const key = normalizeHeaderKey(h);
+    if (key && !map.has(key)) map.set(key, i);
+  });
+  return map;
+}
+
+function getCell(row: any[], colMap: Map<string, number>, keys: string[], fallbackIdx: number): any {
+  for (const k of keys) {
+    const idx = colMap.get(k);
+    if (idx !== undefined && idx < row.length) return row[idx];
+  }
+  if (fallbackIdx >= 0 && fallbackIdx < row.length) return row[fallbackIdx];
+  return '';
+}
+
+function parseNumeric(val: any): number {
+  if (typeof val === 'number') return Number.isFinite(val) ? val : 0;
+  const raw = String(val ?? '').trim();
+  if (!raw) return 0;
+  const direct = Number(raw);
+  if (Number.isFinite(direct)) return direct;
+  const cleaned = raw.replace(/[^0-9,.-]/g, '');
+  if (!cleaned) return 0;
+  if (/^\-?\d{1,3}(\.\d{3})+(,\d+)?$/.test(cleaned)) {
+    const num = Number(cleaned.replace(/\./g, '').replace(',', '.'));
+    return Number.isFinite(num) ? num : 0;
+  }
+  const fallback = Number(cleaned.replace(/,/g, ''));
+  return Number.isFinite(fallback) ? fallback : 0;
+}
+
+function colIndexToLetter(zeroBasedIndex: number): string {
+  let n = zeroBasedIndex + 1;
+  let result = '';
+  while (n > 0) {
+    const rem = (n - 1) % 26;
+    result = String.fromCharCode(65 + rem) + result;
+    n = Math.floor((n - 1) / 26);
+  }
+  return result || 'A';
+}
+
+function getJakartaNowParts(): {
+  ymd: string;
+  timestamp: string;
+  year: string;
+  todayMidnightUtcMs: number;
+} {
+  const now = new Date();
+  try {
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Jakarta',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: false
+    }).formatToParts(now);
+    const map: Record<string, string> = {};
+    for (const p of parts) map[p.type] = p.value;
+    const hh = map.hour === '24' ? '00' : map.hour || '00';
+    const ymd = `${map.year}-${map.month}-${map.day}`;
+    const todayMidnightUtcMs = Date.UTC(
+      parseInt(map.year, 10),
+      parseInt(map.month, 10) - 1,
+      parseInt(map.day, 10)
+    );
+    return {
+      ymd,
+      timestamp: `${ymd} ${hh}:${map.minute}:${map.second}`,
+      year: map.year,
+      todayMidnightUtcMs
+    };
+  } catch {
+    const ymd = now.toISOString().slice(0, 10);
+    return {
+      ymd,
+      timestamp: now.toISOString().replace('T', ' ').slice(0, 19),
+      year: ymd.slice(0, 4),
+      todayMidnightUtcMs: Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate())
+    };
+  }
+}
+
+function computeCutoffYmd(minAgeDays: number): { cutoffDate: string; todayMidnightUtcMs: number } {
+  const { todayMidnightUtcMs } = getJakartaNowParts();
+  const cutoffMs = todayMidnightUtcMs - minAgeDays * 86_400_000;
+  const d = new Date(cutoffMs);
+  const y = d.getUTCFullYear();
+  const m = String(d.getUTCMonth() + 1).padStart(2, '0');
+  const day = String(d.getUTCDate()).padStart(2, '0');
+  return { cutoffDate: `${y}-${m}-${day}`, todayMidnightUtcMs };
+}
+
+/**
+ * Parses YYYY-MM-DD, DD/MM/YYYY, DD/MM/YYYY, HH.mm.ss, ISO timestamps, or Excel serial dates
+ * into a UTC midnight day timestamp (ms) so ageDays comparison is strictly date-consistent.
+ */
+export function parseAnyDateToUtcDayMs(input: unknown): number | null {
+  if (input === null || input === undefined) return null;
+  if (typeof input === 'number' && Number.isFinite(input) && input > 25000 && input < 80000) {
+    // Google Sheets / Excel serial date (days since 1899-12-30)
+    const utcMs = Date.UTC(1899, 11, 30) + Math.floor(input) * 86_400_000;
+    return utcMs;
+  }
+  const str = String(input).trim();
+  if (!str) return null;
+
+  // YYYY-MM-DD ...
+  const ymd = str.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})/);
+  if (ymd) {
+    const y = parseInt(ymd[1], 10);
+    const m = parseInt(ymd[2], 10);
+    const d = parseInt(ymd[3], 10);
+    if (y >= 2000 && y <= 2100 && m >= 1 && m <= 12 && d >= 1 && d <= 31) {
+      return Date.UTC(y, m - 1, d);
+    }
+  }
+
+  // DD/MM/YYYY or D-M-YYYY (Indonesian locale format)
+  const dmy = str.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{4})/);
+  if (dmy) {
+    const d = parseInt(dmy[1], 10);
+    const m = parseInt(dmy[2], 10);
+    const y = parseInt(dmy[3], 10);
+    if (y >= 2000 && y <= 2100 && m >= 1 && m <= 12 && d >= 1 && d <= 31) {
+      return Date.UTC(y, m - 1, d);
+    }
+  }
+
+  const parsed = new Date(str);
+  if (!Number.isNaN(parsed.getTime())) {
+    return Date.UTC(parsed.getUTCFullYear(), parsed.getUTCMonth(), parsed.getUTCDate());
+  }
+  return null;
+}
+
+function getAgeDays(dateMs: number | null, todayMidnightUtcMs: number): number {
+  if (dateMs === null) return -1;
+  return Math.floor((todayMidnightUtcMs - dateMs) / 86_400_000);
+}
+
+// Locked BBM Duren Sawit exclusion helpers (identical to AGENTS.md & DashboardStats.tsx)
+function isBbmDurenSawitRequest(req: { id?: string; siteId?: string; keterangan?: string }): boolean {
+  const uid = String(req.id || '').trim().toUpperCase();
+  const siteId = String(req.siteId || '').trim().toUpperCase();
+  const ket = String(req.keterangan || '').trim().toUpperCase();
+  return (
+    uid.startsWith('BBMDS') ||
+    uid.startsWith('BBM_DURENSAWIT') ||
+    uid.startsWith('TFDS') ||
+    siteId === 'OPT-DUREN SAWIT' ||
+    siteId === 'BBM DUREN SAWIT' ||
+    siteId.includes('DUREN SAWIT') ||
+    ket.includes('DUREN SAWIT')
+  );
+}
+
+function isBbmDurenSawitUsageItem(
+  item: { requestId?: string; keterangan?: string },
+  bbmReqIdsUpper: Set<string>
+): boolean {
+  const reqId = String(item.requestId || '').trim().toUpperCase();
+  const ket = String(item.keterangan || '').trim().toUpperCase();
+  return (
+    bbmReqIdsUpper.has(reqId) ||
+    reqId.startsWith('BBMDS') ||
+    reqId.startsWith('BBM_DURENSAWIT') ||
+    reqId.startsWith('TFDS') ||
+    ket.includes('DUREN SAWIT')
+  );
+}
+
+function isSyntheticCarryForwardId(id: string): boolean {
+  return String(id || '').trim().toUpperCase().startsWith('ADJ-CF-');
+}
+
+async function fetchWithRetry(
+  url: string,
+  init: RequestInit,
+  timeoutMs = 20_000,
+  maxRetries = 2
+): Promise<Response> {
+  let attempt = 0;
+  while (true) {
+    const res = await fetch(url, {
+      ...init,
+      signal: AbortSignal.timeout(timeoutMs)
+    });
+    if (!TRANSIENT_STATUS_CODES.has(res.status) || attempt >= maxRetries) {
+      return res;
+    }
+    const delayMs = attempt === 0 ? 600 : 1500;
+    attempt++;
+    await new Promise(resolve => setTimeout(resolve, delayMs));
+  }
+}
+
+async function getSpreadsheetTabsMeta(
+  token: string,
+  spreadsheetId: string
+): Promise<Array<{ title: string; sheetId: number; rowCount: number; columnCount: number }>> {
+  const url = `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}?fields=${encodeURIComponent(
+    'sheets(properties(sheetId,title,gridProperties(rowCount,columnCount)))'
+  )}`;
+  const res = await fetchWithRetry(url, {
+    cache: 'no-store',
+    headers: { Authorization: `Bearer ${token}` }
+  });
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    throw new Error(`Gagal membaca metadata spreadsheet [${res.status}]: ${errText.slice(0, 220)}`);
+  }
+  const json: any = await res.json();
+  const sheets: any[] = Array.isArray(json?.sheets) ? json.sheets : [];
+  return sheets.map(s => ({
+    title: String(s?.properties?.title || ''),
+    sheetId: Number(s?.properties?.sheetId ?? 0),
+    rowCount: Number(s?.properties?.gridProperties?.rowCount ?? 1000),
+    columnCount: Number(s?.properties?.gridProperties?.columnCount ?? 26)
+  }));
+}
+
+async function batchGetTabsRaw(
+  token: string,
+  spreadsheetId: string,
+  tabNames: string[]
+): Promise<Record<string, any[][]>> {
+  const out: Record<string, any[][]> = {};
+  if (tabNames.length === 0) return out;
+
+  const qs = tabNames.map(t => `ranges=${encodeURIComponent(t)}`).join('&');
+  const url = `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values:batchGet?${qs}&valueRenderOption=UNFORMATTED_VALUE`;
+  const res = await fetchWithRetry(url, {
+    cache: 'no-store',
+    headers: { Authorization: `Bearer ${token}` }
+  }, 25_000);
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    throw new Error(`Gagal membaca tab spreadsheet [${res.status}]: ${errText.slice(0, 240)}`);
+  }
+  const json: any = await res.json();
+  const ranges: any[] = Array.isArray(json?.valueRanges) ? json.valueRanges : [];
+  tabNames.forEach((name, idx) => {
+    const vals = ranges[idx]?.values;
+    out[name] = Array.isArray(vals) ? vals : [];
+  });
+  return out;
+}
+
+async function ensureTabsAndHeaders(
+  token: string,
+  spreadsheetId: string,
+  tabSpecs: Array<{ title: string; headers: string[] }>
+): Promise<void> {
+  const existingTabs = await getSpreadsheetTabsMeta(token, spreadsheetId);
+  const existingMap = new Map(existingTabs.map(t => [t.title.toLowerCase(), t]));
+  const addRequests: any[] = [];
+
+  for (const spec of tabSpecs) {
+    if (!existingMap.has(spec.title.toLowerCase())) {
+      addRequests.push({
+        addSheet: {
+          properties: {
+            title: spec.title,
+            gridProperties: { rowCount: 1000, columnCount: Math.max(26, spec.headers.length + 2) }
+          }
+        }
+      });
+    }
+  }
+
+  if (addRequests.length > 0) {
+    const addRes = await fetchWithRetry(
+      `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}:batchUpdate`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({ requests: addRequests })
+      }
+    );
+    if (!addRes.ok) {
+      const errText = await addRes.text().catch(() => '');
+      if (!/already exists/i.test(errText)) {
+        throw new Error(`Gagal membuat tab arsip [${addRes.status}]: ${errText.slice(0, 220)}`);
+      }
+    }
+  }
+
+  // Verify row 1 headers on target tabs
+  const headerRanges = tabSpecs.map(s => `${s.title}!1:1`);
+  const qs = headerRanges.map(r => `ranges=${encodeURIComponent(r)}`).join('&');
+  const headRes = await fetchWithRetry(
+    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values:batchGet?${qs}`,
+    {
+      cache: 'no-store',
+      headers: { Authorization: `Bearer ${token}` }
+    }
+  );
+  const headJson: any = headRes.ok ? await headRes.json().catch(() => null) : null;
+  const valueRanges: any[] = Array.isArray(headJson?.valueRanges) ? headJson.valueRanges : [];
+  const headerUpdates: Array<{ range: string; majorDimension: 'ROWS'; values: any[][] }> = [];
+
+  tabSpecs.forEach((spec, idx) => {
+    const firstRow: any[] = Array.isArray(valueRanges[idx]?.values?.[0]) ? valueRanges[idx].values[0] : [];
+    if (firstRow.length === 0) {
+      const lastCol = colIndexToLetter(spec.headers.length - 1);
+      headerUpdates.push({
+        range: `${spec.title}!A1:${lastCol}1`,
+        majorDimension: 'ROWS',
+        values: [spec.headers]
+      });
+    }
+  });
+
+  if (headerUpdates.length > 0) {
+    const putRes = await fetchWithRetry(
+      `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values:batchUpdate`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          valueInputOption: 'RAW',
+          data: headerUpdates
+        })
+      }
+    );
+    if (!putRes.ok) {
+      const errText = await putRes.text().catch(() => '');
+      throw new Error(`Gagal menulis header tab [${putRes.status}]: ${errText.slice(0, 220)}`);
+    }
+  }
+}
+
+async function ensureGridCapacity(
+  token: string,
+  spreadsheetId: string,
+  tabTitle: string,
+  minRows: number,
+  minCols: number
+): Promise<void> {
+  const tabs = await getSpreadsheetTabsMeta(token, spreadsheetId);
+  const target = tabs.find(t => t.title.toLowerCase() === tabTitle.toLowerCase());
+  if (!target) return;
+
+  const reqs: any[] = [];
+  if (minRows > target.rowCount) {
+    reqs.push({
+      appendDimension: {
+        sheetId: target.sheetId,
+        dimension: 'ROWS',
+        length: Math.max(200, minRows - target.rowCount + 100)
+      }
+    });
+  }
+  if (minCols > target.columnCount) {
+    reqs.push({
+      appendDimension: {
+        sheetId: target.sheetId,
+        dimension: 'COLUMNS',
+        length: minCols - target.columnCount + 2
+      }
+    });
+  }
+  if (reqs.length === 0) return;
+
+  await fetchWithRetry(
+    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}:batchUpdate`,
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({ requests: reqs })
+    }
+  );
+}
+
+async function appendRowsChunked(
+  token: string,
+  spreadsheetId: string,
+  tabTitle: string,
+  rows: any[][]
+): Promise<void> {
+  if (rows.length === 0) return;
+
+  // Partition into bounded chunks (<= 400 rows and <= 220 KB per request)
+  const chunks: any[][][] = [];
+  let current: any[][] = [];
+  let bytes = 64;
+  for (const row of rows) {
+    const cleanRow = Array.isArray(row) ? row.map(c => (c === undefined || c === null ? '' : c)) : [];
+    const rowBytes = Buffer.byteLength(JSON.stringify(cleanRow), 'utf8') + 2;
+    if (current.length > 0 && (current.length >= CHUNK_MAX_ROWS || bytes + rowBytes > CHUNK_MAX_BYTES)) {
+      chunks.push(current);
+      current = [];
+      bytes = 64;
+    }
+    current.push(cleanRow);
+    bytes += rowBytes;
+  }
+  if (current.length > 0) chunks.push(current);
+
+  const maxCols = rows.reduce((m, r) => Math.max(m, Array.isArray(r) ? r.length : 0), 1);
+
+  for (const chunk of chunks) {
+    const url = `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodeURIComponent(
+      `${tabTitle}!A1`
+    )}:append?valueInputOption=RAW&insertDataOption=INSERT_ROWS`;
+
+    const doPost = () =>
+      fetchWithRetry(
+        url,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify({
+            majorDimension: 'ROWS',
+            values: chunk
+          })
+        },
+        25_000
+      );
+
+    let res = await doPost();
+    if (!res.ok && res.status === 400) {
+      const errText = await res.clone().text().catch(() => '');
+      if (/exceeds grid limits|grid limits|max rows|max columns/i.test(errText)) {
+        await ensureGridCapacity(token, spreadsheetId, tabTitle, chunk.length + 500, maxCols);
+        res = await doPost();
+      }
+    }
+    if (!res.ok) {
+      const errText = await res.text().catch(() => '');
+      throw new Error(`Gagal menulis data ke tab arsip "${tabTitle}" [${res.status}]: ${errText.slice(0, 240)}`);
+    }
+  }
+}
+
+async function verifyWrittenRowsInArchive(
+  token: string,
+  archiveSpreadsheetId: string,
+  checks: Array<{ tabTitle: string; expectedIds: string[]; minTotalDataRows: number }>
+): Promise<void> {
+  const nonEmptyChecks = checks.filter(c => c.expectedIds.length > 0 || c.minTotalDataRows > 0);
+  if (nonEmptyChecks.length === 0) return;
+
+  const ranges = nonEmptyChecks.map(c => `${c.tabTitle}!A:A`);
+  const qs = ranges.map(r => `ranges=${encodeURIComponent(r)}`).join('&');
+  const res = await fetchWithRetry(
+    `https://sheets.googleapis.com/v4/spreadsheets/${archiveSpreadsheetId}/values:batchGet?${qs}`,
+    {
+      cache: 'no-store',
+      headers: { Authorization: `Bearer ${token}` }
+    }
+  );
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    throw new Error(`Verifikasi file arsip gagal [${res.status}]: ${errText.slice(0, 220)}`);
+  }
+  const json: any = await res.json();
+  const valueRanges: any[] = Array.isArray(json?.valueRanges) ? json.valueRanges : [];
+
+  nonEmptyChecks.forEach((check, idx) => {
+    const colA: any[][] = Array.isArray(valueRanges[idx]?.values) ? valueRanges[idx].values : [];
+    const dataRowCount = Math.max(0, colA.length - 1);
+    if (dataRowCount < check.minTotalDataRows) {
+      throw new Error(
+        `Verifikasi arsip gagal pada tab "${check.tabTitle}": baris tersimpan (${dataRowCount}) lebih sedikit dari target (${check.minTotalDataRows}). Data aktif TIDAK dihapus.`
+      );
+    }
+    if (check.expectedIds.length > 0) {
+      const presentIds = new Set(
+        colA.slice(1).map(r => String(r?.[0] || '').trim().toUpperCase()).filter(Boolean)
+      );
+      const missingCount = check.expectedIds.filter(id => id && !presentIds.has(id.toUpperCase())).length;
+      if (missingCount > 0) {
+        throw new Error(
+          `Verifikasi arsip gagal pada tab "${check.tabTitle}": ${missingCount} ID tidak ditemukan di file arsip. Data aktif TIDAK dihapus.`
+        );
+      }
+    }
+  });
+}
+
+/**
+ * Safely rewrites a tab with `[headerRow, ...remainingRows]` starting at A1 (protecting Row 1 header)
+ * and clears trailing old rows beyond the new length in a single `values:clear` call.
+ */
+async function compactActiveTabSafely(
+  token: string,
+  spreadsheetId: string,
+  tabTitle: string,
+  headerRow: any[],
+  remainingRows: any[][],
+  previousTotalRowCount: number
+): Promise<void> {
+  if (!Array.isArray(headerRow) || headerRow.length === 0) {
+    throw new Error(`Pengaman aktif: header tab "${tabTitle}" kosong, compaction dibatalkan.`);
+  }
+
+  const allOutputRows: any[][] = [headerRow, ...remainingRows];
+  const width = Math.max(
+    headerRow.length,
+    remainingRows.reduce((m, r) => Math.max(m, Array.isArray(r) ? r.length : 0), 0)
+  );
+  const lastColLetter = colIndexToLetter(Math.max(width - 1, 0));
+
+  await ensureGridCapacity(token, spreadsheetId, tabTitle, allOutputRows.length + 20, width);
+
+  // Write in bounded chunks starting at row 1
+  let startRow = 1;
+  let idx = 0;
+  while (idx < allOutputRows.length) {
+    const chunk: any[][] = [];
+    let bytes = 64;
+    while (idx < allOutputRows.length) {
+      const rawRow = Array.isArray(allOutputRows[idx]) ? allOutputRows[idx] : [];
+      const padded = new Array(width);
+      for (let c = 0; c < width; c++) {
+        const val = rawRow[c];
+        padded[c] = val === undefined || val === null ? '' : val;
+      }
+      const rowBytes = Buffer.byteLength(JSON.stringify(padded), 'utf8') + 2;
+      if (chunk.length > 0 && (chunk.length >= CHUNK_MAX_ROWS || bytes + rowBytes > CHUNK_MAX_BYTES)) {
+        break;
+      }
+      chunk.push(padded);
+      bytes += rowBytes;
+      idx++;
+    }
+
+    const endRow = startRow + chunk.length - 1;
+    const range = `${tabTitle}!A${startRow}:${lastColLetter}${endRow}`;
+    const putRes = await fetchWithRetry(
+      `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodeURIComponent(
+        range
+      )}?valueInputOption=RAW`,
+      {
+        method: 'PUT',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          range,
+          majorDimension: 'ROWS',
+          values: chunk
+        })
+      },
+      25_000
+    );
+    if (!putRes.ok) {
+      const errText = await putRes.text().catch(() => '');
+      throw new Error(`Gagal memadatkan tab "${tabTitle}" (${range}) [${putRes.status}]: ${errText.slice(0, 220)}`);
+    }
+    startRow = endRow + 1;
+  }
+
+  // Clear trailing old rows (strictly row >= 2)
+  const clearFromRow = allOutputRows.length + 1;
+  if (previousTotalRowCount >= clearFromRow) {
+    const clearRange = `${tabTitle}!A${clearFromRow}:${lastColLetter}${previousTotalRowCount}`;
+    const clearRes = await fetchWithRetry(
+      `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodeURIComponent(
+        clearRange
+      )}:clear`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({})
+      }
+    );
+    if (!clearRes.ok) {
+      const errText = await clearRes.text().catch(() => '');
+      throw new Error(`Gagal membersihkan baris sisa tab "${tabTitle}" [${clearRes.status}]: ${errText.slice(0, 220)}`);
+    }
+  }
+}
+
+async function resolveMasterParentFolderIds(
+  token: string,
+  masterSpreadsheetId: string
+): Promise<string[]> {
+  if (!masterSpreadsheetId || !/^[a-zA-Z0-9_-]{10,128}$/.test(masterSpreadsheetId)) {
+    return [];
+  }
+  try {
+    const res = await fetchWithRetry(
+      `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(masterSpreadsheetId)}?fields=parents&supportsAllDrives=true`,
+      { cache: 'no-store', headers: { Authorization: `Bearer ${token}` } },
+      10_000,
+      1
+    );
+    if (!res.ok) return [];
+    const json: any = await res.json();
+    if (!Array.isArray(json?.parents)) return [];
+    return json.parents
+      .map((p: unknown) => String(p || '').trim())
+      .filter((p: string) => /^[a-zA-Z0-9_-]{10,128}$/.test(p) && p !== DEFAULT_BACKUP_FOLDER_ID);
+  } catch {
+    return [];
+  }
+}
+
+async function createOrReuseArchiveSpreadsheet(
+  token: string,
+  masterSpreadsheetId: string,
+  type: ArchiveCategoryType,
+  year: string,
+  existingBatches: ArchiveBatchMeta[]
+): Promise<{ spreadsheetId: string; fileName: string; webUrl: string; reused: boolean }> {
+  const targetFileName =
+    type === 'FINANCIAL'
+      ? `DIOMS_ARSIP_FINANSIAL_${year}`
+      : `DIOMS_ARSIP_NON_FINANSIAL_${year}`;
+
+  // 1. Reuse existing archive spreadsheet recorded in ArchiveMeta for the same type & filename
+  const existing = existingBatches.find(
+    b => b.status === 'COMPLETED' && b.type === type && b.archiveFileName === targetFileName && b.archiveSpreadsheetId
+  );
+  if (existing) {
+    // Verify it is still accessible
+    const checkRes = await fetchWithRetry(
+      `https://sheets.googleapis.com/v4/spreadsheets/${existing.archiveSpreadsheetId}?fields=spreadsheetId`,
+      { cache: 'no-store', headers: { Authorization: `Bearer ${token}` } },
+      10_000,
+      1
+    );
+    if (checkRes.ok) {
+      return {
+        spreadsheetId: existing.archiveSpreadsheetId,
+        fileName: existing.archiveFileName,
+        webUrl: existing.archiveWebUrl || `https://docs.google.com/spreadsheets/d/${existing.archiveSpreadsheetId}/edit`,
+        reused: true
+      };
+    }
+  }
+
+  // 2. Create a fresh Google Spreadsheet inside Folder Utama (same parent folder as Master Spreadsheet, or driveFolderId).
+  //    Archive spreadsheets stay in Folder Utama and are mirrored into the Backup Folder by Backup Database.
+  const serverCfg = readServerConfig();
+  const masterParents = await resolveMasterParentFolderIds(token, masterSpreadsheetId);
+  const mainDriveFolderId =
+    serverCfg.driveFolderId && serverCfg.driveFolderId !== DEFAULT_BACKUP_FOLDER_ID
+      ? serverCfg.driveFolderId
+      : '';
+  const folderCandidates = Array.from(
+    new Set([...masterParents, mainDriveFolderId].filter(Boolean))
+  );
+
+  let createdId = '';
+  let lastErr = '';
+
+  for (const parentFolderId of [...folderCandidates, '']) {
+    const metadata: Record<string, any> = {
+      name: targetFileName,
+      mimeType: 'application/vnd.google-apps.spreadsheet'
+    };
+    if (parentFolderId) {
+      metadata.parents = [parentFolderId];
+    }
+
+    const createRes = await fetchWithRetry(
+      'https://www.googleapis.com/drive/v3/files?fields=id,name,webViewLink&supportsAllDrives=true',
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify(metadata)
+      },
+      20_000,
+      1
+    );
+
+    if (createRes.ok) {
+      const json: any = await createRes.json();
+      createdId = String(json?.id || '').trim();
+      if (createdId) {
+        return {
+          spreadsheetId: createdId,
+          fileName: targetFileName,
+          webUrl: String(json?.webViewLink || `https://docs.google.com/spreadsheets/d/${createdId}/edit`),
+          reused: false
+        };
+      }
+    } else {
+      lastErr = await createRes.text().catch(() => '');
+    }
+  }
+
+  // Fallback via Sheets API spreadsheets.create
+  const fallbackRes = await fetchWithRetry(
+    'https://sheets.googleapis.com/v4/spreadsheets?fields=spreadsheetId,spreadsheetUrl',
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({
+        properties: { title: targetFileName }
+      })
+    },
+    20_000,
+    1
+  );
+  if (!fallbackRes.ok) {
+    const fbErr = await fallbackRes.text().catch(() => '');
+    throw new Error(`Gagal membuat Spreadsheet Arsip di Google Drive: ${lastErr.slice(0, 140)} | ${fbErr.slice(0, 140)}`);
+  }
+  const fbJson: any = await fallbackRes.json();
+  const sid = String(fbJson?.spreadsheetId || '').trim();
+  if (!sid) {
+    throw new Error('Spreadsheet Arsip berhasil dibuat tetapi ID tidak dikembalikan.');
+  }
+  return {
+    spreadsheetId: sid,
+    fileName: targetFileName,
+    webUrl: String(fbJson?.spreadsheetUrl || `https://docs.google.com/spreadsheets/d/${sid}/edit`),
+    reused: false
+  };
+}
+
+function parseArchiveMetaRows(rows: any[][]): ArchiveBatchMeta[] {
+  if (!Array.isArray(rows) || rows.length <= 1) return [];
+  const colMap = buildHeaderIndexMap(rows[0]);
+  const batches: ArchiveBatchMeta[] = [];
+
+  for (let i = 1; i < rows.length; i++) {
+    const row = rows[i];
+    if (!Array.isArray(row) || row.length === 0) continue;
+    const archiveId = String(getCell(row, colMap, ['archiveid'], 0) || '').trim();
+    if (!archiveId) continue;
+
+    const rawType = String(getCell(row, colMap, ['type'], 1) || '').trim().toUpperCase();
+    const type: ArchiveCategoryType = rawType === 'FINANCIAL' ? 'FINANCIAL' : 'NON_FINANCIAL';
+    let rowCounts: ArchiveBatchMeta['rowCounts'] = {};
+    try {
+      const rawJson = String(getCell(row, colMap, ['rowcountsjson'], 9) || '{}').trim();
+      const parsed = JSON.parse(rawJson);
+      if (parsed && typeof parsed === 'object') rowCounts = parsed;
+    } catch {
+      rowCounts = {};
+    }
+
+    const rawZeroDiff = String(getCell(row, colMap, ['zerodiffverified'], 17) || '').trim().toUpperCase();
+    const rawStatus = String(getCell(row, colMap, ['status'], 18) || 'COMPLETED').trim().toUpperCase();
+
+    batches.push({
+      archiveId,
+      type,
+      cutoffDate: String(getCell(row, colMap, ['cutoffdate'], 2) || '').trim(),
+      minAgeDays: Math.max(1, Math.round(parseNumeric(getCell(row, colMap, ['minagedays'], 3)) || 60)),
+      executedAt: String(getCell(row, colMap, ['executedat'], 4) || '').trim(),
+      executedBy: String(getCell(row, colMap, ['executedby'], 5) || '').trim(),
+      archiveSpreadsheetId: String(getCell(row, colMap, ['archivespreadsheetid'], 6) || '').trim(),
+      archiveFileName: String(getCell(row, colMap, ['archivefilename'], 7) || '').trim(),
+      archiveWebUrl: String(getCell(row, colMap, ['archiveweburl'], 8) || '').trim(),
+      rowCounts,
+      archivedTotalPengajuan: parseNumeric(getCell(row, colMap, ['archivedtotalpengajuan'], 10)),
+      archivedTotalTransferred: parseNumeric(getCell(row, colMap, ['archivedtotaltransferred'], 11)),
+      archivedTotalClosed: parseNumeric(getCell(row, colMap, ['archivedtotalclosed'], 12)),
+      carryForwardCount: Math.round(parseNumeric(getCell(row, colMap, ['carryforwardcount'], 13))),
+      carryForwardTotal: parseNumeric(getCell(row, colMap, ['carryforwardtotal'], 14)),
+      archivedClosedCount: Math.round(parseNumeric(getCell(row, colMap, ['archivedclosedcount'], 15))),
+      archivedCancelledCount: Math.round(parseNumeric(getCell(row, colMap, ['archivedcancelledcount'], 16))),
+      zeroDiffVerified: rawZeroDiff === 'TRUE' || rawZeroDiff === '1' || rawZeroDiff === 'YES',
+      status: rawStatus === 'FAILED' ? 'FAILED' : 'COMPLETED',
+      notes: String(getCell(row, colMap, ['notes'], 19) || '').trim()
+    });
+  }
+
+  return batches.sort((a, b) => (b.executedAt || '').localeCompare(a.executedAt || ''));
+}
+
+function buildRollupSummary(spreadsheetId: string, batches: ArchiveBatchMeta[]): ArchiveRollupSummary {
+  const completed = batches.filter(b => b.status === 'COMPLETED');
+  let financialBatchCount = 0;
+  let nonFinancialBatchCount = 0;
+  let archivedTotalPengajuan = 0;
+  let archivedTotalTransferred = 0;
+  let archivedTotalClosed = 0;
+  let totalCarryForwardAmount = 0;
+  let archivedClosedCount = 0;
+  let archivedCancelledCount = 0;
+  let archivedActivityCount = 0;
+  let lastFinancialArchiveAt: string | undefined;
+  let lastNonFinancialArchiveAt: string | undefined;
+
+  for (const b of completed) {
+    if (b.type === 'FINANCIAL') {
+      financialBatchCount++;
+      archivedTotalPengajuan += Number(b.archivedTotalPengajuan) || 0;
+      archivedTotalTransferred += Number(b.archivedTotalTransferred) || 0;
+      archivedTotalClosed += Number(b.archivedTotalClosed) || 0;
+      totalCarryForwardAmount += Number(b.carryForwardTotal) || 0;
+      archivedClosedCount += Number(b.archivedClosedCount) || 0;
+      archivedCancelledCount += Number(b.archivedCancelledCount) || 0;
+      if (!lastFinancialArchiveAt || (b.executedAt && b.executedAt > lastFinancialArchiveAt)) {
+        lastFinancialArchiveAt = b.executedAt;
+      }
+    } else {
+      nonFinancialBatchCount++;
+      archivedActivityCount += Number(b.rowCounts?.activity) || 0;
+      if (!lastNonFinancialArchiveAt || (b.executedAt && b.executedAt > lastNonFinancialArchiveAt)) {
+        lastNonFinancialArchiveAt = b.executedAt;
+      }
+    }
+  }
+
+  return {
+    spreadsheetId,
+    financialBatchCount,
+    nonFinancialBatchCount,
+    archivedTotalPengajuan,
+    archivedTotalTransferred,
+    archivedTotalClosed,
+    totalCarryForwardAmount,
+    archivedClosedCount,
+    archivedCancelledCount,
+    archivedActivityCount,
+    lastFinancialArchiveAt,
+    lastNonFinancialArchiveAt,
+    batches
+  };
+}
+
+function archiveBatchToRow(batch: ArchiveBatchMeta): Array<string | number | boolean> {
+  return [
+    batch.archiveId,
+    batch.type,
+    batch.cutoffDate,
+    batch.minAgeDays,
+    batch.executedAt,
+    batch.executedBy,
+    batch.archiveSpreadsheetId,
+    batch.archiveFileName,
+    batch.archiveWebUrl,
+    JSON.stringify(batch.rowCounts || {}),
+    batch.archivedTotalPengajuan,
+    batch.archivedTotalTransferred,
+    batch.archivedTotalClosed,
+    batch.carryForwardCount,
+    batch.carryForwardTotal,
+    batch.archivedClosedCount,
+    batch.archivedCancelledCount,
+    batch.zeroDiffVerified ? 'TRUE' : 'FALSE',
+    batch.status,
+    batch.notes || ''
+  ];
+}
+
+/**
+ * Loads `ArchiveMeta` summary (Opsi B Roll-up + batch history) using 3-tier cache:
+ * L1 RAM (5 min) -> L2 Shared Firestore Cache (10 min) -> L3 Google Sheets `ArchiveMeta` tab.
+ * Gracefully returns an empty summary if `ArchiveMeta` tab has not been created yet (0 errors).
+ */
+export async function getArchiveSummary(
+  spreadsheetId: string,
+  forceRefresh = false
+): Promise<ArchiveRollupSummary> {
+  const sid = (spreadsheetId || readServerConfig().spreadsheetId || '').trim();
+  if (!sid) {
+    return buildRollupSummary('', []);
+  }
+
+  const now = Date.now();
+  if (!forceRefresh) {
+    const ram = archiveSummaryRamCache.get(sid);
+    if (ram && now - ram.cachedAt < ARCHIVE_META_RAM_TTL_MS) {
+      return ram.summary;
+    }
+    const shared = await getSharedServerCache<ArchiveRollupSummary>(getArchiveMetaSharedKey(sid));
+    if (shared?.data && Array.isArray(shared.data.batches)) {
+      archiveSummaryRamCache.set(sid, { summary: shared.data, cachedAt: now });
+      return shared.data;
+    }
+  }
+
+  const tokenRes = await getServerAccessToken();
+  if (!tokenRes.token) {
+    throw new Error('Token Google server tidak tersedia.');
+  }
+
+  const readUrl = `https://sheets.googleapis.com/v4/spreadsheets/${sid}/values/${encodeURIComponent(
+    `${ARCHIVE_META_SHEET}!A:T`
+  )}?valueRenderOption=UNFORMATTED_VALUE`;
+  const res = await fetchWithRetry(readUrl, {
+    cache: 'no-store',
+    headers: { Authorization: `Bearer ${tokenRes.token}` }
+  }, 15_000, 1);
+
+  if (res.status === 400 || res.status === 404) {
+    // ArchiveMeta tab hasn't been created yet — return empty rollup cleanly without creating tabs on read
+    const emptySummary = buildRollupSummary(sid, []);
+    archiveSummaryRamCache.set(sid, { summary: emptySummary, cachedAt: now });
+    void setSharedServerCache(getArchiveMetaSharedKey(sid), emptySummary, ARCHIVE_META_SHARED_TTL_MS);
+    return emptySummary;
+  }
+
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    throw new Error(`Gagal membaca metadata arsip [${res.status}]: ${errText.slice(0, 200)}`);
+  }
+
+  const json: any = await res.json();
+  const rows: any[][] = Array.isArray(json?.values) ? json.values : [];
+  const batches = parseArchiveMetaRows(rows);
+  const summary = buildRollupSummary(sid, batches);
+
+  archiveSummaryRamCache.set(sid, { summary, cachedAt: now });
+  void setSharedServerCache(getArchiveMetaSharedKey(sid), summary, ARCHIVE_META_SHARED_TTL_MS);
+  return summary;
+}
+
+// ---------------------------------------------------------------------------
+// NON-FINANCIAL ARCHIVE (Activity, ResetDeviceLog, DevicePermissionsLog > 60d)
+// ---------------------------------------------------------------------------
+
+interface NonFinancialPlan {
+  cutoffDate: string;
+  targetFileName: string;
+  existingArchiveSpreadsheetId?: string;
+  tabs: {
+    activity: { exists: boolean; header: any[]; oldLen: number; toArchive: any[][]; toKeep: any[][]; expectedIds: string[] };
+    resetDeviceLog: { exists: boolean; header: any[]; oldLen: number; toArchive: any[][]; toKeep: any[][]; expectedIds: string[] };
+    devicePermissionsLog: { exists: boolean; header: any[]; oldLen: number; toArchive: any[][]; toKeep: any[][]; expectedIds: string[] };
+  };
+  preview: ArchivePreviewResult;
+}
+
+async function computeNonFinancialPlan(
+  token: string,
+  spreadsheetId: string,
+  minAgeDays: number
+): Promise<NonFinancialPlan> {
+  const { cutoffDate, todayMidnightUtcMs } = computeCutoffYmd(minAgeDays);
+  const { year } = getJakartaNowParts();
+  const targetFileName = `DIOMS_ARSIP_NON_FINANSIAL_${year}`;
+
+  const existingSummary = await getArchiveSummary(spreadsheetId, true);
+  const existingBatch = existingSummary.batches.find(
+    b => b.status === 'COMPLETED' && b.type === 'NON_FINANCIAL' && b.archiveFileName === targetFileName
+  );
+
+  const tabsMeta = await getSpreadsheetTabsMeta(token, spreadsheetId);
+  const titleMap = new Map(tabsMeta.map(t => [t.title.toLowerCase(), t.title]));
+
+  const actTab = titleMap.get('activity');
+  const resetTab = titleMap.get('resetdevicelog');
+  const permTab = titleMap.get(DEVICE_PERMISSIONS_LOG_SHEET.toLowerCase());
+  const tabsToRead = [actTab, resetTab, permTab].filter((x): x is string => Boolean(x));
+
+  const rawByTab = await batchGetTabsRaw(token, spreadsheetId, tabsToRead);
+
+  const partitionByDate = (
+    rawRows: any[][] | undefined,
+    defaultHeaders: string[],
+    idKeys: string[],
+    dateKeys: string[],
+    fallbackIdIdx: number,
+    fallbackDateIdxs: number[]
+  ) => {
+    if (!rawRows || rawRows.length === 0) {
+      return { exists: false, header: defaultHeaders, oldLen: 0, toArchive: [], toKeep: [], expectedIds: [] };
+    }
+    const header = Array.isArray(rawRows[0]) && rawRows[0].length > 0 ? rawRows[0] : defaultHeaders;
+    const colMap = buildHeaderIndexMap(header);
+    const toArchive: any[][] = [];
+    const toKeep: any[][] = [];
+    const expectedIds: string[] = [];
+
+    for (let i = 1; i < rawRows.length; i++) {
+      const row = rawRows[i];
+      if (!Array.isArray(row) || row.every(c => String(c ?? '').trim() === '')) continue;
+
+      let dateMs: number | null = null;
+      for (let k = 0; k < dateKeys.length; k++) {
+        const val = getCell(row, colMap, [dateKeys[k]], fallbackDateIdxs[k] ?? -1);
+        const parsed = parseAnyDateToUtcDayMs(val);
+        if (parsed !== null) {
+          dateMs = parsed;
+          break;
+        }
+      }
+
+      const ageDays = getAgeDays(dateMs, todayMidnightUtcMs);
+      if (ageDays > minAgeDays) {
+        toArchive.push(row);
+        const idVal = String(getCell(row, colMap, idKeys, fallbackIdIdx) || '').trim();
+        if (idVal) expectedIds.push(idVal);
+      } else {
+        toKeep.push(row);
+      }
+    }
+
+    return {
+      exists: true,
+      header,
+      oldLen: rawRows.length,
+      toArchive,
+      toKeep,
+      expectedIds
+    };
+  };
+
+  const activity = partitionByDate(
+    actTab ? rawByTab[actTab] : undefined,
+    ACTIVITY_DEFAULT_HEADERS,
+    ['activityid', 'id'],
+    ['tanggal', 'createdat', 'timestamp'],
+    0,
+    [2, 3, 18]
+  );
+
+  const resetDeviceLog = partitionByDate(
+    resetTab ? rawByTab[resetTab] : undefined,
+    RESET_DEVICE_LOG_DEFAULT_HEADERS,
+    ['logid', 'id'],
+    ['timestamp'],
+    0,
+    [1]
+  );
+
+  const devicePermissionsLog = partitionByDate(
+    permTab ? rawByTab[permTab] : undefined,
+    DEVICE_PERMISSIONS_LOG_DEFAULT_HEADERS,
+    ['logid', 'id'],
+    ['timestamp'],
+    0,
+    [1]
+  );
+
+  const totalRowsToArchive =
+    activity.toArchive.length + resetDeviceLog.toArchive.length + devicePermissionsLog.toArchive.length;
+
+  const preview: ArchivePreviewResult = {
+    type: 'NON_FINANCIAL',
+    spreadsheetId,
+    minAgeDays,
+    cutoffDate,
+    targetFileName,
+    existingArchiveSpreadsheetId: existingBatch?.archiveSpreadsheetId,
+    totalRowsToArchive,
+    rowCounts: {
+      activity: activity.toArchive.length,
+      resetDeviceLog: resetDeviceLog.toArchive.length,
+      devicePermissionsLog: devicePermissionsLog.toArchive.length
+    },
+    remainingRowCounts: {
+      activity: activity.toKeep.length,
+      resetDeviceLog: resetDeviceLog.toKeep.length,
+      devicePermissionsLog: devicePermissionsLog.toKeep.length
+    },
+    warnings:
+      totalRowsToArchive === 0
+        ? [`Belum ada data Non-Finansial yang berusia lebih dari ${minAgeDays} hari (sebelum ${cutoffDate}).`]
+        : []
+  };
+
+  return {
+    cutoffDate,
+    targetFileName,
+    existingArchiveSpreadsheetId: existingBatch?.archiveSpreadsheetId,
+    tabs: { activity, resetDeviceLog, devicePermissionsLog },
+    preview
+  };
+}
+
+// ---------------------------------------------------------------------------
+// FINANCIAL ARCHIVE (CLOSED / CANCELLED > 60d + Linked Tabs + Carry-Forward + Zero-Diff)
+// ---------------------------------------------------------------------------
+
+interface ParsedPengajuanForArchive {
+  row: any[];
+  id: string;
+  idUpper: string;
+  userEmail: string;
+  siteId: string;
+  keterangan: string;
+  status: string;
+  jumlahPengajuan: number;
+  adminActionAmount: number;
+  refDateMs: number | null;
+  ageDays: number;
+  isBbm: boolean;
+  isSyntheticCarryForward: boolean;
+}
+
+interface ParsedLaporanForArchive {
+  row: any[];
+  itemId: string;
+  itemIdUpper: string;
+  requestId: string;
+  requestIdUpper: string;
+  nominal: number;
+  keterangan: string;
+  statusManager: string;
+  statusAdmin: string;
+}
+
+interface FinancialPlan {
+  cutoffDate: string;
+  targetFileName: string;
+  existingArchiveSpreadsheetId?: string;
+  tabs: {
+    pengajuan: { header: any[]; oldLen: number; toArchive: any[][]; toKeep: any[][]; expectedIds: string[] };
+    laporan: { header: any[]; oldLen: number; toArchive: any[][]; toKeep: any[][]; expectedIds: string[] };
+    itemReviewHistory: { exists: boolean; header: any[]; oldLen: number; toArchive: any[][]; toKeep: any[][]; expectedIds: string[] };
+    kategoriLaporan: { exists: boolean; header: any[]; oldLen: number; toArchive: any[][]; toKeep: any[][]; expectedIds: string[] };
+  };
+  carryForwardItems: ArchiveCarryForwardPreviewItem[];
+  carryForwardTotal: number;
+  archivedTotalPengajuan: number;
+  archivedTotalTransferred: number;
+  archivedTotalClosed: number;
+  archivedClosedCount: number;
+  archivedCancelledCount: number;
+  zeroDiffVerified: boolean;
+  preview: ArchivePreviewResult;
+}
+
+function buildCarryForwardSheetRow(
+  header: any[],
+  params: {
+    id: string;
+    userEmail: string;
+    cutoffDate: string;
+    deltaBalance: number;
+    archiveId: string;
+  }
+): any[] {
+  const colMap = buildHeaderIndexMap(header);
+  const row = new Array(header.length).fill('');
+  const setByKeys = (keys: string[], fallbackIdx: number, val: any) => {
+    for (const k of keys) {
+      const idx = colMap.get(k);
+      if (idx !== undefined) {
+        row[idx] = val;
+        return;
+      }
+    }
+    if (fallbackIdx >= 0 && fallbackIdx < row.length) {
+      row[fallbackIdx] = val;
+    }
+  };
+
+  const ts = `${params.cutoffDate} 23:59:59`;
+  setByKeys(['uid', 'id'], 0, params.id);
+  setByKeys(['useremail', 'email'], 1, params.userEmail);
+  setByKeys(['manageremail'], 2, '');
+  setByKeys(['tanggalpemakaian'], 3, params.cutoffDate);
+  setByKeys(['siteid'], 4, 'ADJUSTMENT');
+  setByKeys(['jumlahpengajuan'], 5, 0); // 0 so totalPengajuan is never distorted by carry-forward
+  setByKeys(
+    ['keterangan'],
+    6,
+    `[SALDO AWAL ARSIP ${params.cutoffDate}] Carry-forward saldo dari batch ${params.archiveId} (Otomatis, Jangan Ubah)`
+  );
+  setByKeys(['status'], 7, RequestStatus.CLOSED);
+  setByKeys(['manageractionamount'], 8, 0);
+  setByKeys(['managercomment'], 9, '');
+  setByKeys(['adminactionamount'], 10, Math.round(params.deltaBalance * 100) / 100);
+  setByKeys(['admincomment'], 11, `Carry-forward Arsip ${params.archiveId}`);
+  setByKeys(['createdat'], 12, ts);
+  setByKeys(['buktitransferurl'], 13, '');
+  setByKeys(['buktitransferfileid'], 14, '');
+  setByKeys(['adminactiontime'], 15, ''); // Empty so todayTransferred metrics never count historical carry-forward
+  setByKeys(['timestamp'], 16, ts);
+
+  return row;
+}
+
+async function computeFinancialPlan(
+  token: string,
+  spreadsheetId: string,
+  minAgeDays: number,
+  archiveIdForRows: string
+): Promise<FinancialPlan> {
+  const { cutoffDate, todayMidnightUtcMs } = computeCutoffYmd(minAgeDays);
+  const { year } = getJakartaNowParts();
+  const targetFileName = `DIOMS_ARSIP_FINANSIAL_${year}`;
+
+  const existingSummary = await getArchiveSummary(spreadsheetId, true);
+  const existingBatch = existingSummary.batches.find(
+    b => b.status === 'COMPLETED' && b.type === 'FINANCIAL' && b.archiveFileName === targetFileName
+  );
+
+  const tabsMeta = await getSpreadsheetTabsMeta(token, spreadsheetId);
+  const titleMap = new Map(tabsMeta.map(t => [t.title.toLowerCase(), t.title]));
+
+  const pengTab = titleMap.get('pengajuan') || 'Pengajuan';
+  const lapTab = titleMap.get('laporan') || 'Laporan';
+  const histTab = titleMap.get('itemreviewhistory');
+  const katTab = titleMap.get(KATEGORI_LAPORAN_SHEET.toLowerCase());
+
+  const tabsToRead = [pengTab, lapTab, histTab, katTab].filter((x): x is string => Boolean(x));
+  const rawByTab = await batchGetTabsRaw(token, spreadsheetId, tabsToRead);
+
+  const pengRaw = rawByTab[pengTab] || [];
+  const lapRaw = rawByTab[lapTab] || [];
+  const histRaw = histTab ? rawByTab[histTab] || [] : [];
+  const katRaw = katTab ? rawByTab[katTab] || [] : [];
+
+  const pengHeader = Array.isArray(pengRaw[0]) && pengRaw[0].length > 0 ? pengRaw[0] : PENGAJUAN_DEFAULT_HEADERS;
+  const lapHeader = Array.isArray(lapRaw[0]) && lapRaw[0].length > 0 ? lapRaw[0] : LAPORAN_DEFAULT_HEADERS;
+  const histHeader = Array.isArray(histRaw[0]) && histRaw[0].length > 0 ? histRaw[0] : ITEM_REVIEW_HISTORY_DEFAULT_HEADERS;
+  const katHeader = Array.isArray(katRaw[0]) && katRaw[0].length > 0 ? katRaw[0] : KATEGORI_LAPORAN_HEADERS;
+
+  const pengColMap = buildHeaderIndexMap(pengHeader);
+  const lapColMap = buildHeaderIndexMap(lapHeader);
+  const histColMap = buildHeaderIndexMap(histHeader);
+  const katColMap = buildHeaderIndexMap(katHeader);
+
+  // 1. Parse all active Pengajuan rows
+  const parsedPengajuan: ParsedPengajuanForArchive[] = [];
+  const bbmReqIdsUpper = new Set<string>();
+  const reqOwnerByUidUpper = new Map<string, string>();
+  const reqStatusByUidUpper = new Map<string, string>();
+
+  for (let i = 1; i < pengRaw.length; i++) {
+    const row = pengRaw[i];
+    if (!Array.isArray(row) || row.every(c => String(c ?? '').trim() === '')) continue;
+
+    const id = String(getCell(row, pengColMap, ['uid', 'id'], 0) || '').trim();
+    if (!id) continue;
+    const idUpper = id.toUpperCase();
+    const userEmail = String(getCell(row, pengColMap, ['useremail', 'email'], 1) || '').trim().toLowerCase();
+    const siteId = String(getCell(row, pengColMap, ['siteid'], 4) || '').trim();
+    const keterangan = String(getCell(row, pengColMap, ['keterangan'], 6) || '').trim();
+    const status = String(getCell(row, pengColMap, ['status'], 7) || '').trim().toUpperCase();
+    const jumlahPengajuan = parseNumeric(getCell(row, pengColMap, ['jumlahpengajuan'], 5));
+    const adminActionAmount = parseNumeric(getCell(row, pengColMap, ['adminactionamount'], 10));
+
+    // Reference date for closing/cancellation age: latest available operational date
+    const candidateDates = [
+      parseAnyDateToUtcDayMs(getCell(row, pengColMap, ['adminactiontime'], 15)),
+      parseAnyDateToUtcDayMs(getCell(row, pengColMap, ['timestamp'], 16)),
+      parseAnyDateToUtcDayMs(getCell(row, pengColMap, ['tanggalpemakaian'], 3)),
+      parseAnyDateToUtcDayMs(getCell(row, pengColMap, ['createdat'], 12))
+    ].filter((d): d is number => d !== null);
+
+    // Use the newest date among available fields so recently closed old requests are NOT archived prematurely
+    const refDateMs = candidateDates.length > 0 ? Math.max(...candidateDates) : null;
+    const ageDays = getAgeDays(refDateMs, todayMidnightUtcMs);
+
+    const isBbm = isBbmDurenSawitRequest({ id, siteId, keterangan });
+    if (isBbm) bbmReqIdsUpper.add(idUpper);
+    reqOwnerByUidUpper.set(idUpper, userEmail);
+    reqStatusByUidUpper.set(idUpper, status);
+
+    parsedPengajuan.push({
+      row,
+      id,
+      idUpper,
+      userEmail,
+      siteId,
+      keterangan,
+      status,
+      jumlahPengajuan,
+      adminActionAmount,
+      refDateMs,
+      ageDays,
+      isBbm,
+      isSyntheticCarryForward: isSyntheticCarryForwardId(id)
+    });
+  }
+
+  // 2. Parse all active Laporan rows
+  const parsedLaporan: ParsedLaporanForArchive[] = [];
+  const laporanByReqUidUpper = new Map<string, ParsedLaporanForArchive[]>();
+
+  for (let i = 1; i < lapRaw.length; i++) {
+    const row = lapRaw[i];
+    if (!Array.isArray(row) || row.every(c => String(c ?? '').trim() === '')) continue;
+
+    const itemId = String(getCell(row, lapColMap, ['itemuid', 'itemid', 'id'], 0) || '').trim();
+    const requestId = String(getCell(row, lapColMap, ['uid', 'requestid', 'requestuid'], 1) || '').trim();
+    if (!itemId && !requestId) continue;
+
+    const item: ParsedLaporanForArchive = {
+      row,
+      itemId,
+      itemIdUpper: itemId.toUpperCase(),
+      requestId,
+      requestIdUpper: requestId.toUpperCase(),
+      nominal: parseNumeric(getCell(row, lapColMap, ['nominal', 'nominalrp', 'jumlah'], 3)),
+      keterangan: String(getCell(row, lapColMap, ['keterangan'], 4) || '').trim(),
+      statusManager: String(getCell(row, lapColMap, ['statusmanager'], 7) || '').trim().toUpperCase(),
+      statusAdmin: String(getCell(row, lapColMap, ['statusadmin'], 9) || '').trim().toUpperCase()
+    };
+
+    parsedLaporan.push(item);
+    if (item.requestIdUpper) {
+      const bucket = laporanByReqUidUpper.get(item.requestIdUpper) || [];
+      bucket.push(item);
+      laporanByReqUidUpper.set(item.requestIdUpper, bucket);
+    }
+  }
+
+  // 3. Also check latest ItemReviewHistory timestamp per UID so recently audited CLOSED UIDs are protected
+  const latestHistDateByUidUpper = new Map<string, number>();
+  for (let i = 1; i < histRaw.length; i++) {
+    const row = histRaw[i];
+    if (!Array.isArray(row)) continue;
+    const reqUid = String(getCell(row, histColMap, ['requestuid'], 2) || '').trim().toUpperCase();
+    if (!reqUid) continue;
+    const dt = parseAnyDateToUtcDayMs(getCell(row, histColMap, ['timestamp'], 3));
+    if (dt !== null) {
+      const prev = latestHistDateByUidUpper.get(reqUid);
+      if (prev === undefined || dt > prev) {
+        latestHistDateByUidUpper.set(reqUid, dt);
+      }
+    }
+  }
+
+  // 4. Determine eligible Pengajuan UIDs:
+  //    - Status is CLOSED or CANCELLED
+  //    - Effective age (considering latest history & latest laporan timestamp too) > minAgeDays (60)
+  //    - Never re-archive synthetic carry-forward rows (`ADJ-CF-*`)
+  //    - Safety guard: skip anomalous CANCELLED UID that has adminActionAmount != 0 or approved non-BBM usage items
+  const archivedUidSet = new Set<string>();
+  const warnings: string[] = [];
+  let skippedAnomalousCount = 0;
+  let archivedClosedCount = 0;
+  let archivedCancelledCount = 0;
+
+  const pengToArchive: ParsedPengajuanForArchive[] = [];
+  const pengToKeep: ParsedPengajuanForArchive[] = [];
+
+  for (const p of parsedPengajuan) {
+    if (p.isSyntheticCarryForward) {
+      pengToKeep.push(p);
+      continue;
+    }
+
+    const isTargetStatus = p.status === RequestStatus.CLOSED || p.status === RequestStatus.CANCELLED;
+    if (!isTargetStatus) {
+      pengToKeep.push(p);
+      continue;
+    }
+
+    const histDateMs = latestHistDateByUidUpper.get(p.idUpper) ?? null;
+    const effectiveDateMs =
+      p.refDateMs !== null && histDateMs !== null
+        ? Math.max(p.refDateMs, histDateMs)
+        : (p.refDateMs ?? histDateMs);
+    const effectiveAge = getAgeDays(effectiveDateMs, todayMidnightUtcMs);
+
+    if (effectiveAge <= minAgeDays) {
+      pengToKeep.push(p);
+      continue;
+    }
+
+    // Safety guard for anomalous CANCELLED requests with financial activity
+    if (p.status === RequestStatus.CANCELLED) {
+      const linkedItems = laporanByReqUidUpper.get(p.idUpper) || [];
+      const hasApprovedUsage = linkedItems.some(
+        it =>
+          it.statusManager === ItemStatus.APPROVED &&
+          it.statusAdmin === ItemStatus.APPROVED &&
+          !isBbmDurenSawitUsageItem(it, bbmReqIdsUpper) &&
+          Math.abs(it.nominal) > 0.01
+      );
+      if (hasApprovedUsage || Math.abs(p.adminActionAmount) > 0.01) {
+        skippedAnomalousCount++;
+        warnings.push(`UID ${p.id} (CANCELLED) dilewati karena memiliki nominal transfer/laporan disetujui.`);
+        pengToKeep.push(p);
+        continue;
+      }
+    }
+
+    // Safety guard for CLOSED requests that somehow still have an unapproved non-BBM usage item? No, CLOSED can have rejected items;
+    // only APPROVED items count towards balance, which our per-user Zero-Diff check handles exactly.
+    archivedUidSet.add(p.idUpper);
+    pengToArchive.push(p);
+    if (p.status === RequestStatus.CLOSED) archivedClosedCount++;
+    else archivedCancelledCount++;
+  }
+
+  // 5. Partition linked Laporan, ItemReviewHistory, KategoriLaporan strictly by archivedUidSet
+  const lapToArchive: ParsedLaporanForArchive[] = [];
+  const lapToKeep: ParsedLaporanForArchive[] = [];
+  const archivedItemIdSet = new Set<string>();
+
+  for (const item of parsedLaporan) {
+    if (archivedUidSet.has(item.requestIdUpper)) {
+      lapToArchive.push(item);
+      if (item.itemIdUpper) archivedItemIdSet.add(item.itemIdUpper);
+    } else {
+      lapToKeep.push(item);
+    }
+  }
+
+  const histToArchive: any[][] = [];
+  const histToKeep: any[][] = [];
+  const histExpectedIds: string[] = [];
+  for (let i = 1; i < histRaw.length; i++) {
+    const row = histRaw[i];
+    if (!Array.isArray(row) || row.every(c => String(c ?? '').trim() === '')) continue;
+    const reqUid = String(getCell(row, histColMap, ['requestuid'], 2) || '').trim().toUpperCase();
+    const itemUid = String(getCell(row, histColMap, ['itemuid'], 1) || '').trim().toUpperCase();
+    if ((reqUid && archivedUidSet.has(reqUid)) || (itemUid && archivedItemIdSet.has(itemUid))) {
+      histToArchive.push(row);
+      const hid = String(getCell(row, histColMap, ['historyid', 'id'], 0) || '').trim();
+      if (hid) histExpectedIds.push(hid);
+    } else {
+      histToKeep.push(row);
+    }
+  }
+
+  const katToArchive: any[][] = [];
+  const katToKeep: any[][] = [];
+  const katExpectedIds: string[] = [];
+  for (let i = 1; i < katRaw.length; i++) {
+    const row = katRaw[i];
+    if (!Array.isArray(row) || row.every(c => String(c ?? '').trim() === '')) continue;
+    const itemId = String(getCell(row, katColMap, ['itemid', 'itemuid'], 1) || '').trim().toUpperCase();
+    const reqUid = String(getCell(row, katColMap, ['requestuid', 'uid'], 2) || '').trim().toUpperCase();
+    if ((reqUid && archivedUidSet.has(reqUid)) || (itemId && archivedItemIdSet.has(itemId))) {
+      katToArchive.push(row);
+      const kid = String(getCell(row, katColMap, ['kategoriid'], 0) || '').trim();
+      if (kid) katExpectedIds.push(kid);
+    } else {
+      katToKeep.push(row);
+    }
+  }
+
+  // 6. Compute exact BEFORE balances (per-user & global) matching locked Operational Balance formula
+  const computeBalances = (
+    reqs: Array<{ idUpper: string; userEmail: string; status: string; isBbm: boolean; adminActionAmount: number }>,
+    items: ParsedLaporanForArchive[]
+  ) => {
+    const userBalances = new Map<string, number>();
+    const reqMap = new Map<string, { userEmail: string; status: string; isBbm: boolean }>();
+    let globalTransferred = 0;
+    let globalClosed = 0;
+
+    for (const r of reqs) {
+      reqMap.set(r.idUpper, { userEmail: r.userEmail, status: r.status, isBbm: r.isBbm });
+      if (r.status === RequestStatus.CANCELLED || r.isBbm) continue;
+      globalTransferred += r.adminActionAmount;
+      if (r.userEmail) {
+        userBalances.set(r.userEmail, (userBalances.get(r.userEmail) || 0) + r.adminActionAmount);
+      }
+    }
+
+    for (const it of items) {
+      if (it.statusManager !== ItemStatus.APPROVED || it.statusAdmin !== ItemStatus.APPROVED) continue;
+      if (isBbmDurenSawitUsageItem(it, bbmReqIdsUpper)) continue;
+      globalClosed += it.nominal;
+      const parent = reqMap.get(it.requestIdUpper);
+      if (parent && parent.status !== RequestStatus.CANCELLED && !parent.isBbm && parent.userEmail) {
+        userBalances.set(parent.userEmail, (userBalances.get(parent.userEmail) || 0) - it.nominal);
+      }
+    }
+
+    return {
+      userBalances,
+      globalTransferred,
+      globalClosed,
+      globalSelisih: globalTransferred - globalClosed
+    };
+  };
+
+  const beforeState = computeBalances(parsedPengajuan, parsedLaporan);
+
+  // 7. Compute per-user archived deltas & Opsi B Roll-up totals from archived subset
+  let archivedTotalPengajuan = 0;
+  let archivedTotalTransferred = 0;
+  let archivedTotalClosed = 0;
+
+  const userArchivedTransferred = new Map<string, number>();
+  const userArchivedUsage = new Map<string, number>();
+
+  for (const p of pengToArchive) {
+    if (p.status === RequestStatus.CANCELLED) continue;
+    archivedTotalPengajuan += p.jumlahPengajuan;
+    if (!p.isBbm) {
+      archivedTotalTransferred += p.adminActionAmount;
+      if (p.userEmail) {
+        userArchivedTransferred.set(
+          p.userEmail,
+          (userArchivedTransferred.get(p.userEmail) || 0) + p.adminActionAmount
+        );
+      }
+    }
+  }
+
+  for (const it of lapToArchive) {
+    if (it.statusManager !== ItemStatus.APPROVED || it.statusAdmin !== ItemStatus.APPROVED) continue;
+    if (isBbmDurenSawitUsageItem(it, bbmReqIdsUpper)) continue;
+    archivedTotalClosed += it.nominal;
+    const owner = reqOwnerByUidUpper.get(it.requestIdUpper) || '';
+    const parentStatus = reqStatusByUidUpper.get(it.requestIdUpper) || '';
+    if (owner && parentStatus !== RequestStatus.CANCELLED) {
+      userArchivedUsage.set(owner, (userArchivedUsage.get(owner) || 0) + it.nominal);
+    }
+  }
+
+  const allAffectedUsers = new Set<string>([
+    ...userArchivedTransferred.keys(),
+    ...userArchivedUsage.keys()
+  ]);
+
+  const carryForwardItems: ArchiveCarryForwardPreviewItem[] = [];
+  let carryForwardTotal = 0;
+  const carryForwardSyntheticPengajuan: Array<{
+    row: any[];
+    idUpper: string;
+    userEmail: string;
+    status: string;
+    isBbm: boolean;
+    adminActionAmount: number;
+  }> = [];
+
+  let cfIndex = 1;
+  for (const uEmail of Array.from(allAffectedUsers).sort()) {
+    const trf = userArchivedTransferred.get(uEmail) || 0;
+    const use = userArchivedUsage.get(uEmail) || 0;
+    const delta = Math.round((trf - use) * 100) / 100;
+    if (Math.abs(delta) > 0.01) {
+      carryForwardItems.push({
+        userEmail: uEmail,
+        archivedTransferred: trf,
+        archivedApprovedUsage: use,
+        deltaBalance: delta
+      });
+      carryForwardTotal += delta;
+
+      const cfId = `ADJ-CF-${archiveIdForRows.slice(-8)}-${String(cfIndex).padStart(3, '0')}`;
+      cfIndex++;
+      const cfRow = buildCarryForwardSheetRow(pengHeader, {
+        id: cfId,
+        userEmail: uEmail,
+        cutoffDate,
+        deltaBalance: delta,
+        archiveId: archiveIdForRows
+      });
+      carryForwardSyntheticPengajuan.push({
+        row: cfRow,
+        idUpper: cfId.toUpperCase(),
+        userEmail: uEmail,
+        status: RequestStatus.CLOSED,
+        isBbm: false,
+        adminActionAmount: delta
+      });
+    }
+  }
+
+  // 8. Mandatory Zero-Diff Verification (Per-User AND Global)
+  const afterState = computeBalances(
+    [...pengToKeep, ...carryForwardSyntheticPengajuan],
+    lapToKeep
+  );
+
+  const allUsersChecked = new Set<string>([
+    ...beforeState.userBalances.keys(),
+    ...afterState.userBalances.keys()
+  ]);
+  let maxUserBalanceDiff = 0;
+  for (const u of allUsersChecked) {
+    const bVal = beforeState.userBalances.get(u) || 0;
+    const aVal = afterState.userBalances.get(u) || 0;
+    const diff = Math.abs(bVal - aVal);
+    if (diff > maxUserBalanceDiff) maxUserBalanceDiff = diff;
+  }
+
+  const globalSelisihDiff = Math.abs(beforeState.globalSelisih - afterState.globalSelisih);
+  const zeroDiffVerified = maxUserBalanceDiff <= 0.01 && globalSelisihDiff <= 0.01;
+
+  if (!zeroDiffVerified) {
+    warnings.push(
+      `PERINGATAN KRITIS: Verifikasi Zero-Diff gagal (selisih user maks Rp ${maxUserBalanceDiff.toFixed(2)}, selisih global Rp ${globalSelisihDiff.toFixed(2)}). Eksekusi diblokir demi keamanan saldo.`
+    );
+  }
+
+  const totalRowsToArchive =
+    pengToArchive.length + lapToArchive.length + histToArchive.length + katToArchive.length;
+  if (pengToArchive.length === 0 && warnings.length === 0) {
+    warnings.push(
+      `Belum ada UID berstatus CLOSED atau CANCELLED yang berusia lebih dari ${minAgeDays} hari (sebelum ${cutoffDate}).`
+    );
+  }
+
+  const finalPengToKeepRows = [
+    ...pengToKeep.map(p => p.row),
+    ...carryForwardSyntheticPengajuan.map(cf => cf.row)
+  ];
+
+  const preview: ArchivePreviewResult = {
+    type: 'FINANCIAL',
+    spreadsheetId,
+    minAgeDays,
+    cutoffDate,
+    targetFileName,
+    existingArchiveSpreadsheetId: existingBatch?.archiveSpreadsheetId,
+    totalRowsToArchive,
+    rowCounts: {
+      pengajuan: pengToArchive.length,
+      laporan: lapToArchive.length,
+      itemReviewHistory: histToArchive.length,
+      kategoriLaporan: katToArchive.length
+    },
+    remainingRowCounts: {
+      pengajuan: finalPengToKeepRows.length,
+      laporan: lapToKeep.length,
+      itemReviewHistory: histToKeep.length,
+      kategoriLaporan: katToKeep.length
+    },
+    archivedClosedCount,
+    archivedCancelledCount,
+    skippedAnomalousCount,
+    archivedTotalPengajuan,
+    archivedTotalTransferred,
+    archivedTotalClosed,
+    carryForwardItems,
+    carryForwardTotal: Math.round(carryForwardTotal * 100) / 100,
+    zeroDiffVerified,
+    maxUserBalanceDiff: Math.round(maxUserBalanceDiff * 100) / 100,
+    globalSelisihBefore: Math.round(beforeState.globalSelisih * 100) / 100,
+    globalSelisihAfter: Math.round(afterState.globalSelisih * 100) / 100,
+    sampleUids: pengToArchive.slice(0, 12).map(p => p.id),
+    warnings
+  };
+
+  return {
+    cutoffDate,
+    targetFileName,
+    existingArchiveSpreadsheetId: existingBatch?.archiveSpreadsheetId,
+    tabs: {
+      pengajuan: {
+        header: pengHeader,
+        oldLen: pengRaw.length,
+        toArchive: pengToArchive.map(p => p.row),
+        toKeep: finalPengToKeepRows,
+        expectedIds: pengToArchive.map(p => p.id)
+      },
+      laporan: {
+        header: lapHeader,
+        oldLen: lapRaw.length,
+        toArchive: lapToArchive.map(l => l.row),
+        toKeep: lapToKeep.map(l => l.row),
+        expectedIds: lapToArchive.map(l => l.itemId).filter(Boolean)
+      },
+      itemReviewHistory: {
+        exists: Boolean(histTab && histRaw.length > 0),
+        header: histHeader,
+        oldLen: histRaw.length,
+        toArchive: histToArchive,
+        toKeep: histToKeep,
+        expectedIds: histExpectedIds
+      },
+      kategoriLaporan: {
+        exists: Boolean(katTab && katRaw.length > 0),
+        header: katHeader,
+        oldLen: katRaw.length,
+        toArchive: katToArchive,
+        toKeep: katToKeep,
+        expectedIds: katExpectedIds
+      }
+    },
+    carryForwardItems,
+    carryForwardTotal: Math.round(carryForwardTotal * 100) / 100,
+    archivedTotalPengajuan,
+    archivedTotalTransferred,
+    archivedTotalClosed,
+    archivedClosedCount,
+    archivedCancelledCount,
+    zeroDiffVerified,
+    preview
+  };
+}
+
+export async function previewArchiveOperation(
+  type: ArchiveCategoryType,
+  spreadsheetId?: string,
+  minAgeDays = 60
+): Promise<ArchivePreviewResult> {
+  const sid = (spreadsheetId || readServerConfig().spreadsheetId || '').trim();
+  if (!sid) throw new Error('Spreadsheet ID aktif tidak ditemukan.');
+  const safeDays = Math.max(1, Math.min(3650, Math.floor(minAgeDays || 60)));
+
+  const tokenRes = await getServerAccessToken();
+  if (!tokenRes.token) throw new Error('Token Google server tidak tersedia.');
+
+  if (type === 'NON_FINANCIAL') {
+    const plan = await computeNonFinancialPlan(tokenRes.token, sid, safeDays);
+    return plan.preview;
+  }
+
+  const plan = await computeFinancialPlan(tokenRes.token, sid, safeDays, 'PREVIEW');
+  return plan.preview;
+}
+
+export async function executeArchiveOperation(
+  type: ArchiveCategoryType,
+  actorEmail: string,
+  spreadsheetId?: string,
+  minAgeDays = 60
+): Promise<ArchiveExecuteResult> {
+  const sid = (spreadsheetId || readServerConfig().spreadsheetId || '').trim();
+  if (!sid) throw new Error('Spreadsheet ID aktif tidak ditemukan.');
+  const safeDays = Math.max(1, Math.min(3650, Math.floor(minAgeDays || 60)));
+
+  const lockKey = `${sid}:${type}`;
+  if (activeArchiveLocks.has(lockKey)) {
+    throw new Error('Proses pengarsipan untuk kategori ini sedang berjalan. Mohon tunggu hingga selesai.');
+  }
+
+  activeArchiveLocks.add(lockKey);
+  try {
+    const tokenRes = await getServerAccessToken();
+    if (!tokenRes.token) throw new Error('Token Google server tidak tersedia.');
+    const token = tokenRes.token;
+
+    const { timestamp: executedAt, year } = getJakartaNowParts();
+    const rand = Math.floor(1000 + Math.random() * 9000);
+    const archiveId = `ARC-${type === 'FINANCIAL' ? 'FIN' : 'NON'}-${Date.now()}-${rand}`;
+
+    const existingSummary = await getArchiveSummary(sid, true);
+
+    if (type === 'NON_FINANCIAL') {
+      const plan = await computeNonFinancialPlan(token, sid, safeDays);
+      if (plan.preview.totalRowsToArchive === 0) {
+        throw new Error(
+          `Tidak ada data Non-Finansial berusia lebih dari ${safeDays} hari untuk diarsipkan.`
+        );
+      }
+
+      // 1. Create or reuse archive spreadsheet in Folder Utama
+      const targetSheet = await createOrReuseArchiveSpreadsheet(token, sid, 'NON_FINANCIAL', year, existingSummary.batches);
+
+      // 2. Ensure tabs & headers in archive spreadsheet
+      const archiveTabSpecs: Array<{ title: string; headers: string[] }> = [];
+      if (plan.tabs.activity.toArchive.length > 0) {
+        archiveTabSpecs.push({ title: 'Activity', headers: plan.tabs.activity.header.map(String) });
+      }
+      if (plan.tabs.resetDeviceLog.toArchive.length > 0) {
+        archiveTabSpecs.push({ title: 'ResetDeviceLog', headers: plan.tabs.resetDeviceLog.header.map(String) });
+      }
+      if (plan.tabs.devicePermissionsLog.toArchive.length > 0) {
+        archiveTabSpecs.push({
+          title: DEVICE_PERMISSIONS_LOG_SHEET,
+          headers: plan.tabs.devicePermissionsLog.header.map(String)
+        });
+      }
+      await ensureTabsAndHeaders(token, targetSheet.spreadsheetId, archiveTabSpecs);
+
+      // 3. Copy rows to archive spreadsheet
+      if (plan.tabs.activity.toArchive.length > 0) {
+        await appendRowsChunked(token, targetSheet.spreadsheetId, 'Activity', plan.tabs.activity.toArchive);
+      }
+      if (plan.tabs.resetDeviceLog.toArchive.length > 0) {
+        await appendRowsChunked(token, targetSheet.spreadsheetId, 'ResetDeviceLog', plan.tabs.resetDeviceLog.toArchive);
+      }
+      if (plan.tabs.devicePermissionsLog.toArchive.length > 0) {
+        await appendRowsChunked(
+          token,
+          targetSheet.spreadsheetId,
+          DEVICE_PERMISSIONS_LOG_SHEET,
+          plan.tabs.devicePermissionsLog.toArchive
+        );
+      }
+
+      // 4. Verify archived rows exist BEFORE touching active tabs
+      await verifyWrittenRowsInArchive(token, targetSheet.spreadsheetId, [
+        {
+          tabTitle: 'Activity',
+          expectedIds: plan.tabs.activity.expectedIds,
+          minTotalDataRows: plan.tabs.activity.toArchive.length
+        },
+        {
+          tabTitle: 'ResetDeviceLog',
+          expectedIds: plan.tabs.resetDeviceLog.expectedIds,
+          minTotalDataRows: plan.tabs.resetDeviceLog.toArchive.length
+        },
+        {
+          tabTitle: DEVICE_PERMISSIONS_LOG_SHEET,
+          expectedIds: plan.tabs.devicePermissionsLog.expectedIds,
+          minTotalDataRows: plan.tabs.devicePermissionsLog.toArchive.length
+        }
+      ]);
+
+      // 5. Compact active tabs safely
+      if (plan.tabs.activity.exists && plan.tabs.activity.toArchive.length > 0) {
+        await compactActiveTabSafely(
+          token,
+          sid,
+          'Activity',
+          plan.tabs.activity.header,
+          plan.tabs.activity.toKeep,
+          plan.tabs.activity.oldLen
+        );
+      }
+      if (plan.tabs.resetDeviceLog.exists && plan.tabs.resetDeviceLog.toArchive.length > 0) {
+        await compactActiveTabSafely(
+          token,
+          sid,
+          'ResetDeviceLog',
+          plan.tabs.resetDeviceLog.header,
+          plan.tabs.resetDeviceLog.toKeep,
+          plan.tabs.resetDeviceLog.oldLen
+        );
+      }
+      if (plan.tabs.devicePermissionsLog.exists && plan.tabs.devicePermissionsLog.toArchive.length > 0) {
+        await compactActiveTabSafely(
+          token,
+          sid,
+          DEVICE_PERMISSIONS_LOG_SHEET,
+          plan.tabs.devicePermissionsLog.header,
+          plan.tabs.devicePermissionsLog.toKeep,
+          plan.tabs.devicePermissionsLog.oldLen
+        );
+      }
+
+      // 6. Persist ArchiveMeta record
+      const batch: ArchiveBatchMeta = {
+        archiveId,
+        type: 'NON_FINANCIAL',
+        cutoffDate: plan.cutoffDate,
+        minAgeDays: safeDays,
+        executedAt,
+        executedBy: actorEmail,
+        archiveSpreadsheetId: targetSheet.spreadsheetId,
+        archiveFileName: targetSheet.fileName,
+        archiveWebUrl: targetSheet.webUrl,
+        rowCounts: plan.preview.rowCounts,
+        archivedTotalPengajuan: 0,
+        archivedTotalTransferred: 0,
+        archivedTotalClosed: 0,
+        carryForwardCount: 0,
+        carryForwardTotal: 0,
+        archivedClosedCount: 0,
+        archivedCancelledCount: 0,
+        zeroDiffVerified: true,
+        status: 'COMPLETED',
+        notes: `Arsip Non-Finansial > ${safeDays} hari (${plan.preview.totalRowsToArchive} baris)`
+      };
+
+      await ensureTabsAndHeaders(token, sid, [{ title: ARCHIVE_META_SHEET, headers: ARCHIVE_META_HEADERS }]);
+      await appendRowsChunked(token, sid, ARCHIVE_META_SHEET, [archiveBatchToRow(batch)]);
+
+      invalidateArchiveCaches(sid);
+      const updatedSummary = await getArchiveSummary(sid, true);
+
+      return {
+        success: true,
+        batch,
+        summary: updatedSummary,
+        warnings: plan.preview.warnings
+      };
+    }
+
+    // FINANCIAL ARCHIVE
+    const plan = await computeFinancialPlan(token, sid, safeDays, archiveId);
+    if ((plan.preview.rowCounts.pengajuan || 0) === 0) {
+      throw new Error(
+        `Tidak ada UID berstatus CLOSED/CANCELLED berusia lebih dari ${safeDays} hari untuk diarsipkan.`
+      );
+    }
+    if (!plan.zeroDiffVerified) {
+      throw new Error(
+        'Pengarsipan Finansial dibatalkan otomatis karena Verifikasi Zero-Diff saldo tidak lolos (selisih > Rp 0,01). Data aktif tidak diubah.'
+      );
+    }
+
+    // 1. Create or reuse financial archive spreadsheet in Folder Utama
+    const targetSheet = await createOrReuseArchiveSpreadsheet(token, sid, 'FINANCIAL', year, existingSummary.batches);
+
+    // 2. Ensure tabs & headers in financial archive spreadsheet
+    const archiveTabSpecs: Array<{ title: string; headers: string[] }> = [
+      { title: 'Pengajuan', headers: plan.tabs.pengajuan.header.map(String) },
+      { title: 'Laporan', headers: plan.tabs.laporan.header.map(String) },
+      { title: 'ItemReviewHistory', headers: plan.tabs.itemReviewHistory.header.map(String) }
+    ];
+    if (plan.tabs.kategoriLaporan.toArchive.length > 0) {
+      archiveTabSpecs.push({
+        title: KATEGORI_LAPORAN_SHEET,
+        headers: plan.tabs.kategoriLaporan.header.map(String)
+      });
+    }
+    await ensureTabsAndHeaders(token, targetSheet.spreadsheetId, archiveTabSpecs);
+
+    // 3. Copy archived financial rows in bounded chunks
+    await appendRowsChunked(token, targetSheet.spreadsheetId, 'Pengajuan', plan.tabs.pengajuan.toArchive);
+    if (plan.tabs.laporan.toArchive.length > 0) {
+      await appendRowsChunked(token, targetSheet.spreadsheetId, 'Laporan', plan.tabs.laporan.toArchive);
+    }
+    if (plan.tabs.itemReviewHistory.toArchive.length > 0) {
+      await appendRowsChunked(
+        token,
+        targetSheet.spreadsheetId,
+        'ItemReviewHistory',
+        plan.tabs.itemReviewHistory.toArchive
+      );
+    }
+    if (plan.tabs.kategoriLaporan.toArchive.length > 0) {
+      await appendRowsChunked(
+        token,
+        targetSheet.spreadsheetId,
+        KATEGORI_LAPORAN_SHEET,
+        plan.tabs.kategoriLaporan.toArchive
+      );
+    }
+
+    // 4. Verify archived rows exist BEFORE touching active tabs
+    await verifyWrittenRowsInArchive(token, targetSheet.spreadsheetId, [
+      {
+        tabTitle: 'Pengajuan',
+        expectedIds: plan.tabs.pengajuan.expectedIds,
+        minTotalDataRows: plan.tabs.pengajuan.toArchive.length
+      },
+      {
+        tabTitle: 'Laporan',
+        expectedIds: plan.tabs.laporan.expectedIds,
+        minTotalDataRows: plan.tabs.laporan.toArchive.length
+      },
+      {
+        tabTitle: 'ItemReviewHistory',
+        expectedIds: plan.tabs.itemReviewHistory.expectedIds,
+        minTotalDataRows: plan.tabs.itemReviewHistory.toArchive.length
+      },
+      {
+        tabTitle: KATEGORI_LAPORAN_SHEET,
+        expectedIds: plan.tabs.kategoriLaporan.expectedIds,
+        minTotalDataRows: plan.tabs.kategoriLaporan.toArchive.length
+      }
+    ]);
+
+    // 5. Compact active financial tabs (Pengajuan includes Carry-Forward ADJ-CF-* rows!)
+    await compactActiveTabSafely(
+      token,
+      sid,
+      'Pengajuan',
+      plan.tabs.pengajuan.header,
+      plan.tabs.pengajuan.toKeep,
+      plan.tabs.pengajuan.oldLen
+    );
+    if (plan.tabs.laporan.toArchive.length > 0) {
+      await compactActiveTabSafely(
+        token,
+        sid,
+        'Laporan',
+        plan.tabs.laporan.header,
+        plan.tabs.laporan.toKeep,
+        plan.tabs.laporan.oldLen
+      );
+    }
+    if (plan.tabs.itemReviewHistory.exists && plan.tabs.itemReviewHistory.toArchive.length > 0) {
+      await compactActiveTabSafely(
+        token,
+        sid,
+        'ItemReviewHistory',
+        plan.tabs.itemReviewHistory.header,
+        plan.tabs.itemReviewHistory.toKeep,
+        plan.tabs.itemReviewHistory.oldLen
+      );
+    }
+    if (plan.tabs.kategoriLaporan.exists && plan.tabs.kategoriLaporan.toArchive.length > 0) {
+      await compactActiveTabSafely(
+        token,
+        sid,
+        KATEGORI_LAPORAN_SHEET,
+        plan.tabs.kategoriLaporan.header,
+        plan.tabs.kategoriLaporan.toKeep,
+        plan.tabs.kategoriLaporan.oldLen
+      );
+    }
+
+    // 6. Persist ArchiveMeta batch row (Opsi B Roll-up source of truth)
+    const batch: ArchiveBatchMeta = {
+      archiveId,
+      type: 'FINANCIAL',
+      cutoffDate: plan.cutoffDate,
+      minAgeDays: safeDays,
+      executedAt,
+      executedBy: actorEmail,
+      archiveSpreadsheetId: targetSheet.spreadsheetId,
+      archiveFileName: targetSheet.fileName,
+      archiveWebUrl: targetSheet.webUrl,
+      rowCounts: plan.preview.rowCounts,
+      archivedTotalPengajuan: plan.archivedTotalPengajuan,
+      archivedTotalTransferred: plan.archivedTotalTransferred,
+      archivedTotalClosed: plan.archivedTotalClosed,
+      carryForwardCount: plan.carryForwardItems.length,
+      carryForwardTotal: plan.carryForwardTotal,
+      archivedClosedCount: plan.archivedClosedCount,
+      archivedCancelledCount: plan.archivedCancelledCount,
+      zeroDiffVerified: true,
+      status: 'COMPLETED',
+      notes: `Tutup Buku Finansial > ${safeDays} hari (${plan.archivedClosedCount} CLOSED, ${plan.archivedCancelledCount} CANCELLED, ${plan.carryForwardItems.length} Carry-Forward)`
+    };
+
+    await ensureTabsAndHeaders(token, sid, [{ title: ARCHIVE_META_SHEET, headers: ARCHIVE_META_HEADERS }]);
+    await appendRowsChunked(token, sid, ARCHIVE_META_SHEET, [archiveBatchToRow(batch)]);
+
+    // 7. Invalidate all active server caches so next requests read compacted data cleanly
+    invalidateUsageCache(sid);
+    invalidateHistoryCache(sid);
+    invalidateKategoriRowsCache(sid);
+    invalidateArchiveCaches(sid);
+
+    const updatedSummary = await getArchiveSummary(sid, true);
+    return {
+      success: true,
+      batch,
+      summary: updatedSummary,
+      warnings: plan.preview.warnings
+    };
+  } finally {
+    activeArchiveLocks.delete(lockKey);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// ON-DEMAND VIEW-ONLY ARCHIVE READERS (Role-Scoped & Cached)
+// ---------------------------------------------------------------------------
+
+async function getManagerScopeMaps(
+  token: string,
+  spreadsheetId: string
+): Promise<{ subordinatesByManager: Map<string, Set<string>>; divisiByEmail: Map<string, string> }> {
+  const now = Date.now();
+  const cached = managerSubordinatesCache.get(spreadsheetId);
+  if (cached && now - cached.cachedAt < USERS_SUBORDINATE_TTL_MS) {
+    return { subordinatesByManager: cached.map, divisiByEmail: cached.divisiByEmail };
+  }
+
+  const res = await fetchWithRetry(
+    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/Users`,
+    { cache: 'no-store', headers: { Authorization: `Bearer ${token}` } },
+    15_000,
+    1
+  );
+  const subordinatesByManager = new Map<string, Set<string>>();
+  const divisiByEmail = new Map<string, string>();
+
+  if (res.ok) {
+    const json: any = await res.json();
+    const rows: any[][] = Array.isArray(json?.values) ? json.values : [];
+    if (rows.length > 1) {
+      const colMap = buildHeaderIndexMap(rows[0]);
+      for (let i = 1; i < rows.length; i++) {
+        const row = rows[i];
+        const email = String(getCell(row, colMap, ['email'], 3) || '').trim().toLowerCase();
+        const mgr = String(getCell(row, colMap, ['manageremail'], 5) || '').trim().toLowerCase();
+        const div = String(getCell(row, colMap, ['divisi'], 6) || '').trim();
+        if (!email) continue;
+        if (div) divisiByEmail.set(email, div);
+        if (mgr) {
+          const set = subordinatesByManager.get(mgr) || new Set<string>();
+          set.add(email);
+          subordinatesByManager.set(mgr, set);
+        }
+      }
+    }
+  }
+
+  managerSubordinatesCache.set(spreadsheetId, { map: subordinatesByManager, divisiByEmail, cachedAt: now });
+  return { subordinatesByManager, divisiByEmail };
+}
+
+function mapArchivedPengajuanRow(
+  row: any[],
+  colMap: Map<string, number>,
+  batch: ArchiveBatchMeta
+): ArchivedBudgetRequestRecord | null {
+  const id = String(getCell(row, colMap, ['uid', 'id'], 0) || '').trim();
+  if (!id) return null;
+  const rawStatus = String(getCell(row, colMap, ['status'], 7) || RequestStatus.CLOSED).trim().toUpperCase();
+  const status = (Object.values(RequestStatus).includes(rawStatus as RequestStatus)
+    ? rawStatus
+    : RequestStatus.CLOSED) as RequestStatus;
+
+  const rawTransferUrl = String(getCell(row, colMap, ['buktitransferurl'], 13) || '').trim();
+  const safeTransferUrl = /^(?:https?:\/\/|\/|$)/i.test(rawTransferUrl) ? rawTransferUrl : '';
+
+  return {
+    id,
+    userEmail: String(getCell(row, colMap, ['useremail', 'email'], 1) || '').trim(),
+    managerEmail: String(getCell(row, colMap, ['manageremail'], 2) || '').trim(),
+    tanggalPemakaian: String(getCell(row, colMap, ['tanggalpemakaian'], 3) || '').trim(),
+    siteId: String(getCell(row, colMap, ['siteid'], 4) || '').trim(),
+    jumlahPengajuan: parseNumeric(getCell(row, colMap, ['jumlahpengajuan'], 5)),
+    keterangan: String(getCell(row, colMap, ['keterangan'], 6) || '').trim(),
+    status,
+    managerActionAmount: parseNumeric(getCell(row, colMap, ['manageractionamount'], 8)),
+    managerComment: String(getCell(row, colMap, ['managercomment'], 9) || '').trim(),
+    adminActionAmount: parseNumeric(getCell(row, colMap, ['adminactionamount'], 10)),
+    adminComment: String(getCell(row, colMap, ['admincomment'], 11) || '').trim(),
+    createdAt: String(getCell(row, colMap, ['createdat'], 12) || '').trim(),
+    buktiTransferUrl: safeTransferUrl,
+    buktiTransferFileId: String(getCell(row, colMap, ['buktitransferfileid'], 14) || '').trim(),
+    adminActionTime: String(getCell(row, colMap, ['adminactiontime'], 15) || '').trim(),
+    timestamp: String(getCell(row, colMap, ['timestamp'], 16) || '').trim(),
+    isArchived: true,
+    archiveId: batch.archiveId,
+    archiveSpreadsheetId: batch.archiveSpreadsheetId,
+    archiveFileName: batch.archiveFileName,
+    archiveCutoffDate: batch.cutoffDate
+  };
+}
+
+function mapArchivedUsageRow(row: any[], colMap: Map<string, number>): UsageReportItem | null {
+  const id = String(getCell(row, colMap, ['itemuid', 'itemid', 'id'], 0) || '').trim();
+  const requestId = String(getCell(row, colMap, ['uid', 'requestid', 'requestuid'], 1) || '').trim();
+  if (!id || !requestId) return null;
+
+  const rawUrl = String(getCell(row, colMap, ['buktiurl', 'drivefileurl'], 5) || '').trim();
+  const buktiUrl = /^(?:https?:\/\/|\/|$)/i.test(rawUrl) ? rawUrl : '';
+  const buktiFileId = String(getCell(row, colMap, ['buktifileid', 'drivefileid'], 6) || '').trim();
+
+  const rawIsBbm = String(getCell(row, colMap, ['isbbm'], 13) || '').trim().toUpperCase();
+  const rawIsGenset = String(getCell(row, colMap, ['isgenset'], 15) || '').trim().toUpperCase();
+  const updatedAt = String(getCell(row, colMap, ['updatedat'], 11) || '').trim();
+  const timestamp = String(getCell(row, colMap, ['timestamp', 'createdat'], 12) || updatedAt).trim();
+
+  return {
+    id,
+    requestId,
+    tanggalPenggunaan: String(getCell(row, colMap, ['tanggalpenggunaan', 'tanggalnota', 'tanggal'], 2) || '').trim(),
+    nominal: parseNumeric(getCell(row, colMap, ['nominal', 'nominalrp', 'jumlah'], 3)),
+    keterangan: String(getCell(row, colMap, ['keterangan'], 4) || '').trim(),
+    buktiUrl,
+    buktiFileId,
+    statusManager: (String(getCell(row, colMap, ['statusmanager'], 7) || ItemStatus.PENDING).trim().toUpperCase() as ItemStatus) || ItemStatus.PENDING,
+    managerComment: String(getCell(row, colMap, ['managercomment'], 8) || '').trim(),
+    statusAdmin: (String(getCell(row, colMap, ['statusadmin'], 9) || ItemStatus.PENDING).trim().toUpperCase() as ItemStatus) || ItemStatus.PENDING,
+    adminComment: String(getCell(row, colMap, ['admincomment'], 10) || '').trim(),
+    updatedAt,
+    timestamp,
+    isBBM: rawIsBbm === 'TRUE' || rawIsBbm === 'YA' || rawIsBbm === 'YES' || rawIsBbm === '1',
+    platNomorKendaraan: String(getCell(row, colMap, ['platnomorkendaraan', 'platnomor'], 14) || '').trim().toUpperCase(),
+    isGenset:
+      rawIsGenset === 'TRUE' || rawIsGenset === 'YA' || rawIsGenset === '1'
+        ? true
+        : rawIsGenset === 'FALSE' || rawIsGenset === 'TIDAK' || rawIsGenset === '0'
+          ? false
+          : undefined,
+    bbmVerified: String(getCell(row, colMap, ['bbmverified'], 16) || '').trim(),
+    noTransaksiBBM: String(getCell(row, colMap, ['notransaksibbm'], 17) || '').trim()
+  };
+}
+
+function mapArchivedHistoryRow(row: any[], colMap: Map<string, number>, rowIndex: number): ItemReviewHistory | null {
+  const reqUid = String(getCell(row, colMap, ['requestuid'], 2) || '').trim();
+  const itemUid = String(getCell(row, colMap, ['itemuid'], 1) || '').trim();
+  if (!reqUid && !itemUid) return null;
+  const rawUrl = String(getCell(row, colMap, ['buktiurl'], 14) || '').trim();
+  const buktiUrl = /^(?:https?:\/\/|\/|$)/i.test(rawUrl) ? rawUrl : '';
+
+  return {
+    id: String(getCell(row, colMap, ['historyid', 'id'], 0) || `arch_hist_${rowIndex}`).trim(),
+    itemUid,
+    requestUid: reqUid,
+    timestamp: String(getCell(row, colMap, ['timestamp'], 3) || '').trim(),
+    actorRole: String(getCell(row, colMap, ['actorrole'], 4) || '').trim(),
+    actorEmail: String(getCell(row, colMap, ['actoremail'], 5) || '').trim(),
+    actorNama: String(getCell(row, colMap, ['actornama'], 6) || '').trim(),
+    actionType: (String(getCell(row, colMap, ['actiontype'], 7) || 'APPROVAL_MANAGER').trim()) as ItemReviewHistory['actionType'],
+    status: String(getCell(row, colMap, ['status'], 8) || '').trim(),
+    catatan: String(getCell(row, colMap, ['catatan'], 9) || '').trim(),
+    tanggalPenggunaan: String(getCell(row, colMap, ['tanggalpenggunaan'], 10) || '').trim(),
+    nominal: parseNumeric(getCell(row, colMap, ['nominal'], 11)),
+    keterangan: String(getCell(row, colMap, ['keterangan'], 12) || '').trim(),
+    buktiFileId: String(getCell(row, colMap, ['buktifileid'], 13) || '').trim(),
+    buktiUrl
+  };
+}
+
+function mapArchivedActivityRow(
+  row: any[],
+  colMap: Map<string, number>,
+  batch: ArchiveBatchMeta
+): ArchivedActivityRecord | null {
+  const id = String(getCell(row, colMap, ['activityid', 'id'], 0) || '').trim();
+  if (!id) return null;
+  const rawUrl = String(getCell(row, colMap, ['buktiurl'], 9) || '').trim();
+  const buktiUrl = /^(?:https?:\/\/|\/|$)/i.test(rawUrl) ? rawUrl : '';
+  const rawFake = String(getCell(row, colMap, ['indikasifake'], 11) || '').trim().toUpperCase();
+  const rawIsBackup = String(getCell(row, colMap, ['isbackup'], 21) || '').trim().toUpperCase();
+  const rawBackupVerified = String(getCell(row, colMap, ['backupverified'], 22) || '').trim().toUpperCase();
+
+  return {
+    id,
+    userEmail: String(getCell(row, colMap, ['useremail', 'email'], 1) || '').trim(),
+    tanggal: String(getCell(row, colMap, ['tanggal'], 2) || '').trim(),
+    createdAt: String(getCell(row, colMap, ['createdat'], 3) || '').trim(),
+    siteId: String(getCell(row, colMap, ['siteid'], 4) || '').trim(),
+    siteName: String(getCell(row, colMap, ['sitename'], 5) || '').trim(),
+    coordinatesDb: String(getCell(row, colMap, ['coordinatesdb'], 6) || '').trim(),
+    coordinatesActual: String(getCell(row, colMap, ['coordinatesactual'], 7) || '').trim(),
+    keterangan: String(getCell(row, colMap, ['keterangan'], 8) || '').trim(),
+    buktiUrl,
+    buktiFileId: String(getCell(row, colMap, ['buktifileid'], 10) || '').trim(),
+    indikasiFake: rawFake === 'TRUE' || rawFake === '1' || rawFake === 'YES',
+    fakeReason: String(getCell(row, colMap, ['fakereason'], 12) || '').trim(),
+    aiRecaptureVerdict: String(getCell(row, colMap, ['airecaptureverdict'], 13) || '').trim() || undefined,
+    aiRecaptureConfidence: parseNumeric(getCell(row, colMap, ['airecaptureconfidence'], 14)) || undefined,
+    aiRecaptureSummary: String(getCell(row, colMap, ['airecapturesummary'], 15) || '').trim() || undefined,
+    aiRecaptureIndicators: String(getCell(row, colMap, ['airecaptureindicators'], 16) || '').trim() || undefined,
+    aiRecaptureCheckedAt: String(getCell(row, colMap, ['airecapturecheckedat'], 17) || '').trim() || undefined,
+    timestamp: String(getCell(row, colMap, ['timestamp'], 18) || '').trim(),
+    jenisKendaraan: String(getCell(row, colMap, ['jeniskendaraan'], 19) || '').trim() || undefined,
+    platNomor: String(getCell(row, colMap, ['platnomor'], 20) || '').trim() || undefined,
+    isBackup: rawIsBackup === 'TRUE' || rawIsBackup === '1' || rawIsBackup === 'YA',
+    backupVerified: rawBackupVerified === 'TRUE' || rawBackupVerified === '1' || rawBackupVerified === 'YA',
+    isArchived: true,
+    archiveId: batch.archiveId,
+    archiveSpreadsheetId: batch.archiveSpreadsheetId,
+    archiveFileName: batch.archiveFileName
+  };
+}
+
+async function loadFinancialArchiveSpreadsheet(
+  token: string,
+  batch: ArchiveBatchMeta
+): Promise<{
+  requests: ArchivedBudgetRequestRecord[];
+  usageItemsByUid: Map<string, UsageReportItem[]>;
+  historiesByUid: Map<string, ItemReviewHistory[]>;
+}> {
+  const sid = batch.archiveSpreadsheetId;
+  const cached = archiveFinancialDataCache.get(sid);
+  if (cached && Date.now() - cached.cachedAt < ARCHIVE_READ_RAM_TTL_MS) {
+    return cached;
+  }
+
+  const tabsMeta = await getSpreadsheetTabsMeta(token, sid);
+  const titleMap = new Map(tabsMeta.map(t => [t.title.toLowerCase(), t.title]));
+  const pengTab = titleMap.get('pengajuan');
+  const lapTab = titleMap.get('laporan');
+  const histTab = titleMap.get('itemreviewhistory');
+  const toRead = [pengTab, lapTab, histTab].filter((x): x is string => Boolean(x));
+
+  const rawByTab = await batchGetTabsRaw(token, sid, toRead);
+
+  const requestsMap = new Map<string, ArchivedBudgetRequestRecord>();
+  if (pengTab && rawByTab[pengTab] && rawByTab[pengTab].length > 1) {
+    const colMap = buildHeaderIndexMap(rawByTab[pengTab][0]);
+    for (let i = 1; i < rawByTab[pengTab].length; i++) {
+      const rec = mapArchivedPengajuanRow(rawByTab[pengTab][i], colMap, batch);
+      if (rec) requestsMap.set(rec.id.toUpperCase(), rec);
+    }
+  }
+
+  const usageItemsByUid = new Map<string, UsageReportItem[]>();
+  if (lapTab && rawByTab[lapTab] && rawByTab[lapTab].length > 1) {
+    const colMap = buildHeaderIndexMap(rawByTab[lapTab][0]);
+    const dedupItem = new Map<string, UsageReportItem>();
+    for (let i = 1; i < rawByTab[lapTab].length; i++) {
+      const item = mapArchivedUsageRow(rawByTab[lapTab][i], colMap);
+      if (item) dedupItem.set(item.id.toUpperCase(), item);
+    }
+    for (const item of dedupItem.values()) {
+      const k = item.requestId.toUpperCase();
+      const list = usageItemsByUid.get(k) || [];
+      list.push(item);
+      usageItemsByUid.set(k, list);
+    }
+  }
+
+  const historiesByUid = new Map<string, ItemReviewHistory[]>();
+  if (histTab && rawByTab[histTab] && rawByTab[histTab].length > 1) {
+    const colMap = buildHeaderIndexMap(rawByTab[histTab][0]);
+    for (let i = 1; i < rawByTab[histTab].length; i++) {
+      const h = mapArchivedHistoryRow(rawByTab[histTab][i], colMap, i);
+      if (!h) continue;
+      if (h.requestUid) {
+        const k = h.requestUid.toUpperCase();
+        const list = historiesByUid.get(k) || [];
+        list.push(h);
+        historiesByUid.set(k, list);
+      }
+    }
+  }
+
+  const entry = {
+    requests: Array.from(requestsMap.values()),
+    usageItemsByUid,
+    historiesByUid,
+    cachedAt: Date.now()
+  };
+  archiveFinancialDataCache.set(sid, entry);
+  return entry;
+}
+
+async function loadActivityArchiveSpreadsheet(
+  token: string,
+  batch: ArchiveBatchMeta
+): Promise<ArchivedActivityRecord[]> {
+  const sid = batch.archiveSpreadsheetId;
+  const cached = archiveActivityDataCache.get(sid);
+  if (cached && Date.now() - cached.cachedAt < ARCHIVE_READ_RAM_TTL_MS) {
+    return cached.activities;
+  }
+
+  const tabsMeta = await getSpreadsheetTabsMeta(token, sid);
+  const actTab = tabsMeta.find(t => t.title.toLowerCase() === 'activity')?.title;
+  if (!actTab) {
+    archiveActivityDataCache.set(sid, { activities: [], cachedAt: Date.now() });
+    return [];
+  }
+
+  const rawByTab = await batchGetTabsRaw(token, sid, [actTab]);
+  const rows = rawByTab[actTab] || [];
+  const dedup = new Map<string, ArchivedActivityRecord>();
+  if (rows.length > 1) {
+    const colMap = buildHeaderIndexMap(rows[0]);
+    for (let i = 1; i < rows.length; i++) {
+      const rec = mapArchivedActivityRow(rows[i], colMap, batch);
+      if (rec) dedup.set(rec.id.toUpperCase(), rec);
+    }
+  }
+
+  const activities = Array.from(dedup.values());
+  archiveActivityDataCache.set(sid, { activities, cachedAt: Date.now() });
+  return activities;
+}
+
+function getUniqueBatchesByArchiveFile(batches: ArchiveBatchMeta[], type: ArchiveCategoryType): ArchiveBatchMeta[] {
+  const seen = new Set<string>();
+  const out: ArchiveBatchMeta[] = [];
+  for (const b of batches) {
+    if (b.status !== 'COMPLETED' || b.type !== type || !b.archiveSpreadsheetId) continue;
+    if (seen.has(b.archiveSpreadsheetId)) continue;
+    seen.add(b.archiveSpreadsheetId);
+    out.push(b);
+  }
+  return out;
+}
+
+export async function searchArchivedFinancialRequests(params: {
+  spreadsheetId?: string;
+  actorEmail: string;
+  actorRole: Role;
+  query?: string;
+  uid?: string;
+  status?: string;
+  userEmail?: string;
+  startDate?: string;
+  endDate?: string;
+  limit?: number;
+}): Promise<{ data: ArchivedBudgetRequestRecord[]; totalMatched: number; archiveFileCount: number }> {
+  const sid = (params.spreadsheetId || readServerConfig().spreadsheetId || '').trim();
+  const summary = await getArchiveSummary(sid, false);
+  const uniqueBatches = getUniqueBatchesByArchiveFile(summary.batches, 'FINANCIAL');
+  if (uniqueBatches.length === 0) {
+    return { data: [], totalMatched: 0, archiveFileCount: 0 };
+  }
+
+  const tokenRes = await getServerAccessToken();
+  if (!tokenRes.token) throw new Error('Token Google server tidak tersedia.');
+  const token = tokenRes.token;
+
+  const actorLower = (params.actorEmail || '').trim().toLowerCase();
+  let allowedEmailsForManager: Set<string> | null = null;
+  if (params.actorRole === Role.MANAGER) {
+    const { subordinatesByManager } = await getManagerScopeMaps(token, sid);
+    const subs = subordinatesByManager.get(actorLower) || new Set<string>();
+    allowedEmailsForManager = new Set<string>([actorLower, ...subs]);
+  }
+
+  const qLower = String(params.query || '').trim().toLowerCase();
+  const uidUpper = String(params.uid || '').trim().toUpperCase();
+  const statusFilter = String(params.status || '').trim().toUpperCase();
+  const userEmailFilter = String(params.userEmail || '').trim().toLowerCase();
+  const startMs = params.startDate ? parseAnyDateToUtcDayMs(params.startDate) : null;
+  const endMs = params.endDate ? parseAnyDateToUtcDayMs(params.endDate) : null;
+  const maxLimit = Math.max(1, Math.min(2000, Math.floor(params.limit || 250)));
+
+  const matched: ArchivedBudgetRequestRecord[] = [];
+  const seenIds = new Set<string>();
+
+  for (const batch of uniqueBatches) {
+    const loaded = await loadFinancialArchiveSpreadsheet(token, batch);
+    for (const r of loaded.requests) {
+      const idUp = r.id.toUpperCase();
+      if (seenIds.has(idUp)) continue;
+
+      const reqOwner = (r.userEmail || '').trim().toLowerCase();
+      const reqMgr = (r.managerEmail || '').trim().toLowerCase();
+
+      // Strict role-based authorization check
+      if (params.actorRole === Role.USER && reqOwner !== actorLower) continue;
+      if (
+        params.actorRole === Role.MANAGER &&
+        allowedEmailsForManager &&
+        !allowedEmailsForManager.has(reqOwner) &&
+        reqMgr !== actorLower
+      ) {
+        continue;
+      }
+
+      if (uidUpper && idUp !== uidUpper) continue;
+      if (statusFilter && statusFilter !== 'ALL' && r.status !== statusFilter) continue;
+      if (userEmailFilter && reqOwner !== userEmailFilter) continue;
+
+      if (startMs !== null || endMs !== null) {
+        const dt =
+          parseAnyDateToUtcDayMs(r.adminActionTime) ??
+          parseAnyDateToUtcDayMs(r.tanggalPemakaian) ??
+          parseAnyDateToUtcDayMs(r.createdAt);
+        if (dt === null) continue;
+        if (startMs !== null && dt < startMs) continue;
+        if (endMs !== null && dt > endMs) continue;
+      }
+
+      if (qLower) {
+        const hay = `${r.id} ${r.userEmail} ${r.siteId} ${r.keterangan} ${r.tanggalPemakaian} ${r.status}`.toLowerCase();
+        if (!hay.includes(qLower)) continue;
+      }
+
+      seenIds.add(idUp);
+      matched.push(r);
+    }
+  }
+
+  matched.sort((a, b) => (b.tanggalPemakaian || b.createdAt || '').localeCompare(a.tanggalPemakaian || a.createdAt || ''));
+
+  return {
+    data: matched.slice(0, maxLimit),
+    totalMatched: matched.length,
+    archiveFileCount: uniqueBatches.length
+  };
+}
+
+export async function getArchivedFinancialRequestDetail(params: {
+  uid: string;
+  spreadsheetId?: string;
+  archiveSpreadsheetId?: string;
+  actorEmail: string;
+  actorRole: Role;
+}): Promise<{
+  request: ArchivedBudgetRequestRecord;
+  usageItems: UsageReportItem[];
+  histories: ItemReviewHistory[];
+} | null> {
+  const targetUidUpper = String(params.uid || '').trim().toUpperCase();
+  if (!targetUidUpper) return null;
+
+  const sid = (params.spreadsheetId || readServerConfig().spreadsheetId || '').trim();
+  const summary = await getArchiveSummary(sid, false);
+  let uniqueBatches = getUniqueBatchesByArchiveFile(summary.batches, 'FINANCIAL');
+  if (params.archiveSpreadsheetId) {
+    const exact = uniqueBatches.filter(b => b.archiveSpreadsheetId === params.archiveSpreadsheetId);
+    if (exact.length > 0) uniqueBatches = exact;
+  }
+  if (uniqueBatches.length === 0) return null;
+
+  const tokenRes = await getServerAccessToken();
+  if (!tokenRes.token) throw new Error('Token Google server tidak tersedia.');
+  const token = tokenRes.token;
+
+  const actorLower = (params.actorEmail || '').trim().toLowerCase();
+  let allowedEmailsForManager: Set<string> | null = null;
+  if (params.actorRole === Role.MANAGER) {
+    const { subordinatesByManager } = await getManagerScopeMaps(token, sid);
+    const subs = subordinatesByManager.get(actorLower) || new Set<string>();
+    allowedEmailsForManager = new Set<string>([actorLower, ...subs]);
+  }
+
+  for (const batch of uniqueBatches) {
+    const loaded = await loadFinancialArchiveSpreadsheet(token, batch);
+    const reqObj = loaded.requests.find(r => r.id.toUpperCase() === targetUidUpper);
+    if (!reqObj) continue;
+
+    const reqOwner = (reqObj.userEmail || '').trim().toLowerCase();
+    const reqMgr = (reqObj.managerEmail || '').trim().toLowerCase();
+
+    if (params.actorRole === Role.USER && reqOwner !== actorLower) {
+      throw Object.assign(new Error('Anda tidak memiliki akses untuk melihat arsip pengajuan ini.'), { statusCode: 403 });
+    }
+    if (
+      params.actorRole === Role.MANAGER &&
+      allowedEmailsForManager &&
+      !allowedEmailsForManager.has(reqOwner) &&
+      reqMgr !== actorLower
+    ) {
+      throw Object.assign(new Error('Anda tidak memiliki akses untuk melihat arsip pengajuan ini.'), { statusCode: 403 });
+    }
+
+    const usageItems = loaded.usageItemsByUid.get(targetUidUpper) || [];
+    const histories = loaded.historiesByUid.get(targetUidUpper) || [];
+    return {
+      request: reqObj,
+      usageItems,
+      histories
+    };
+  }
+
+  return null;
+}
+
+export async function searchArchivedActivities(params: {
+  spreadsheetId?: string;
+  actorEmail: string;
+  actorRole: Role;
+  startDate?: string;
+  endDate?: string;
+  userEmail?: string;
+  divisi?: string;
+  query?: string;
+  limit?: number;
+}): Promise<{ data: ArchivedActivityRecord[]; totalMatched: number; archiveFileCount: number }> {
+  const sid = (params.spreadsheetId || readServerConfig().spreadsheetId || '').trim();
+  const summary = await getArchiveSummary(sid, false);
+  const uniqueBatches = getUniqueBatchesByArchiveFile(summary.batches, 'NON_FINANCIAL');
+  if (uniqueBatches.length === 0) {
+    return { data: [], totalMatched: 0, archiveFileCount: 0 };
+  }
+
+  const tokenRes = await getServerAccessToken();
+  if (!tokenRes.token) throw new Error('Token Google server tidak tersedia.');
+  const token = tokenRes.token;
+
+  const actorLower = (params.actorEmail || '').trim().toLowerCase();
+  const { subordinatesByManager, divisiByEmail } = await getManagerScopeMaps(token, sid);
+  let allowedEmailsForManager: Set<string> | null = null;
+  if (params.actorRole === Role.MANAGER) {
+    const subs = subordinatesByManager.get(actorLower) || new Set<string>();
+    allowedEmailsForManager = new Set<string>([actorLower, ...subs]);
+  }
+
+  const startMs = params.startDate ? parseAnyDateToUtcDayMs(params.startDate) : null;
+  const endMs = params.endDate ? parseAnyDateToUtcDayMs(params.endDate) : null;
+  const userEmailFilter = String(params.userEmail || '').trim().toLowerCase();
+  const divisiFilter = String(params.divisi || '').trim().toLowerCase();
+  const qLower = String(params.query || '').trim().toLowerCase();
+  const maxLimit = Math.max(1, Math.min(2000, Math.floor(params.limit || 500)));
+
+  const matched: ArchivedActivityRecord[] = [];
+  const seenIds = new Set<string>();
+
+  for (const batch of uniqueBatches) {
+    const activities = await loadActivityArchiveSpreadsheet(token, batch);
+    for (const act of activities) {
+      const idUp = act.id.toUpperCase();
+      if (seenIds.has(idUp)) continue;
+
+      const ownerLower = (act.userEmail || '').trim().toLowerCase();
+      if (params.actorRole === Role.USER && ownerLower !== actorLower) continue;
+      if (
+        params.actorRole === Role.MANAGER &&
+        allowedEmailsForManager &&
+        !allowedEmailsForManager.has(ownerLower)
+      ) {
+        continue;
+      }
+
+      if (userEmailFilter && ownerLower !== userEmailFilter) continue;
+      if (divisiFilter && divisiFilter !== 'all') {
+        const uDiv = (divisiByEmail.get(ownerLower) || '').toLowerCase();
+        if (uDiv !== divisiFilter) continue;
+      }
+
+      if (startMs !== null || endMs !== null) {
+        const dt = parseAnyDateToUtcDayMs(act.tanggal) ?? parseAnyDateToUtcDayMs(act.createdAt);
+        if (dt === null) continue;
+        if (startMs !== null && dt < startMs) continue;
+        if (endMs !== null && dt > endMs) continue;
+      }
+
+      if (qLower) {
+        const hay = `${act.id} ${act.userEmail} ${act.siteId} ${act.siteName} ${act.keterangan} ${act.platNomor || ''}`.toLowerCase();
+        if (!hay.includes(qLower)) continue;
+      }
+
+      seenIds.add(idUp);
+      matched.push(act);
+    }
+  }
+
+  matched.sort((a, b) => (b.createdAt || b.tanggal || '').localeCompare(a.createdAt || a.tanggal || ''));
+
+  return {
+    data: matched.slice(0, maxLimit),
+    totalMatched: matched.length,
+    archiveFileCount: uniqueBatches.length
+  };
+}

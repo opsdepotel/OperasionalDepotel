@@ -4,7 +4,7 @@
  */
 
 import React, { lazy, Suspense, useEffect, useMemo, useState } from 'react';
-import { BudgetRequest, UsageReportItem, RequestStatus, UserActivity, UserProfile, ItemReviewHistory, Role } from '../../types';
+import { ArchiveRollupSummary, BudgetRequest, UsageReportItem, RequestStatus, UserActivity, UserProfile, ItemReviewHistory, Role } from '../../types';
 import {
   isBbmRequest as isBbmRequestUtil,
   isSupervisorUser,
@@ -26,7 +26,6 @@ import {
   Eye,
   ShieldAlert,
   Loader2,
-  Share2,
   Trash2,
   RotateCcw,
   BellRing,
@@ -35,7 +34,8 @@ import {
   Receipt,
   KeyRound,
   Tags,
-  Layers
+  Layers,
+  Archive
 } from 'lucide-react';
 
 const AdminDatabaseToolsCard = lazy(() =>
@@ -49,6 +49,12 @@ const AdminExpenseCategoryTestModal = lazy(() =>
 );
 const AdminKategoriLaporanModal = lazy(() =>
   import('../AdminKategoriLaporanModal').then(m => ({ default: m.AdminKategoriLaporanModal }))
+);
+const AdminArchiveModal = lazy(() =>
+  import('../AdminArchiveModal').then(m => ({ default: m.AdminArchiveModal }))
+);
+const AdminOrphanCleanupModal = lazy(() =>
+  import('../AdminOrphanCleanupModal').then(m => ({ default: m.AdminOrphanCleanupModal }))
 );
 
 const isBbmUsageItemCommon = (item: UsageReportItem) =>
@@ -115,6 +121,9 @@ export interface AdminDashboardCardsProps {
   onHandlePurgeOrphan: () => void;
   formatIDR: (num: any) => string;
   renderVehicleFuelAnalysisCard: (cardId: string, extraClassName?: string) => React.ReactNode;
+  archiveSummary?: ArchiveRollupSummary | null;
+  onArchiveCompleted?: (updatedSummary: ArchiveRollupSummary) => void;
+  onOrphanCleanupCompleted?: () => void;
 }
 
 export const AdminDashboardCards: React.FC<AdminDashboardCardsProps> = ({
@@ -157,7 +166,10 @@ export const AdminDashboardCards: React.FC<AdminDashboardCardsProps> = ({
   onSetPurgeMsg,
   onHandlePurgeOrphan,
   formatIDR,
-  renderVehicleFuelAnalysisCard
+  renderVehicleFuelAnalysisCard,
+  archiveSummary = null,
+  onArchiveCompleted,
+  onOrphanCleanupCompleted
 }) => {
   const {
     totalUsers,
@@ -176,6 +188,8 @@ export const AdminDashboardCards: React.FC<AdminDashboardCardsProps> = ({
 
   const [isCategoryTestOpen, setIsCategoryTestOpen] = useState(false);
   const [isKategoriLaporanOpen, setIsKategoriLaporanOpen] = useState(false);
+  const [isArchiveModalOpen, setIsArchiveModalOpen] = useState(false);
+  const [isOrphanCleanupModalOpen, setIsOrphanCleanupModalOpen] = useState(false);
   const [localSyncedBbmItems, setLocalSyncedBbmItems] = useState<UsageReportItem[] | null>(null);
 
   const effectiveBbmSheetId = spreadsheetId || SPREADSHEET_ID;
@@ -385,52 +399,6 @@ export const AdminDashboardCards: React.FC<AdminDashboardCardsProps> = ({
         </div>
       </div>
 
-      {/* Administrator Kartu Pintasan: Penerima Sharing Nota BRImo */}
-      {onOpenSharedReceipt && (
-        <div
-          id="admin-brimo-shared-receipt-card"
-          onClick={onOpenSharedReceipt}
-          className="p-5 rounded-2xl border border-blue-200 bg-gradient-to-br from-blue-50/90 via-white to-indigo-50/60 shadow-md hover:shadow-lg hover:border-blue-400 transition-all cursor-pointer group flex items-center justify-between gap-4 select-none"
-          role="button"
-          tabIndex={0}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter' || e.key === ' ') {
-              e.preventDefault();
-              onOpenSharedReceipt();
-            }
-          }}
-          title="Klik untuk membuka Form Penerima Sharing Nota BRImo"
-        >
-          <div className="flex items-center gap-3.5">
-            <div className="w-12 h-12 rounded-2xl bg-gradient-to-br from-blue-600 to-indigo-700 text-white flex items-center justify-center shrink-0 shadow-md shadow-blue-200 group-hover:scale-105 transition-transform">
-              <Share2 className="w-6 h-6 text-white" />
-            </div>
-            <div>
-              <div className="flex items-center gap-2 flex-wrap">
-                <h3 className="font-display font-bold text-slate-900 text-sm group-hover:text-blue-600 transition-colors">
-                  Penerima Sharing Nota BRImo
-                </h3>
-                <span className="text-[9px] font-bold bg-blue-100 text-blue-800 px-2 py-0.5 rounded-full border border-blue-200">
-                  BRImo Share Target
-                </span>
-              </div>
-              <p className="text-[11px] text-slate-500 font-medium mt-1">
-                Buka form penerima dan pencocokan bukti transfer / resi yang dibagikan dari aplikasi BRImo ke pengajuan atau adjustment.
-              </p>
-            </div>
-          </div>
-
-          <div className="flex items-center gap-2 shrink-0">
-            <span className="hidden sm:inline-block text-xs font-semibold text-blue-700 group-hover:text-blue-900 transition-colors">
-              Buka Form
-            </span>
-            <div className="w-8 h-8 rounded-xl bg-blue-50 text-blue-600 flex items-center justify-center shrink-0 group-hover:translate-x-0.5 transition-transform font-bold text-xs">
-              &rarr;
-            </div>
-          </div>
-        </div>
-      )}
-
       {/* Administrator Kartu Monitoring UID User Murni */}
       {(() => {
         // Compute exact deduplicated summary matching UserUidMonitoringModal (>= 1 UID rule, excluding USER-SUPERVISOR)
@@ -580,6 +548,67 @@ export const AdminDashboardCards: React.FC<AdminDashboardCardsProps> = ({
         />
       </Suspense>
 
+      {/* Administrator Kartu Pengarsipan Database (Finansial & Non-Finansial - Eksklusif Role Administrator) */}
+      <div
+        id="admin-database-archiving-card"
+        onClick={() => setIsArchiveModalOpen(true)}
+        className="p-5 rounded-2xl border border-emerald-200 bg-gradient-to-br from-emerald-50/85 via-white to-indigo-50/50 shadow-md hover:shadow-lg hover:border-emerald-400 transition-all cursor-pointer group flex items-center justify-between gap-4 select-none"
+        role="button"
+        tabIndex={0}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            setIsArchiveModalOpen(true);
+          }
+        }}
+        title="Buka Manajemen Pengarsipan Database (Finansial & Non-Finansial)"
+      >
+        <div className="flex items-center gap-3.5 min-w-0">
+          <div className="w-12 h-12 rounded-2xl bg-gradient-to-br from-emerald-600 to-teal-700 text-white flex items-center justify-center shrink-0 shadow-md shadow-emerald-200 group-hover:scale-105 transition-transform">
+            <Archive className="w-6 h-6" />
+          </div>
+          <div className="min-w-0">
+            <div className="flex items-center gap-2 flex-wrap">
+              <h3 className="font-display font-bold text-slate-900 text-sm group-hover:text-emerald-700 transition-colors">
+                Pengarsipan Database (Finansial &amp; Non-Finansial)
+              </h3>
+              <span className="text-[9px] font-bold bg-emerald-100 text-emerald-800 px-2 py-0.5 rounded-full border border-emerald-200">
+                Khusus Administrator
+              </span>
+              {archiveSummary && (archiveSummary.financialBatchCount + archiveSummary.nonFinancialBatchCount) > 0 && (
+                <span className="text-[9px] font-bold bg-indigo-100 text-indigo-800 px-2 py-0.5 rounded-full border border-indigo-200">
+                  {archiveSummary.financialBatchCount} Finansial · {archiveSummary.nonFinancialBatchCount} Non-Finansial
+                </span>
+              )}
+            </div>
+            <p className="text-[11px] text-slate-500 font-medium mt-0.5">
+              Arsipkan log Non-Finansial (&gt;60 hari) dan tutup buku Finansial (CLOSED/CANCELLED &gt;60 hari) dengan verifikasi Zero-Diff &amp; Opsi B Roll-up.
+            </p>
+          </div>
+        </div>
+        <div className="flex items-center gap-2 shrink-0">
+          <span className="hidden sm:inline-block text-xs font-semibold text-emerald-700 group-hover:text-emerald-900 transition-colors">
+            Kelola Arsip
+          </span>
+          <div className="w-8 h-8 rounded-xl bg-emerald-50 text-emerald-600 flex items-center justify-center shrink-0 group-hover:translate-x-0.5 transition-transform font-bold text-xs">
+            &rarr;
+          </div>
+        </div>
+      </div>
+
+      {isArchiveModalOpen && (
+        <Suspense fallback={null}>
+          <AdminArchiveModal
+            isOpen={isArchiveModalOpen}
+            onClose={() => setIsArchiveModalOpen(false)}
+            spreadsheetId={spreadsheetId}
+            initialSummary={archiveSummary}
+            formatIDR={formatIDR}
+            onArchiveCompleted={onArchiveCompleted}
+          />
+        </Suspense>
+      )}
+
       {/* Administrator Kartu Manual Activity Report (Input Kegiatan Susulan) */}
       {hasManualActivityHandler && (
         <div
@@ -689,94 +718,80 @@ export const AdminDashboardCards: React.FC<AdminDashboardCardsProps> = ({
         );
       })()}
 
-      {/* Card: Pembersihan Orphan Data (ItemReviewHistory) */}
-      {hasPurgeOrphanHandler && (
-        <div
-          className="p-4 sm:p-5 rounded-2xl border border-rose-100 bg-white shadow-sm flex flex-col gap-3 transition-all"
-          id="admin-orphan-cleanup-card"
-        >
-          <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
-            <div>
-              <h3 className="font-display font-bold text-slate-800 text-sm flex items-center gap-2">
-                <Trash2 className="w-4 h-4 text-rose-500 shrink-0" />
-                <span>Pembersihan Orphan Data (ItemReviewHistory)</span>
-              </h3>
-              <p className="text-[11px] text-slate-500 font-medium mt-0.5">
-                Hapus baris riwayat review yang tidak memiliki referensi Pengajuan/Laporan valid.
-              </p>
-            </div>
-
-            {!showPurgeConfirm && (
-              <button
-                type="button"
-                onClick={() => {
-                  onSetPurgeMsg(null);
-                  onSetShowPurgeConfirm(true);
-                }}
-                disabled={isPurging}
-                className="py-2 px-3.5 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200/80 rounded-xl font-bold text-xs flex items-center gap-1.5 transition-all cursor-pointer disabled:opacity-50 shrink-0 shadow-sm"
-                id="btn-admin-bersihkan-orphan-data"
-              >
-                <Trash2 className="w-4 h-4 text-rose-600" />
-                <span>Bersihkan Orphan Data</span>
-              </button>
-            )}
+      {/* Card: Pembersihan Orphan Data & Baris Kosong di Tengah Sheet */}
+      <div
+        className="p-4 sm:p-5 rounded-2xl border border-rose-100 bg-white shadow-sm flex flex-col gap-3 transition-all"
+        id="admin-orphan-cleanup-card"
+      >
+        <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
+          <div>
+            <h3 className="font-display font-bold text-slate-800 text-sm flex items-center gap-2 flex-wrap">
+              <Trash2 className="w-4 h-4 text-rose-500 shrink-0" />
+              <span>Pembersihan Orphan Data &amp; Baris Kosong</span>
+              <span className="text-[9px] font-bold bg-rose-50 text-rose-700 px-2 py-0.5 rounded-md border border-rose-200 uppercase tracking-wider">
+                Live Sheets · 2-Tahap
+              </span>
+            </h3>
+            <p className="text-[11px] text-slate-500 font-medium mt-0.5 leading-relaxed">
+              Pindai &amp; bersihkan orphan pada <span className="font-semibold text-slate-700">Laporan</span>,{' '}
+              <span className="font-semibold text-slate-700">ItemReviewHistory</span>, dan{' '}
+              <span className="font-semibold text-slate-700">KategoriLaporan</span>, sekaligus padatkan baris kosong di tengah 7 tab operasional.
+            </p>
           </div>
 
-          {/* Confirmation prompt */}
-          {showPurgeConfirm && (
-            <div className="p-3 bg-rose-50/90 border border-rose-200 rounded-xl flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2.5 animate-fade-in">
-              <div className="flex items-start gap-2">
-                <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
-                <span className="text-slate-700 font-medium text-xs">
-                  Konfirmasi: Yakin ingin membersihkan data <code className="font-mono text-rose-700 font-bold">ItemReviewHistory</code> orphan?
-                </span>
-              </div>
-              <div className="flex items-center gap-2 shrink-0">
-                <button
-                  type="button"
-                  onClick={() => onSetShowPurgeConfirm(false)}
-                  disabled={isPurging}
-                  className="px-3 py-1.5 bg-white hover:bg-slate-100 border border-slate-300 text-slate-700 rounded-lg text-xs font-semibold cursor-pointer"
-                >
-                  Batal
-                </button>
-                <button
-                  type="button"
-                  onClick={onHandlePurgeOrphan}
-                  disabled={isPurging}
-                  className="px-3 py-1.5 bg-rose-600 hover:bg-rose-700 text-white rounded-lg text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50 shadow-sm"
-                >
-                  {isPurging ? (
-                    <>
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      <span>Membersihkan...</span>
-                    </>
-                  ) : (
-                    <span>Lanjutkan</span>
-                  )}
-                </button>
-              </div>
-            </div>
-          )}
-
-          {/* Result / notification message */}
-          {purgeMsg && (
-            <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-xl text-emerald-800 text-xs flex items-center justify-between gap-2 animate-fade-in">
-              <div className="flex items-center gap-2">
-                <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
-                <span className="font-medium">{purgeMsg}</span>
-              </div>
-              <button
-                type="button"
-                onClick={() => onSetPurgeMsg(null)}
-                className="text-emerald-600 hover:text-emerald-800 text-xs font-bold px-1.5 py-0.5 rounded cursor-pointer"
-              >
-                &times;
-              </button>
-            </div>
-          )}
+          <button
+            type="button"
+            onClick={() => {
+              onSetPurgeMsg(null);
+              setIsOrphanCleanupModalOpen(true);
+            }}
+            className="py-2 px-3.5 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200/80 rounded-xl font-bold text-xs flex items-center gap-1.5 transition-all cursor-pointer shrink-0 shadow-sm"
+            id="btn-admin-bersihkan-orphan-data"
+          >
+            <Trash2 className="w-4 h-4 text-rose-600" />
+            <span>Pindai &amp; Bersihkan</span>
+          </button>
         </div>
+
+        {/* Result / notification message */}
+        {purgeMsg && (
+          <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-xl text-emerald-800 text-xs flex items-center justify-between gap-2 animate-fade-in">
+            <div className="flex items-center gap-2">
+              <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+              <span className="font-medium">{purgeMsg}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => onSetPurgeMsg(null)}
+              className="text-emerald-600 hover:text-emerald-800 text-xs font-bold px-1.5 py-0.5 rounded cursor-pointer"
+            >
+              &times;
+            </button>
+          </div>
+        )}
+      </div>
+
+      {isOrphanCleanupModalOpen && (
+        <Suspense fallback={null}>
+          <AdminOrphanCleanupModal
+            isOpen={isOrphanCleanupModalOpen}
+            onClose={() => setIsOrphanCleanupModalOpen(false)}
+            spreadsheetId={spreadsheetId}
+            formatIDR={formatIDR}
+            onCleanupCompleted={(res) => {
+              const dupPart =
+                res.totalExactDuplicatesRemoved > 0
+                  ? `, serta ${res.totalExactDuplicatesRemoved} baris duplikat identik`
+                  : '';
+              onSetPurgeMsg(
+                `Berhasil membersihkan ${res.totalOrphansRemoved} baris orphan, ${res.totalEmptyRowsRemoved} baris kosong${dupPart} pada ${res.modifiedTabCount} tab (${res.totalWriteRequestsUsed} write API).`
+              );
+              if (onOrphanCleanupCompleted) {
+                onOrphanCleanupCompleted();
+              }
+            }}
+          />
+        </Suspense>
       )}
 
       {/* Stats Grid */}

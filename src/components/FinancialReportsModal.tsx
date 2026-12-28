@@ -1,7 +1,8 @@
 import React, { useState, useMemo } from 'react';
 import { useBackHandler } from '../hooks/useBackHandler';
-import { BudgetRequest, UsageReportItem, UserProfile, Role, ItemStatus, RequestStatus } from '../types';
-import { FileText, Download, Filter, X, User, ArrowUpRight, Search, Clock, FileSpreadsheet } from 'lucide-react';
+import { BudgetRequest, UsageReportItem, UserProfile, Role, ItemStatus, RequestStatus, ArchiveRollupSummary, ArchivedBudgetRequestRecord } from '../types';
+import { searchArchivedFinancial } from '../lib/archiveClient';
+import { FileText, Download, Filter, X, User, ArrowUpRight, Search, Clock, FileSpreadsheet, Archive, Loader2 } from 'lucide-react';
 
 interface FinancialReportsModalProps {
   isOpen: boolean;
@@ -13,6 +14,8 @@ interface FinancialReportsModalProps {
   initialTab?: 'TRANSFER' | 'PENDING_TRANSFER' | 'SALDO';
   initialUserEmail?: string;
   excludeTalangan?: boolean;
+  spreadsheetId?: string | null;
+  archiveSummary?: ArchiveRollupSummary | null;
 }
 
 // Helper to convert image URL to Base64 Data URL for jsPDF
@@ -51,6 +54,8 @@ export const FinancialReportsModal: React.FC<FinancialReportsModalProps> = ({
   initialTab,
   initialUserEmail,
   excludeTalangan = false,
+  spreadsheetId,
+  archiveSummary,
 }) => {
   useBackHandler(isOpen, onClose, 'isFinancialReportsModalOpen');
 
@@ -62,6 +67,34 @@ export const FinancialReportsModal: React.FC<FinancialReportsModalProps> = ({
   const [transferEndDate, setTransferEndDate] = useState<string>('');
   const [transferDivisi, setTransferDivisi] = useState<string>('ALL');
   const [transferUserName, setTransferUserName] = useState<string>('');
+
+  // View-Only Archived Transfers toggle (TRANSFER tab only; SALDO tab remains untouched)
+  const [includeArchivedTransfers, setIncludeArchivedTransfers] = useState<boolean>(false);
+  const [archivedTransferRequests, setArchivedTransferRequests] = useState<ArchivedBudgetRequestRecord[]>([]);
+  const [isLoadingArchivedTransfers, setIsLoadingArchivedTransfers] = useState<boolean>(false);
+  const [archiveTransferError, setArchiveTransferError] = useState<string | null>(null);
+  const [hasLoadedArchivedTransfers, setHasLoadedArchivedTransfers] = useState<boolean>(false);
+
+  const handleToggleArchivedTransfers = async () => {
+    const next = !includeArchivedTransfers;
+    setIncludeArchivedTransfers(next);
+    if (next && !hasLoadedArchivedTransfers && !isLoadingArchivedTransfers) {
+      setIsLoadingArchivedTransfers(true);
+      setArchiveTransferError(null);
+      try {
+        const res = await searchArchivedFinancial({
+          spreadsheetId: spreadsheetId || undefined,
+          limit: 2500
+        });
+        setArchivedTransferRequests(res.data || []);
+        setHasLoadedArchivedTransfers(true);
+      } catch (err: any) {
+        setArchiveTransferError(err?.message || 'Gagal memuat data transfer arsip.');
+      } finally {
+        setIsLoadingArchivedTransfers(false);
+      }
+    }
+  };
 
   // Filters for Pending Transfer Report
   const [pendingStartDate, setPendingStartDate] = useState<string>('');
@@ -210,7 +243,29 @@ export const FinancialReportsModal: React.FC<FinancialReportsModalProps> = ({
 
   // 1. FILTERED TRANSFER DATA
   const filteredTransfers = useMemo(() => {
-    return requests.filter(r => {
+    const sourceList: BudgetRequest[] = (() => {
+      if (!includeArchivedTransfers || archivedTransferRequests.length === 0) {
+        return requests;
+      }
+      const seenIds = new Set<string>();
+      const merged: BudgetRequest[] = [];
+      for (const r of requests) {
+        const idUpper = (r.id || '').trim().toUpperCase();
+        // Exclude synthetic Carry-Forward rows when full archived transfer history is merged to avoid double counting
+        if (idUpper.startsWith('ADJ-CF-')) continue;
+        if (idUpper) seenIds.add(idUpper);
+        merged.push(r);
+      }
+      for (const arch of archivedTransferRequests) {
+        const idUpper = (arch.id || '').trim().toUpperCase();
+        if (!idUpper || seenIds.has(idUpper) || idUpper.startsWith('ADJ-CF-')) continue;
+        seenIds.add(idUpper);
+        merged.push(arch);
+      }
+      return merged;
+    })();
+
+    return sourceList.filter(r => {
       if (r.status === RequestStatus.CANCELLED) return false;
       if (isBbmRequestAdmin(r) && !r.id.startsWith('TFDS')) return false;
       if (excludeTalangan && isTalanganRequestAdmin(r)) return false;
@@ -254,7 +309,7 @@ export const FinancialReportsModal: React.FC<FinancialReportsModalProps> = ({
       const timeB = b.adminActionTime || b.createdAt || b.timestamp || b.id;
       return timeB.localeCompare(timeA);
     });
-  }, [requests, uniqueProfiles, transferUserName, transferDivisi, transferStartDate, transferEndDate, excludeTalangan]);
+  }, [requests, archivedTransferRequests, includeArchivedTransfers, uniqueProfiles, transferUserName, transferDivisi, transferStartDate, transferEndDate, excludeTalangan]);
 
   const totalTransferAmount = useMemo(() => {
     return filteredTransfers.reduce((sum, r) => sum + (r.adminActionAmount || 0), 0);
@@ -1234,25 +1289,56 @@ export const FinancialReportsModal: React.FC<FinancialReportsModalProps> = ({
             <div className="space-y-4 animate-fadeIn">
               {/* Filter Card */}
               <div className="bg-slate-50 border border-slate-200 rounded-2xl p-3.5 sm:p-4 space-y-3">
-                <div className="flex items-center justify-between">
+                <div className="flex items-center justify-between flex-wrap gap-2">
                   <div className="flex items-center gap-2 text-slate-700">
                     <Filter className="w-4 h-4 text-indigo-600" />
                     <h3 className="text-xs font-bold uppercase tracking-wider">Filter Laporan Transfer</h3>
                   </div>
-                  {(transferStartDate || transferEndDate || transferDivisi !== 'ALL' || transferUserName) && (
+                  <div className="flex items-center gap-2 flex-wrap">
                     <button
-                      onClick={() => {
-                        setTransferStartDate('');
-                        setTransferEndDate('');
-                        setTransferDivisi('ALL');
-                        setTransferUserName('');
-                      }}
-                      className="text-[10px] font-bold text-rose-600 hover:underline cursor-pointer"
+                      type="button"
+                      onClick={handleToggleArchivedTransfers}
+                      disabled={isLoadingArchivedTransfers}
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[10px] font-bold border transition-all cursor-pointer disabled:opacity-60 ${
+                        includeArchivedTransfers
+                          ? 'bg-amber-600 text-white border-amber-600 shadow-2xs'
+                          : 'bg-white text-amber-800 border-amber-300 hover:bg-amber-50'
+                      }`}
                     >
-                      Reset Filter
+                      {isLoadingArchivedTransfers ? (
+                        <Loader2 className="w-3 h-3 animate-spin" />
+                      ) : (
+                        <Archive className="w-3 h-3" />
+                      )}
+                      <span>
+                        {includeArchivedTransfers ? 'Menampilkan Data Arsip (View Only)' : 'Sertakan Data Arsip (View Only)'}
+                      </span>
+                      {(archiveSummary?.totalArchivedFinancialUids || 0) > 0 && (
+                        <span className={`px-1 rounded text-[9px] font-mono ${
+                          includeArchivedTransfers ? 'bg-amber-700 text-amber-100' : 'bg-amber-100 text-amber-800'
+                        }`}>
+                          {archiveSummary?.totalArchivedFinancialUids} UID
+                        </span>
+                      )}
                     </button>
-                  )}
+                    {(transferStartDate || transferEndDate || transferDivisi !== 'ALL' || transferUserName) && (
+                      <button
+                        onClick={() => {
+                          setTransferStartDate('');
+                          setTransferEndDate('');
+                          setTransferDivisi('ALL');
+                          setTransferUserName('');
+                        }}
+                        className="text-[10px] font-bold text-rose-600 hover:underline cursor-pointer"
+                      >
+                        Reset Filter
+                      </button>
+                    )}
+                  </div>
                 </div>
+                {archiveTransferError && (
+                  <p className="text-[11px] font-semibold text-rose-600">{archiveTransferError}</p>
+                )}
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
                   <div>
@@ -1357,7 +1443,16 @@ export const FinancialReportsModal: React.FC<FinancialReportsModalProps> = ({
                           return (
                             <tr key={r.id} className="hover:bg-slate-50/80 transition-colors">
                               <td className="py-2.5 px-3 text-center font-mono text-slate-400">{idx + 1}</td>
-                              <td className="py-2.5 px-3 font-mono font-bold text-indigo-600">{r.id}</td>
+                              <td className="py-2.5 px-3 font-mono font-bold text-indigo-600">
+                                <div className="flex items-center gap-1.5 flex-wrap">
+                                  <span>{r.id}</span>
+                                  {(r as any).isArchived && (
+                                    <span className="px-1.5 py-0.5 text-[8px] font-sans font-extrabold rounded bg-amber-100 text-amber-800 border border-amber-300 uppercase">
+                                      ARSIP
+                                    </span>
+                                  )}
+                                </div>
+                              </td>
                               <td className="py-2.5 px-3 text-slate-600 whitespace-nowrap">{tgl}</td>
                               <td className="py-2.5 px-3">
                                 <div className="font-bold text-slate-800">{userProf?.nama || userProf?.userId || r.userEmail}</div>

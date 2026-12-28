@@ -38,7 +38,7 @@ import { OfflineUsageItem } from '../lib/offlineReportStorage';
 import {
   Plus, Calendar, Coins, FileText, UploadCloud, AlertCircle, CheckCircle2,
   XCircle, ExternalLink, Send, Trash2, Edit2, Edit3, Info, Loader2, Camera, X, Eye, Video,
-  MessageSquare, MapPin, Compass, ClipboardList, AlertTriangle, Clock, Fuel, Check, ShieldCheck, History, Paperclip, RefreshCw, Tags
+  MessageSquare, MapPin, Compass, ClipboardList, AlertTriangle, Clock, Fuel, Check, ShieldCheck, History, Paperclip, RefreshCw, Tags, Archive
 } from 'lucide-react';
 
 const FINANCE_LAYER1_RULES = compileCategoryRules();
@@ -218,6 +218,9 @@ interface UsageReportFormProps {
     nonBbmDetail?: string,
     noTransaksiBBM?: string
   ) => void;
+  readOnlyArchive?: boolean;
+  archiveFileName?: string;
+  archiveCutoffDate?: string;
 }
 
 export const UsageReportForm: React.FC<UsageReportFormProps> = ({
@@ -245,7 +248,10 @@ export const UsageReportForm: React.FC<UsageReportFormProps> = ({
   onSyncOffline,
   isSyncingOffline = false,
   onPostSaveBbmVerified,
-  onPostSaveNonBbmVerified
+  onPostSaveNonBbmVerified,
+  readOnlyArchive = false,
+  archiveFileName,
+  archiveCutoffDate
 }) => {
   const isUserRole = role === Role.USER;
   const normalizedUserSubDivisi = (userProfile?.subDivisi || '').trim().toUpperCase();
@@ -289,7 +295,7 @@ export const UsageReportForm: React.FC<UsageReportFormProps> = ({
     } as any));
 
   const [closedDetailItems, setClosedDetailItems] = useState<UsageReportItem[] | null>(() => {
-    if (request.status === RequestStatus.CLOSED) {
+    if (!readOnlyArchive && request.status === RequestStatus.CLOSED) {
       const cached = getCachedClosedUsageItems(request.id);
       if (cached && cached.length > 0) return cached;
     }
@@ -298,7 +304,7 @@ export const UsageReportForm: React.FC<UsageReportFormProps> = ({
   const [isLoadingClosedItems, setIsLoadingClosedItems] = useState(false);
 
   useEffect(() => {
-    if (request.status === RequestStatus.CLOSED) {
+    if (!readOnlyArchive && request.status === RequestStatus.CLOSED) {
       const cached = getCachedClosedUsageItems(request.id);
       if (cached && cached.length > 0) {
         setClosedDetailItems(cached);
@@ -324,13 +330,13 @@ export const UsageReportForm: React.FC<UsageReportFormProps> = ({
         isMounted = false;
       };
     }
-  }, [request.id, request.status, googleToken]);
+  }, [request.id, request.status, googleToken, readOnlyArchive]);
 
-  const baseItems = (request.status === RequestStatus.CLOSED && closedDetailItems && closedDetailItems.length > 0)
+  const baseItems = (!readOnlyArchive && request.status === RequestStatus.CLOSED && closedDetailItems && closedDetailItems.length > 0)
     ? closedDetailItems
     : items.filter(item => item.requestId === request.id);
 
-  const currentItems = [...baseItems, ...offlineMapped];
+  const currentItems = readOnlyArchive ? baseItems : [...baseItems, ...offlineMapped];
 
   // Check if the user associated with this UID request has BBM Duren Sawit access and Mobile mandatory setting
   const requesterProfile = profiles.find(p => p.email.toLowerCase() === request.userEmail.toLowerCase());
@@ -354,7 +360,7 @@ export const UsageReportForm: React.FC<UsageReportFormProps> = ({
   const [financeKategoriNotice, setFinanceKategoriNotice] = useState<string | null>(null);
 
   useEffect(() => {
-    if (role !== Role.FINANCE) return;
+    if (role !== Role.FINANCE || readOnlyArchive) return;
     let active = true;
     setIsLoadingFinanceKategori(true);
     fetchKategoriLaporanRows(SPREADSHEET_ID)
@@ -370,7 +376,7 @@ export const UsageReportForm: React.FC<UsageReportFormProps> = ({
     return () => {
       active = false;
     };
-  }, [role, request.id]);
+  }, [role, request.id, readOnlyArchive]);
 
   const financeKategoriRowsByItemId = useMemo(() => {
     const map = new Map<string, KategoriLaporanRow[]>();
@@ -558,9 +564,11 @@ export const UsageReportForm: React.FC<UsageReportFormProps> = ({
   );
 
   const isTalangan = request.id.startsWith('OPT-') || request.id.startsWith('BBMDS') || request.id.startsWith('BBM_DurenSawit') || request.tipePengajuan === 'DANA_TALANGAN' || request.keterangan.startsWith('[DANA TALANGAN]');
-  const canUserAddItems = isTalangan
-    ? [RequestStatus.PENDING_APPROVAL, RequestStatus.PENDING_TALANGAN_TRANSFER, RequestStatus.TRANSFERRED, RequestStatus.TRANSFER_BERTAHAP, RequestStatus.REPORTING, RequestStatus.REVIEW_MANAGER, RequestStatus.REVIEW_ADMIN].includes(request.status)
-    : [RequestStatus.TRANSFERRED, RequestStatus.TRANSFER_BERTAHAP, RequestStatus.REPORTING, RequestStatus.REVIEW_MANAGER, RequestStatus.REVIEW_ADMIN].includes(request.status);
+  const canUserAddItems = readOnlyArchive
+    ? false
+    : (isTalangan
+      ? [RequestStatus.PENDING_APPROVAL, RequestStatus.PENDING_TALANGAN_TRANSFER, RequestStatus.TRANSFERRED, RequestStatus.TRANSFER_BERTAHAP, RequestStatus.REPORTING, RequestStatus.REVIEW_MANAGER, RequestStatus.REVIEW_ADMIN].includes(request.status)
+      : [RequestStatus.TRANSFERRED, RequestStatus.TRANSFER_BERTAHAP, RequestStatus.REPORTING, RequestStatus.REVIEW_MANAGER, RequestStatus.REVIEW_ADMIN].includes(request.status));
 
   // Modal & Preview States
   const [isFormOpen, setIsFormOpen] = useState(() => isSubmitter && canUserAddItems && currentItems.length === 0);
@@ -1070,6 +1078,28 @@ export const UsageReportForm: React.FC<UsageReportFormProps> = ({
           Kembali
         </button>
       </div>
+
+      {/* Read-Only Archive Banner */}
+      {readOnlyArchive && (
+        <div className="bg-amber-50 border border-amber-200 rounded-2xl p-3.5 flex items-start gap-2.5 text-amber-900 shadow-2xs">
+          <Archive className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+          <div className="space-y-0.5 min-w-0">
+            <p className="text-xs font-extrabold tracking-wide uppercase text-amber-900">
+              Mode Lihat Arsip (View Only)
+            </p>
+            <p className="text-[11px] text-amber-800 leading-relaxed">
+              Data UID ini diambil dari Spreadsheet Arsip dan bersifat hanya-baca. Foto nota, bukti transfer, serta riwayat review tetap dapat dilihat.
+            </p>
+            {(archiveFileName || archiveCutoffDate) && (
+              <p className="text-[10px] font-mono text-amber-700 truncate pt-0.5">
+                {archiveFileName ? `Sumber: ${archiveFileName}` : ''}
+                {archiveFileName && archiveCutoffDate ? ' • ' : ''}
+                {archiveCutoffDate ? `Cutoff: ${archiveCutoffDate}` : ''}
+              </p>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Site ID / Lokasi Details block */}
       {parsedIds.length > 0 && (
@@ -1684,23 +1714,25 @@ export const UsageReportForm: React.FC<UsageReportFormProps> = ({
                                 Belum dicatat di sheet KategoriLaporan
                               </span>
                             )}
-                            <button
-                              type="button"
-                              onClick={() => openFinanceKategoriEditor(item, recordedKategoriRows)}
-                              className="px-2.5 py-1 rounded-lg bg-teal-50 hover:bg-teal-100 border border-teal-200 text-teal-800 font-bold text-[10px] inline-flex items-center gap-1 cursor-pointer transition-colors"
-                              title={
-                                recordedKategoriRows.length > 0
-                                  ? 'Sesuaikan atau pecah kategori di sheet KategoriLaporan'
-                                  : 'Catat dan sesuaikan kategori item ini ke sheet KategoriLaporan'
-                              }
-                            >
-                              <Edit3 className="w-3 h-3 shrink-0" />
-                              <span>
-                                {recordedKategoriRows.length > 0
-                                  ? 'Sesuaikan Kategori'
-                                  : 'Catat Kategori'}
-                              </span>
-                            </button>
+                            {!readOnlyArchive && (
+                              <button
+                                type="button"
+                                onClick={() => openFinanceKategoriEditor(item, recordedKategoriRows)}
+                                className="px-2.5 py-1 rounded-lg bg-teal-50 hover:bg-teal-100 border border-teal-200 text-teal-800 font-bold text-[10px] inline-flex items-center gap-1 cursor-pointer transition-colors"
+                                title={
+                                  recordedKategoriRows.length > 0
+                                    ? 'Sesuaikan atau pecah kategori di sheet KategoriLaporan'
+                                    : 'Catat dan sesuaikan kategori item ini ke sheet KategoriLaporan'
+                                }
+                              >
+                                <Edit3 className="w-3 h-3 shrink-0" />
+                                <span>
+                                  {recordedKategoriRows.length > 0
+                                    ? 'Sesuaikan Kategori'
+                                    : 'Catat Kategori'}
+                                </span>
+                              </button>
+                            )}
                           </div>
                         </div>
 
@@ -1731,7 +1763,7 @@ export const UsageReportForm: React.FC<UsageReportFormProps> = ({
                   })()}
 
                   {/* Decision Buttons for Manager and Finance (When NOT CLOSED and NOT self-proposal for Manager/Finance) */}
-                  {((role === Role.MANAGER && !isRequesterManagerOrFinance) || (role === Role.FINANCE && requesterProfile?.role !== Role.FINANCE)) && request.status !== RequestStatus.CLOSED && request.status !== RequestStatus.PENDING_TALANGAN_TRANSFER && (
+                  {!readOnlyArchive && ((role === Role.MANAGER && !isRequesterManagerOrFinance) || (role === Role.FINANCE && requesterProfile?.role !== Role.FINANCE)) && request.status !== RequestStatus.CLOSED && request.status !== RequestStatus.PENDING_TALANGAN_TRANSFER && (
                     <div className="bg-slate-50 p-3 rounded-2xl border border-slate-100 space-y-2 mt-2">
                       <span className="block text-[10px] font-bold text-slate-400 uppercase">
                         Review Keputusan ({role === Role.MANAGER ? (isRequesterManagerOrFinance ? 'Direktur' : 'Manager') : 'Finance'})
@@ -1882,7 +1914,7 @@ export const UsageReportForm: React.FC<UsageReportFormProps> = ({
                         RequestStatus.REVIEW_ADMIN
                       ].includes(request.status);
 
-                      if (!isSubmitter || isLocked || !isStatusAllowed) return null;
+                      if (readOnlyArchive || !isSubmitter || isLocked || !isStatusAllowed) return null;
 
                       return (
                         <div className="flex items-center gap-1.5">
@@ -1939,7 +1971,7 @@ export const UsageReportForm: React.FC<UsageReportFormProps> = ({
       </div>
 
       {/* Trigger Button to Open Input Form Modal (Only for Submitter of the Request) */}
-      {isSubmitter && (
+      {!readOnlyArchive && isSubmitter && (
         canUserAddItems ? (
           !hasRejectedItems ? (
             <button
@@ -1989,7 +2021,7 @@ export const UsageReportForm: React.FC<UsageReportFormProps> = ({
 
 
       {/* Form Closing Card & Submit Review Button for Manager/Finance */}
-      {((role === Role.MANAGER && !isRequesterManagerOrFinance) || (role === Role.FINANCE && requesterProfile?.role !== Role.FINANCE)) && request.status !== RequestStatus.PENDING_TALANGAN_TRANSFER && request.status !== RequestStatus.CLOSED && onSubmitReview && currentItems.length > 0 && (
+      {!readOnlyArchive && ((role === Role.MANAGER && !isRequesterManagerOrFinance) || (role === Role.FINANCE && requesterProfile?.role !== Role.FINANCE)) && request.status !== RequestStatus.PENDING_TALANGAN_TRANSFER && request.status !== RequestStatus.CLOSED && onSubmitReview && currentItems.length > 0 && (
         <div className="space-y-3 pt-2 relative overflow-hidden rounded-2xl">
           <FormProgressOverlay
             isOpen={isSubmittingReview}

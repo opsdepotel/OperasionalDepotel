@@ -246,4 +246,244 @@ export function formatTimestamp(tsInput?: string | Date | null): string {
   return str;
 }
 
+export type ArchiveCategoryType = 'NON_FINANCIAL' | 'FINANCIAL';
+
+export interface ArchiveBatchMeta {
+  archiveId: string;
+  type: ArchiveCategoryType;
+  cutoffDate: string; // YYYY-MM-DD
+  minAgeDays: number;
+  executedAt: string; // YYYY-MM-DD HH:mm:ss
+  executedBy: string;
+  archiveSpreadsheetId: string;
+  archiveFileName: string;
+  archiveWebUrl: string;
+  rowCounts: {
+    pengajuan?: number;
+    laporan?: number;
+    itemReviewHistory?: number;
+    kategoriLaporan?: number;
+    activity?: number;
+    resetDeviceLog?: number;
+    devicePermissionsLog?: number;
+  };
+  archivedTotalPengajuan: number;
+  archivedTotalTransferred: number;
+  archivedTotalClosed: number;
+  carryForwardCount: number;
+  carryForwardTotal: number;
+  archivedClosedCount: number;
+  archivedCancelledCount: number;
+  zeroDiffVerified: boolean;
+  status: 'COMPLETED' | 'FAILED';
+  notes?: string;
+}
+
+export interface ArchiveRollupSummary {
+  spreadsheetId: string;
+  financialBatchCount: number;
+  nonFinancialBatchCount: number;
+  archivedTotalPengajuan: number;
+  archivedTotalTransferred: number;
+  archivedTotalClosed: number;
+  totalCarryForwardAmount: number;
+  archivedClosedCount: number;
+  archivedCancelledCount: number;
+  archivedActivityCount: number;
+  lastFinancialArchiveAt?: string;
+  lastNonFinancialArchiveAt?: string;
+  batches: ArchiveBatchMeta[];
+}
+
+export interface ArchiveCarryForwardPreviewItem {
+  userEmail: string;
+  archivedTransferred: number;
+  archivedApprovedUsage: number;
+  deltaBalance: number;
+}
+
+export interface ArchivePreviewResult {
+  type: ArchiveCategoryType;
+  spreadsheetId: string;
+  minAgeDays: number;
+  cutoffDate: string;
+  targetFileName: string;
+  existingArchiveSpreadsheetId?: string;
+  totalRowsToArchive: number;
+  rowCounts: {
+    pengajuan?: number;
+    laporan?: number;
+    itemReviewHistory?: number;
+    kategoriLaporan?: number;
+    activity?: number;
+    resetDeviceLog?: number;
+    devicePermissionsLog?: number;
+  };
+  remainingRowCounts: {
+    pengajuan?: number;
+    laporan?: number;
+    itemReviewHistory?: number;
+    kategoriLaporan?: number;
+    activity?: number;
+    resetDeviceLog?: number;
+    devicePermissionsLog?: number;
+  };
+  // Financial-specific preview fields
+  archivedClosedCount?: number;
+  archivedCancelledCount?: number;
+  skippedAnomalousCount?: number;
+  archivedTotalPengajuan?: number;
+  archivedTotalTransferred?: number;
+  archivedTotalClosed?: number;
+  carryForwardItems?: ArchiveCarryForwardPreviewItem[];
+  carryForwardTotal?: number;
+  zeroDiffVerified?: boolean;
+  maxUserBalanceDiff?: number;
+  globalSelisihBefore?: number;
+  globalSelisihAfter?: number;
+  sampleUids?: string[];
+  warnings?: string[];
+}
+
+export interface ArchiveExecuteResult {
+  success: boolean;
+  batch: ArchiveBatchMeta;
+  summary: ArchiveRollupSummary;
+  warnings?: string[];
+}
+
+export interface ArchivedBudgetRequestRecord extends BudgetRequest {
+  isArchived: true;
+  archiveId: string;
+  archiveSpreadsheetId: string;
+  archiveFileName: string;
+  archiveCutoffDate: string;
+}
+
+export interface ArchivedActivityRecord extends UserActivity {
+  isArchived: true;
+  archiveId: string;
+  archiveSpreadsheetId: string;
+  archiveFileName: string;
+}
+
+// ==========================================
+// ORPHAN DATA CLEANUP & EMPTY ROW COMPACTION TYPES
+// ==========================================
+
+export type OrphanCleanupTabKey =
+  | 'pengajuan'
+  | 'laporan'
+  | 'itemReviewHistory'
+  | 'kategoriLaporan'
+  | 'activity'
+  | 'resetDeviceLog'
+  | 'devicePermissionsLog';
+
+export interface OrphanCleanupOptions {
+  cleanLaporanOrphansSafe: boolean;
+  includeBalanceImpactingLaporanOrphans: boolean;
+  cleanItemReviewHistoryOrphans: boolean;
+  cleanKategoriLaporanOrphans: boolean;
+  compactEmptyRows: boolean;
+  cleanExactDuplicates: boolean;
+}
+
+export interface OrphanLaporanSample {
+  rowNumber: number;
+  itemId: string;
+  requestId: string;
+  tanggal: string;
+  nominal: number;
+  keterangan: string;
+  statusManager: string;
+  statusAdmin: string;
+  impactsBalance: boolean;
+}
+
+export interface OrphanSampleRow {
+  rowNumber: number;
+  primaryId: string;
+  refId: string;
+  summary: string;
+  tabTitle?: string;
+}
+
+export interface OrphanTabCleanupSummary {
+  key: OrphanCleanupTabKey;
+  tabTitle: string;
+  exists: boolean;
+  totalRowsBefore: number;
+  validDataRowsBefore: number;
+  emptyMiddleRows: number;
+  exactDuplicateRows: number;
+  orphanSafeRows: number;
+  orphanBalanceImpactingRows: number;
+  orphanBalanceImpactingNominal: number;
+  partialWarningRows: number;
+  rowsToRemoveWithCurrentOptions: number;
+  rowsRemainingAfter: number;
+  estimatedWriteRequests: number;
+  willModify: boolean;
+}
+
+export interface OrphanCleanupPreviewResult {
+  spreadsheetId: string;
+  scannedAt: string;
+  pengajuanValidUidCount: number;
+  laporanValidItemCount: number;
+  options: OrphanCleanupOptions;
+  tabs: OrphanTabCleanupSummary[];
+  totals: {
+    emptyMiddleRows: number;
+    exactDuplicateRows: number;
+    laporanOrphanSafe: number;
+    laporanOrphanBalanceImpacting: number;
+    laporanOrphanBalanceImpactingNominal: number;
+    itemReviewHistoryOrphans: number;
+    kategoriLaporanOrphans: number;
+    partialWarningRows: number;
+    totalRowsToRemove: number;
+    tabsToModify: number;
+    estimatedWriteRequests: number;
+  };
+  samples: {
+    laporanSafe: OrphanLaporanSample[];
+    laporanBalanceImpacting: OrphanLaporanSample[];
+    itemReviewHistory: OrphanSampleRow[];
+    kategoriLaporan: OrphanSampleRow[];
+    exactDuplicates: OrphanSampleRow[];
+  };
+  warnings: string[];
+}
+
+export interface OrphanCleanupExecuteTabResult {
+  key: OrphanCleanupTabKey;
+  tabTitle: string;
+  modified: boolean;
+  removedOrphans: number;
+  removedEmptyRows: number;
+  removedExactDuplicates: number;
+  remainingDataRows: number;
+  writeRequestsUsed: number;
+  strategy: 'NONE' | 'DELETE_DIMENSION' | 'CHUNKED_REWRITE';
+}
+
+export interface OrphanCleanupExecuteResult {
+  success: boolean;
+  spreadsheetId: string;
+  executedAt: string;
+  executedBy: string;
+  options: OrphanCleanupOptions;
+  totalOrphansRemoved: number;
+  totalEmptyRowsRemoved: number;
+  totalExactDuplicatesRemoved: number;
+  totalRowsRemoved: number;
+  totalWriteRequestsUsed: number;
+  modifiedTabCount: number;
+  tabs: OrphanCleanupExecuteTabResult[];
+  warnings: string[];
+}
+
+
 

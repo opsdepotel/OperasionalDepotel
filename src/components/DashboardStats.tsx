@@ -4,7 +4,7 @@
  */
 
 import React, { useState, useEffect, useRef, useMemo, lazy, Suspense } from 'react';
-import { Role, BudgetRequest, UsageReportItem, RequestStatus, ItemStatus, UserProfile, UserActivity, ItemReviewHistory, SiteInfo } from '../types';
+import { ArchiveRollupSummary, Role, BudgetRequest, UsageReportItem, RequestStatus, ItemStatus, UserProfile, UserActivity, ItemReviewHistory, SiteInfo } from '../types';
 import { getTransferBertahap, getFinanceApprovedAmount, isPendingTransferRequest, isFinanceApprovedOpRequest, isOpBiasaRequest } from '../App';
 import { parseNumericValue, formatDivisiSubDivisi } from '../lib/googleApi';
 import { detectFakeGps } from '../lib/fakeGpsDetector';
@@ -151,6 +151,9 @@ interface DashboardStatsProps {
   spreadsheetId?: string | null;
   driveFolderId?: string | null;
   onConfigUpdated?: (newSheetId: string, newFolderId: string) => void;
+  archiveSummary?: ArchiveRollupSummary | null;
+  onArchiveCompleted?: (updatedSummary: ArchiveRollupSummary) => void;
+  onOrphanCleanupCompleted?: () => void;
 }
 
 const DEFAULT_SITES_LIST: SiteInfo[] = [
@@ -199,7 +202,10 @@ export const DashboardStats: React.FC<DashboardStatsProps> = ({
   token,
   spreadsheetId,
   driveFolderId,
-  onConfigUpdated
+  onConfigUpdated,
+  archiveSummary = null,
+  onArchiveCompleted,
+  onOrphanCleanupCompleted
 }) => {
   const [internalTab, setInternalTab] = useState<'APPROVAL' | 'SUBMISSION'>('APPROVAL');
   const currentTab = activeTab !== undefined ? activeTab : internalTab;
@@ -2357,6 +2363,7 @@ export const DashboardStats: React.FC<DashboardStatsProps> = ({
             formatIDR={formatIDR}
             renderVehicleFuelAnalysisCard={renderVehicleFuelAnalysisCard}
             renderUserDashboardView={renderUserDashboardView}
+            archiveSummary={archiveSummary}
           />
         </Suspense>
 
@@ -2442,6 +2449,9 @@ export const DashboardStats: React.FC<DashboardStatsProps> = ({
             onHandlePurgeOrphan={handlePurgeOrphan}
             formatIDR={formatIDR}
             renderVehicleFuelAnalysisCard={renderVehicleFuelAnalysisCard}
+            archiveSummary={archiveSummary}
+            onArchiveCompleted={onArchiveCompleted}
+            onOrphanCleanupCompleted={onOrphanCleanupCompleted}
           />
         </Suspense>
 
@@ -3097,6 +3107,7 @@ User Agent: ${navigator.userAgent}`;
             onOpenResponseTimeModal={() => setIsResponseTimeModalOpen(true)}
             formatIDR={formatIDR}
             renderVehicleFuelAnalysisCard={renderVehicleFuelAnalysisCard}
+            archiveSummary={archiveSummary}
           />
         </Suspense>
 

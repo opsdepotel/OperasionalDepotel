@@ -5,7 +5,8 @@
 
 import React, { useState, useEffect, useRef } from 'react';
 import { useBackHandler } from '../hooks/useBackHandler';
-import { UserProfile, SiteInfo, UserActivity, Role } from '../types';
+import { UserProfile, SiteInfo, UserActivity, Role, ArchiveRollupSummary, ArchivedActivityRecord } from '../types';
+import { fetchArchivedActivities } from '../lib/archiveClient';
 import { safeSetJson } from '../lib/storage';
 import {
   saveOfflineActivityLog,
@@ -14,7 +15,7 @@ import {
   dataURLtoFile,
   OfflineActivityItem
 } from '../lib/offlineReportStorage';
-import { Calendar, MapPin, Camera, ChevronLeft, Plus, Image as ImageIcon, Loader2, RefreshCw, Compass, ExternalLink, AlertTriangle, AlertCircle, AlertOctagon, User, Filter, Building2, Search, X, Sparkles, ShieldCheck, ShieldAlert, Monitor, ZoomIn, ZoomOut, RotateCcw, UploadCloud, Smartphone, Wifi, WifiOff, CloudOff, Send, Trash2, CheckCircle2, HardDrive, Car, Bike, Zap } from 'lucide-react';
+import { Calendar, MapPin, Camera, ChevronLeft, Plus, Image as ImageIcon, Loader2, RefreshCw, Compass, ExternalLink, AlertTriangle, AlertCircle, AlertOctagon, User, Filter, Building2, Search, X, Sparkles, ShieldCheck, ShieldAlert, Monitor, ZoomIn, ZoomOut, RotateCcw, UploadCloud, Smartphone, Wifi, WifiOff, CloudOff, Send, Trash2, CheckCircle2, HardDrive, Car, Bike, Zap, Archive } from 'lucide-react';
 
 
 import { detectFakeGps, recordGpsFixSample, PreviousActivityReference } from '../lib/fakeGpsDetector';
@@ -87,6 +88,8 @@ interface ActivityLogViewProps {
   onUpdateActivity?: (act: UserActivity) => Promise<void> | void;
   onSaveManualActivity?: (data: ManualActivitySubmitData, photoFile: File) => Promise<void>;
   onBack: () => void;
+  spreadsheetId?: string | null;
+  archiveSummary?: ArchiveRollupSummary | null;
 }
 
 export const ActivityLogView: React.FC<ActivityLogViewProps> = ({
@@ -99,10 +102,48 @@ export const ActivityLogView: React.FC<ActivityLogViewProps> = ({
   onSaveActivity,
   onUpdateActivity,
   onSaveManualActivity,
-  onBack
+  onBack,
+  spreadsheetId,
+  archiveSummary
 }) => {
   const currentRole = role || userProfile?.role || Role.USER;
   const isUserRole = currentRole === Role.USER;
+
+  // View-Only Non-Financial Archive (>60 Hari) state
+  const [activityDataSource, setActivityDataSource] = useState<'ACTIVE' | 'ARCHIVE'>('ACTIVE');
+  const [archivedActivities, setArchivedActivities] = useState<ArchivedActivityRecord[]>([]);
+  const [isLoadingArchivedActivities, setIsLoadingArchivedActivities] = useState(false);
+  const [archiveActivityError, setArchiveActivityError] = useState<string | null>(null);
+  const [hasLoadedArchivedActivities, setHasLoadedArchivedActivities] = useState(false);
+
+  const loadArchivedActivities = async (force = false) => {
+    if (isLoadingArchivedActivities) return;
+    if (!force && hasLoadedArchivedActivities) return;
+    setIsLoadingArchivedActivities(true);
+    setArchiveActivityError(null);
+    try {
+      const res = await fetchArchivedActivities({
+        spreadsheetId: spreadsheetId || undefined,
+        limit: 1500
+      });
+      setArchivedActivities(res.data || []);
+      setHasLoadedArchivedActivities(true);
+    } catch (err: any) {
+      setArchiveActivityError(err?.message || 'Gagal memuat data arsip kegiatan harian.');
+    } finally {
+      setIsLoadingArchivedActivities(false);
+    }
+  };
+
+  const handleSwitchActivitySource = (source: 'ACTIVE' | 'ARCHIVE') => {
+    setActivityDataSource(source);
+    if (source === 'ARCHIVE') {
+      setDateFilter('');
+      if (!hasLoadedArchivedActivities) {
+        loadArchivedActivities(false);
+      }
+    }
+  };
   const normalizedUserSubDivisi = (userProfile?.subDivisi || '').trim().toUpperCase();
   const isMbpUser = isUserRole && normalizedUserSubDivisi === 'MBP';
   const isMobileUser = userProfile?.mobile === true ||
@@ -2016,7 +2057,9 @@ export const ActivityLogView: React.FC<ActivityLogViewProps> = ({
     offlineId: q.id
   }));
 
-  const allCombinedActivities = [...offlineMappedActivities, ...activities];
+  const allCombinedActivities = activityDataSource === 'ARCHIVE'
+    ? (archivedActivities as any[])
+    : [...offlineMappedActivities, ...activities];
 
   // Filter activities based on Role & Filter selections and sort newest first
   const filteredActivities = allCombinedActivities
@@ -2814,17 +2857,79 @@ export const ActivityLogView: React.FC<ActivityLogViewProps> = ({
 
         {/* Filter Panel */}
         <div className="bg-white rounded-2xl border border-slate-200 p-4 shadow-sm space-y-3.5">
-          <div className="flex items-center justify-between border-b border-slate-100 pb-2.5">
+          <div className="flex items-center justify-between border-b border-slate-100 pb-2.5 flex-wrap gap-2">
             <div className="flex items-center gap-2">
               <Filter className="w-4 h-4 text-indigo-600" />
               <h2 className="font-display font-bold text-slate-800 text-xs tracking-wider uppercase">Filter Activity User</h2>
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2 flex-wrap">
+              <div className="inline-flex items-center rounded-xl bg-slate-100 p-0.5 border border-slate-200">
+                <button
+                  type="button"
+                  onClick={() => handleSwitchActivitySource('ACTIVE')}
+                  className={`px-2.5 py-1 rounded-lg text-[10px] font-bold transition-all cursor-pointer ${
+                    activityDataSource === 'ACTIVE'
+                      ? 'bg-white text-indigo-700 shadow-2xs'
+                      : 'text-slate-500 hover:text-slate-700'
+                  }`}
+                >
+                  Data Aktif
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleSwitchActivitySource('ARCHIVE')}
+                  className={`px-2.5 py-1 rounded-lg text-[10px] font-bold transition-all cursor-pointer inline-flex items-center gap-1 ${
+                    activityDataSource === 'ARCHIVE'
+                      ? 'bg-amber-600 text-white shadow-2xs'
+                      : 'text-slate-600 hover:text-slate-800'
+                  }`}
+                >
+                  <Archive className="w-3 h-3" />
+                  <span>Arsip (&gt;60 Hari)</span>
+                  {(archiveSummary?.totalArchivedNonFinancialRows || 0) > 0 && (
+                    <span className={`px-1 rounded text-[9px] font-mono ${
+                      activityDataSource === 'ARCHIVE' ? 'bg-amber-700/80 text-amber-100' : 'bg-amber-100 text-amber-800'
+                    }`}>
+                      {archiveSummary?.nonFinancialBatchCount || 0}
+                    </span>
+                  )}
+                </button>
+              </div>
               <span className="text-[10px] font-bold text-indigo-700 bg-indigo-50 px-2 py-0.5 rounded-md uppercase">
                 Role: {currentRole}
               </span>
             </div>
           </div>
+
+          {activityDataSource === 'ARCHIVE' && (
+            <div className="rounded-xl border border-amber-200 bg-amber-50/80 p-3 flex items-start justify-between gap-2 text-amber-900">
+              <div className="flex items-start gap-2 min-w-0">
+                <Archive className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                <div className="text-[11px] leading-relaxed">
+                  <p className="font-bold text-amber-950">Mode Lihat Arsip Non-Finansial (View Only)</p>
+                  <p className="text-amber-800">
+                    Menampilkan riwayat kegiatan harian yang telah diarsipkan (&gt;60 hari). Data hanya-baca dan foto bukti tetap dapat diperbesar.
+                  </p>
+                  {archiveActivityError && (
+                    <p className="text-rose-700 font-semibold mt-1">{archiveActivityError}</p>
+                  )}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => loadArchivedActivities(true)}
+                disabled={isLoadingArchivedActivities}
+                className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white hover:bg-amber-100 border border-amber-300 text-amber-900 text-[10px] font-bold cursor-pointer disabled:opacity-50"
+              >
+                {isLoadingArchivedActivities ? (
+                  <Loader2 className="w-3 h-3 animate-spin" />
+                ) : (
+                  <RefreshCw className="w-3 h-3" />
+                )}
+                <span>Muat Ulang</span>
+              </button>
+            </div>
+          )}
 
           <div className="grid grid-cols-1 gap-3">
             {/* Divisi Filter - For DIREKTUR, FINANCE, ADMINISTRATOR */}
@@ -2933,11 +3038,22 @@ export const ActivityLogView: React.FC<ActivityLogViewProps> = ({
 
         {/* List of Activities */}
         <div className="space-y-3">
-          <h3 className="font-display font-bold text-slate-800 text-xs tracking-wider uppercase px-1">Daftar Kegiatan</h3>
-          {filteredActivities.length === 0 ? (
+          <h3 className="font-display font-bold text-slate-800 text-xs tracking-wider uppercase px-1">
+            {activityDataSource === 'ARCHIVE' ? 'Daftar Kegiatan Arsip (View Only)' : 'Daftar Kegiatan'}
+          </h3>
+          {activityDataSource === 'ARCHIVE' && isLoadingArchivedActivities ? (
+            <div className="bg-white rounded-2xl border border-amber-200 p-8 text-center shadow-sm space-y-2">
+              <Loader2 className="w-6 h-6 text-amber-600 animate-spin mx-auto" />
+              <p className="text-xs text-slate-600 font-semibold">Memuat data kegiatan dari arsip...</p>
+            </div>
+          ) : filteredActivities.length === 0 ? (
             <div className="bg-white rounded-2xl border border-slate-200 p-8 text-center shadow-sm">
               <ImageIcon className="w-8 h-8 text-slate-300 mx-auto mb-2" />
-              <p className="text-xs text-slate-500 font-medium">Belum ada kegiatan yang dicatat untuk kriteria filter ini.</p>
+              <p className="text-xs text-slate-500 font-medium">
+                {activityDataSource === 'ARCHIVE'
+                  ? 'Belum ada data kegiatan arsip yang cocok dengan filter ini.'
+                  : 'Belum ada kegiatan yang dicatat untuk kriteria filter ini.'}
+              </p>
             </div>
           ) : (
             <div className="space-y-4">
@@ -2945,9 +3061,10 @@ export const ActivityLogView: React.FC<ActivityLogViewProps> = ({
                 const actProf = profiles.find(p => p.email.toLowerCase() === act.userEmail.toLowerCase());
                 const userName = actProf?.nama || actProf?.userId || act.userEmail;
                 const formattedDivisi = formatDivisiSubDivisi(actProf?.divisi, actProf?.subDivisi);
+                const isArchivedAct = Boolean((act as any).isArchived);
 
                 return (
-                  <div key={act.id} className={`bg-white rounded-2xl border ${act.isOfflineDraft ? 'border-amber-400 ring-2 ring-amber-200/60' : 'border-slate-200'} shadow-sm overflow-hidden flex flex-col`} id={`activity-card-${act.id}`}>
+                  <div key={act.id} className={`bg-white rounded-2xl border ${act.isOfflineDraft ? 'border-amber-400 ring-2 ring-amber-200/60' : isArchivedAct ? 'border-amber-200/90' : 'border-slate-200'} shadow-sm overflow-hidden flex flex-col`} id={`activity-card-${act.id}`}>
                     {act.isOfflineDraft && (
                       <div className="bg-gradient-to-r from-amber-500 to-orange-500 text-white text-[10px] font-bold px-3 py-1.5 flex items-center justify-between border-b border-amber-600">
                         <span className="flex items-center gap-1.5">
@@ -2960,6 +3077,19 @@ export const ActivityLogView: React.FC<ActivityLogViewProps> = ({
                         >
                           Hapus
                         </button>
+                      </div>
+                    )}
+                    {isArchivedAct && (
+                      <div className="bg-amber-50 text-amber-900 text-[10px] font-bold px-3 py-1.5 flex items-center justify-between gap-2 border-b border-amber-200">
+                        <span className="flex items-center gap-1.5">
+                          <Archive className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                          ARSIP (VIEW ONLY)
+                        </span>
+                        {(act as any).archiveFileName && (
+                          <span className="text-[9px] font-mono text-amber-700 truncate max-w-[180px]" title={(act as any).archiveFileName}>
+                            {(act as any).archiveFileName}
+                          </span>
+                        )}
                       </div>
                     )}
                     <div className="p-4 space-y-2.5">
@@ -3073,8 +3203,8 @@ export const ActivityLogView: React.FC<ActivityLogViewProps> = ({
                               </button>
                             )}
 
-                            {/* Administrator-Only: AI Screen Recapture / Spoofing Check */}
-                            {currentRole === Role.ADMINISTRATOR && act.buktiUrl && (() => {
+                            {/* Administrator-Only: AI Screen Recapture / Spoofing Check (Disabled on Read-Only Archive) */}
+                            {currentRole === Role.ADMINISTRATOR && !isArchivedAct && act.buktiUrl && (() => {
                               const aiRes = getAiRecaptureResult(act);
                               const isDbSaved = !!(act.aiRecaptureVerdict || aiRes?.checkedAt);
 
