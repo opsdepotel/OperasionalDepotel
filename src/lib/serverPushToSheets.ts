@@ -1,6 +1,5 @@
 import { getServerAccessToken } from './serverGoogleAuth.js';
-
-const SPREADSHEET_ID = process.env.SPREADSHEET_ID || '188ZcPoYJL3nzKMonb5e7VS9rFNe1baN5_d_WHk63O3M';
+import { readServerConfig } from '../api/expressApp.js';
 
 /**
  * Persists or updates the web push subscription directly into Column N (PushSubscriptions)
@@ -9,23 +8,29 @@ const SPREADSHEET_ID = process.env.SPREADSHEET_ID || '188ZcPoYJL3nzKMonb5e7VS9rF
 export async function syncSubscriptionToGoogleSheets(
   email: string,
   subscription: any,
-  options?: { userAgent?: string; clientToken?: string }
+  options?: { userAgent?: string }
 ): Promise<boolean> {
   if (!email || !subscription) return false;
 
   try {
-    let token = options?.clientToken;
-    if (!token) {
-      const serverTokenRes = await getServerAccessToken();
-      token = serverTokenRes.token || undefined;
-    }
-
-    if (!token) {
+    const spreadsheetId = (readServerConfig().spreadsheetId || process.env.SPREADSHEET_ID || '').trim();
+    if (!spreadsheetId) {
+      console.warn('[SyncSubToSheets] Active spreadsheetId is not configured.');
       return false;
     }
 
+    const serverTokenRes = await getServerAccessToken();
+    const token = serverTokenRes.token || undefined;
+
+    if (!token) {
+      console.warn('[SyncSubToSheets] Server Google access token unavailable.');
+      return false;
+    }
+
+    const encodedSheetId = encodeURIComponent(spreadsheetId);
+
     // Fetch existing Users rows
-    const res = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${SPREADSHEET_ID}/values/Users!A1:N`, {
+    const res = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${encodedSheetId}/values/Users!A1:N`, {
       headers: {
         Authorization: `Bearer ${token}`
       }
@@ -79,7 +84,19 @@ export async function syncSubscriptionToGoogleSheets(
       }
     }
 
-    const newEndpoint = subscription.endpoint;
+    const newEndpoint = String(subscription.endpoint || '');
+    const newP256dh = String(subscription?.keys?.p256dh || '');
+    const newAuth = String(subscription?.keys?.auth || '');
+    const alreadySynced = subsList.some(
+      (s) =>
+        String(s?.endpoint || '') === newEndpoint &&
+        String(s?.keys?.p256dh || '') === newP256dh &&
+        String(s?.keys?.auth || '') === newAuth
+    );
+    if (alreadySynced) {
+      return true;
+    }
+
     subsList = subsList.filter(s => s?.endpoint !== newEndpoint);
     subsList.push({
       ...subscription,
@@ -91,7 +108,7 @@ export async function syncSubscriptionToGoogleSheets(
 
     // Update Column N directly: Users!N{targetRowIdx}
     const updateRes = await fetch(
-      `https://sheets.googleapis.com/v4/spreadsheets/${SPREADSHEET_ID}/values/Users!N${targetRowIdx}?valueInputOption=USER_ENTERED`,
+      `https://sheets.googleapis.com/v4/spreadsheets/${encodedSheetId}/values/Users!N${targetRowIdx}?valueInputOption=USER_ENTERED`,
       {
         method: 'PUT',
         headers: {

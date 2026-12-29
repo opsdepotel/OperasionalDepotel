@@ -65,10 +65,8 @@ pushRouter.post('/subscribe', requireFirebaseAuth, (req, res) => {
       userAgent,
     });
 
-    const clientToken = req.body?.clientToken || (req.headers.authorization ? req.headers.authorization.replace('Bearer ', '') : undefined);
     syncSubscriptionToGoogleSheets(email, subscription, {
       userAgent,
-      clientToken,
     }).catch((err) => {
       console.warn('[WebPush Express] Sync to Google Sheets failed:', err);
     });
