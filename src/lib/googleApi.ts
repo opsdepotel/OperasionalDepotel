@@ -711,6 +711,12 @@ export const DRIVE_FOLDER_ID_KEY = 'op_company_folder_id';
 export const SPREADSHEET_ID = '188ZcPoYJL3nzKMonb5e7VS9rFNe1baN5_d_WHk63O3M';
 export const DRIVE_FOLDER_ID = '1axGyHaV09gwEEbKan5b_0FAu8J4TJT-l';
 
+export interface MasterCacheVersions {
+  site: number;
+  users: number;
+  sheetTitles: number;
+}
+
 export interface GlobalAppConfigResponse {
   success: boolean;
   spreadsheetId: string;
@@ -718,6 +724,54 @@ export interface GlobalAppConfigResponse {
   updatedAt?: string;
   updatedBy?: string;
   message?: string;
+  masterCacheVersions?: MasterCacheVersions;
+}
+
+const knownServerMasterVersionsBySheet = new Map<string, MasterCacheVersions>();
+
+function getKnownServerMasterVersions(spreadsheetId: string): MasterCacheVersions {
+  if (!spreadsheetId) return { site: 0, users: 0, sheetTitles: 0 };
+  const mem = knownServerMasterVersionsBySheet.get(spreadsheetId);
+  if (mem) return mem;
+  try {
+    if (typeof localStorage !== 'undefined') {
+      const raw = localStorage.getItem(`op_master_cache_versions_v1_${spreadsheetId}`);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object') {
+          const entry: MasterCacheVersions = {
+            site: Number(parsed.site || 0) || 0,
+            users: Number(parsed.users || 0) || 0,
+            sheetTitles: Number(parsed.sheetTitles || 0) || 0
+          };
+          knownServerMasterVersionsBySheet.set(spreadsheetId, entry);
+          return entry;
+        }
+      }
+    }
+  } catch {}
+  return { site: 0, users: 0, sheetTitles: 0 };
+}
+
+function saveKnownServerMasterVersions(spreadsheetId: string, versions: MasterCacheVersions): void {
+  if (!spreadsheetId || !versions) return;
+  const prev = getKnownServerMasterVersions(spreadsheetId);
+  const next: MasterCacheVersions = {
+    site: Math.max(prev.site, Number(versions.site || 0) || 0),
+    users: Math.max(prev.users, Number(versions.users || 0) || 0),
+    sheetTitles: Math.max(prev.sheetTitles, Number(versions.sheetTitles || 0) || 0)
+  };
+  knownServerMasterVersionsBySheet.set(spreadsheetId, next);
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(`op_master_cache_versions_v1_${spreadsheetId}`, JSON.stringify(next));
+    }
+  } catch {}
+
+  // Auto-clear local tab titles cache immediately if Admin bumped sheetTitles version
+  if (next.sheetTitles > prev.sheetTitles && next.sheetTitles > 0) {
+    invalidateSpreadsheetSheetTitlesCache(spreadsheetId);
+  }
 }
 
 export async function fetchGlobalConfig(force = false): Promise<GlobalAppConfigResponse> {
@@ -730,6 +784,9 @@ export async function fetchGlobalConfig(force = false): Promise<GlobalAppConfigR
         localStorage.setItem(SPREADSHEET_ID_KEY, data.spreadsheetId);
         if (data.driveFolderId) {
           localStorage.setItem(DRIVE_FOLDER_ID_KEY, data.driveFolderId);
+        }
+        if (data.masterCacheVersions && typeof data.masterCacheVersions === 'object') {
+          saveKnownServerMasterVersions(data.spreadsheetId, data.masterCacheVersions);
         }
         return data;
       }
@@ -745,7 +802,8 @@ export async function fetchGlobalConfig(force = false): Promise<GlobalAppConfigR
     spreadsheetId: localSheet,
     driveFolderId: localFolder,
     updatedAt: new Date().toISOString(),
-    updatedBy: 'LOCAL_CACHE'
+    updatedBy: 'LOCAL_CACHE',
+    masterCacheVersions: getKnownServerMasterVersions(localSheet)
   };
 }
 
@@ -809,7 +867,7 @@ export async function updateGlobalConfig(
 
 // Lightweight cache for actual spreadsheet tab titles so values:batchGet never fails with HTTP 400
 // due to tab naming differences (e.g. "Site" vs "SiteID" vs "Site ID") or grid-column limits (!A1:Z).
-const SHEET_TITLES_CACHE_TTL_MS = 72 * 60 * 60 * 1000; // 72 hours (auto-heals immediately on HTTP 400)
+const SHEET_TITLES_CACHE_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days (permanent until Admin refresh; auto-heals immediately on HTTP 400)
 const sheetTitlesMemoryCache = new Map<string, { titles: string[]; timestamp: number }>();
 const inFlightSheetTitleRequests = new Map<string, Promise<string[] | null>>();
 
@@ -2172,21 +2230,221 @@ export function notifyServerSyncCacheInvalidated(
   spreadsheetId?: string,
   tables?: ServerSyncTableKey[]
 ): void {
-  const sessionToken = getStoredSessionToken();
-  if (!sessionToken || sessionToken === 'mock_demo_token') return;
+  // Operational tables sync directly from browser -> Google Sheets (0 ms Vercel Fluid Active CPU),
+  // so no server invalidation call is needed for pengajuan/laporan/activity/resetDeviceLog.
+  // For Users mutations, clear the local permanent Users cache immediately (server Users cache is
+  // invalidated by /api/auth/invalidate-users-cache inside saveUserProfile).
+  if (tables && tables.includes('users')) {
+    clearLocalMasterCaches(spreadsheetId, ['users']);
+  }
+}
+
+export type MasterCacheTarget = 'site' | 'users' | 'sheetTitles';
+
+export interface MasterCacheItemStatus {
+  cached: boolean;
+  source: 'ram' | 'firestore' | 'none';
+  count: number;
+  updatedAt: number | null;
+  version: number;
+  titles?: string[];
+}
+
+export interface MasterCacheStatusSummary {
+  site: MasterCacheItemStatus;
+  users: MasterCacheItemStatus;
+  sheetTitles: MasterCacheItemStatus & { titles: string[] };
+}
+
+export interface AdminMasterCacheResponse {
+  success: boolean;
+  spreadsheetId: string;
+  masterCache: MasterCacheStatusSummary;
+  masterCacheVersions?: MasterCacheVersions;
+  refreshedTargets?: MasterCacheTarget[];
+  message?: string;
+  error?: string;
+}
+
+const versionedSitesMemoryCache = new Map<string, { version: number; sites: SiteInfo[] }>();
+const versionedUsersMemoryCache = new Map<string, { version: number; profiles: UserProfile[] }>();
+
+function getCachedVersionedSites(spreadsheetId: string): { version: number; sites: SiteInfo[] } | null {
+  if (!spreadsheetId) return null;
+  const mem = versionedSitesMemoryCache.get(spreadsheetId);
+  if (mem && mem.version > 0 && mem.sites.length > 0) {
+    return mem;
+  }
   try {
-    originalFetch('/api/sync/invalidate', {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${sessionToken}`,
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify({
-        spreadsheetId: spreadsheetId || undefined,
-        tables: Array.isArray(tables) && tables.length > 0 ? tables : undefined
-      })
-    }).catch(() => {});
+    if (typeof localStorage !== 'undefined') {
+      const raw = localStorage.getItem(`op_sync_site_cache_v1_${spreadsheetId}`);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (
+          parsed &&
+          typeof parsed.version === 'number' &&
+          parsed.version > 0 &&
+          Array.isArray(parsed.sites) &&
+          parsed.sites.length > 0
+        ) {
+          const entry = { version: parsed.version, sites: parsed.sites as SiteInfo[] };
+          versionedSitesMemoryCache.set(spreadsheetId, entry);
+          return entry;
+        }
+      }
+    }
   } catch {}
+  return null;
+}
+
+function saveCachedVersionedSites(spreadsheetId: string, version: number, sites: SiteInfo[]): void {
+  if (!spreadsheetId || !version || !Array.isArray(sites) || sites.length === 0) return;
+  const entry = { version, sites };
+  versionedSitesMemoryCache.set(spreadsheetId, entry);
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(`op_sync_site_cache_v1_${spreadsheetId}`, JSON.stringify(entry));
+      localStorage.setItem('op_app_cached_sites', JSON.stringify(sites));
+    }
+  } catch {}
+}
+
+function getCachedVersionedUsers(spreadsheetId: string): { version: number; profiles: UserProfile[] } | null {
+  if (!spreadsheetId) return null;
+  const mem = versionedUsersMemoryCache.get(spreadsheetId);
+  if (mem && mem.version > 0 && mem.profiles.length > 0) {
+    return mem;
+  }
+  try {
+    if (typeof localStorage !== 'undefined') {
+      const raw = localStorage.getItem(`op_sync_users_cache_v1_${spreadsheetId}`);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (
+          parsed &&
+          typeof parsed.version === 'number' &&
+          parsed.version > 0 &&
+          Array.isArray(parsed.profiles) &&
+          parsed.profiles.length > 0
+        ) {
+          const entry = { version: parsed.version, profiles: parsed.profiles as UserProfile[] };
+          versionedUsersMemoryCache.set(spreadsheetId, entry);
+          return entry;
+        }
+      }
+    }
+  } catch {}
+  return null;
+}
+
+function saveCachedVersionedUsers(spreadsheetId: string, version: number, profiles: UserProfile[]): void {
+  if (!spreadsheetId || !version || !Array.isArray(profiles) || profiles.length === 0) return;
+  // Strip password before storing in browser localStorage
+  const safeProfiles: UserProfile[] = profiles.map((p) => ({ ...p, password: '' }));
+  const entry = { version, profiles: safeProfiles };
+  versionedUsersMemoryCache.set(spreadsheetId, entry);
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(`op_sync_users_cache_v1_${spreadsheetId}`, JSON.stringify(entry));
+    }
+  } catch {}
+}
+
+export function clearLocalMasterCaches(spreadsheetId?: string, targets?: MasterCacheTarget[]): void {
+  const clearAll = !targets || targets.length === 0;
+  const clearSite = clearAll || targets.includes('site');
+  const clearUsers = clearAll || targets.includes('users');
+  const clearTitles = clearAll || targets.includes('sheetTitles');
+
+  if (clearSite) {
+    if (spreadsheetId) {
+      versionedSitesMemoryCache.delete(spreadsheetId);
+      try {
+        if (typeof localStorage !== 'undefined') {
+          localStorage.removeItem(`op_sync_site_cache_v1_${spreadsheetId}`);
+        }
+      } catch {}
+    } else {
+      versionedSitesMemoryCache.clear();
+    }
+  }
+  if (clearUsers) {
+    if (spreadsheetId) {
+      versionedUsersMemoryCache.delete(spreadsheetId);
+      try {
+        if (typeof localStorage !== 'undefined') {
+          localStorage.removeItem(`op_sync_users_cache_v1_${spreadsheetId}`);
+        }
+      } catch {}
+    } else {
+      versionedUsersMemoryCache.clear();
+    }
+  }
+  if (clearTitles) {
+    if (spreadsheetId) {
+      invalidateSpreadsheetSheetTitlesCache(spreadsheetId);
+    } else {
+      sheetTitlesMemoryCache.clear();
+    }
+  }
+}
+
+export async function fetchAdminMasterCacheStatus(
+  spreadsheetId?: string
+): Promise<AdminMasterCacheResponse> {
+  const sessionToken = getStoredSessionToken();
+  if (!sessionToken || sessionToken === 'mock_demo_token') {
+    throw new Error('Sesi Administrator tidak ditemukan. Silakan login ulang.');
+  }
+  const params = new URLSearchParams();
+  if (spreadsheetId && spreadsheetId.trim()) {
+    params.set('spreadsheetId', spreadsheetId.trim());
+  }
+  const qs = params.toString();
+  const res = await originalFetch(`/api/sync/admin/master-cache-status${qs ? `?${qs}` : ''}`, {
+    method: 'GET',
+    cache: 'no-store',
+    headers: { Authorization: `Bearer ${sessionToken}` }
+  });
+  const json = await res.json().catch(() => null);
+  if (!res.ok || !json?.success) {
+    throw new Error(json?.error || `Gagal memuat status cache master (HTTP ${res.status}).`);
+  }
+  return json as AdminMasterCacheResponse;
+}
+
+export async function refreshAdminMasterCache(
+  targets?: MasterCacheTarget[],
+  spreadsheetId?: string
+): Promise<AdminMasterCacheResponse> {
+  const sessionToken = getStoredSessionToken();
+  if (!sessionToken || sessionToken === 'mock_demo_token') {
+    throw new Error('Sesi Administrator tidak ditemukan. Silakan login ulang.');
+  }
+  const res = await originalFetch('/api/sync/admin/refresh-master', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${sessionToken}`,
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify({
+      spreadsheetId: spreadsheetId?.trim() || undefined,
+      targets: Array.isArray(targets) && targets.length > 0 ? targets : undefined
+    })
+  });
+  const json = await res.json().catch(() => null);
+  if (!res.ok || !json?.success) {
+    throw new Error(json?.error || `Gagal menyegarkan cache master (HTTP ${res.status}).`);
+  }
+  const resolvedSid = json.spreadsheetId || spreadsheetId || SPREADSHEET_ID;
+  if (json.masterCacheVersions && typeof json.masterCacheVersions === 'object') {
+    saveKnownServerMasterVersions(resolvedSid, json.masterCacheVersions);
+  }
+  clearLocalMasterCaches(resolvedSid, targets);
+  if (Array.isArray(json.masterCache?.sheetTitles?.titles) && json.masterCache.sheetTitles.titles.length > 0) {
+    cacheSpreadsheetSheetTitles(resolvedSid, json.masterCache.sheetTitles.titles);
+  }
+  return json as AdminMasterCacheResponse;
 }
 
 export async function notifyServerUsageCachePatched(
@@ -3249,10 +3507,14 @@ export async function fetchAllDatabaseTables(
     };
   }
 
-  // Attempt 1: Fast single batchGet using resolved actual tab titles (eliminates HTTP 400 from SiteID vs Site or !A1:Z grid limits)
-  // Core operational tables (Pengajuan, Laporan, Users) are ALWAYS included so financial accuracy and User/Device login checks remain 100% live.
+  // Direct browser -> Google Sheets values:batchGet (0 ms Vercel Fluid Active CPU!)
+  // Permanent master tables (SiteID, Users, SheetTitles) are cached in localStorage and synced via
+  // lightweight server version stamps from /api/config (refreshed automatically when Admin clicks Refresh Cache Master).
   type BatchTableKey = 'pengajuan' | 'laporan' | 'users' | 'site' | 'activity' | 'resetDeviceLog';
-  const buildBatchEntries = (titles: string[] | null): Array<{ key: BatchTableKey; range: string }> => {
+  const buildBatchEntries = (
+    titles: string[] | null,
+    skipFlags: { skipSite: boolean; skipUsers: boolean }
+  ): Array<{ key: BatchTableKey; range: string }> => {
     const normalizeTitle = (t: string) => t.trim().toLowerCase().replace(/[\s_-]/g, '');
     const findTab = (candidates: string[]): string | undefined => {
       if (!titles || titles.length === 0) return undefined;
@@ -3261,10 +3523,12 @@ export async function fetchAllDatabaseTables(
 
     const specs: Array<{ key: BatchTableKey; candidates: string[]; defaultTitle?: string }> = [
       { key: 'pengajuan', candidates: ['pengajuan'], defaultTitle: 'Pengajuan' },
-      { key: 'laporan', candidates: ['laporan'], defaultTitle: 'Laporan' },
-      { key: 'users', candidates: ['users'], defaultTitle: 'Users' }
+      { key: 'laporan', candidates: ['laporan'], defaultTitle: 'Laporan' }
     ];
-    if (resolvedOpts.includeSite) {
+    if (!skipFlags.skipUsers) {
+      specs.push({ key: 'users', candidates: ['users'], defaultTitle: 'Users' });
+    }
+    if (resolvedOpts.includeSite && !skipFlags.skipSite) {
       specs.push({ key: 'site', candidates: ['siteid', 'site'] });
     }
     if (resolvedOpts.includeActivity) {
@@ -3301,110 +3565,88 @@ export async function fetchAllDatabaseTables(
       resolvedOpts.forceHistoryRefresh
     ).catch(() => []);
 
-    let rowsByKey: Record<BatchTableKey, any[][]> | null = null;
+    const serverMasterVersions = getKnownServerMasterVersions(spreadsheetId);
+    const cachedVersionedSites = resolvedOpts.includeSite ? getCachedVersionedSites(spreadsheetId) : null;
+    const canReuseCachedSites = Boolean(
+      resolvedOpts.includeSite &&
+        cachedVersionedSites &&
+        cachedVersionedSites.sites.length > 0 &&
+        cachedVersionedSites.version >= serverMasterVersions.site
+    );
 
-    // Attempt 1 (Shared Server Sync Cache): serves concurrent users from shared server RAM with per-table TTLs
-    // and instant invalidation on writes, while falling back transparently to direct Sheets values:batchGet on any error.
-    const sessionToken = getStoredSessionToken();
-    if (sessionToken && sessionToken !== 'mock_demo_token') {
-      try {
-        const syncParams = new URLSearchParams({
-          spreadsheetId,
-          includeSite: resolvedOpts.includeSite ? '1' : '0',
-          includeActivity: resolvedOpts.includeActivity ? '1' : '0',
-          includeResetDeviceLog: resolvedOpts.includeResetDeviceLog ? '1' : '0',
-          force: resolvedOpts.invalidateServerCache ? '1' : '0'
-        });
-        const syncRes = await fetch(`/api/sync/tables?${syncParams.toString()}`, {
-          cache: 'no-store',
-          headers: { Authorization: `Bearer ${sessionToken}` },
-          timeout: 30000
-        });
-        if (syncRes.ok) {
-          const syncJson = await syncRes.json().catch(() => null);
-          if (syncJson?.success && syncJson?.rowsByKey) {
-            if (Array.isArray(syncJson.sheetTitles) && syncJson.sheetTitles.length > 0) {
-              cacheSpreadsheetSheetTitles(spreadsheetId, syncJson.sheetTitles);
-            }
-            rowsByKey = {
-              pengajuan: Array.isArray(syncJson.rowsByKey.pengajuan) ? syncJson.rowsByKey.pengajuan : [],
-              laporan: Array.isArray(syncJson.rowsByKey.laporan) ? syncJson.rowsByKey.laporan : [],
-              users: Array.isArray(syncJson.rowsByKey.users) ? syncJson.rowsByKey.users : [],
-              site: Array.isArray(syncJson.rowsByKey.site) ? syncJson.rowsByKey.site : [],
-              activity: Array.isArray(syncJson.rowsByKey.activity) ? syncJson.rowsByKey.activity : [],
-              resetDeviceLog: Array.isArray(syncJson.rowsByKey.resetDeviceLog) ? syncJson.rowsByKey.resetDeviceLog : []
-            };
-          }
-        }
-      } catch (syncErr) {
-        console.warn('[fetchAllDatabaseTables] Shared server sync unavailable, falling back to direct Sheets batchGet:', syncErr);
-      }
-    }
+    const cachedVersionedUsers = getCachedVersionedUsers(spreadsheetId);
+    const canReuseCachedUsers = Boolean(
+      !resolvedOpts.invalidateServerCache &&
+        cachedVersionedUsers &&
+        cachedVersionedUsers.profiles.length > 0 &&
+        cachedVersionedUsers.version >= serverMasterVersions.users
+    );
 
-    // Attempt 2 (Direct Google Sheets values:batchGet fallback): guarantees 100% continuity if server cache is unavailable
-    if (!rowsByKey) {
-      let resolvedTitles = await resolveSpreadsheetSheetTitles(token, spreadsheetId, false);
-      let batchEntries = buildBatchEntries(resolvedTitles);
+    const skipFlags = {
+      skipSite: canReuseCachedSites,
+      skipUsers: canReuseCachedUsers
+    };
 
-      const runBatchGet = async (entries: Array<{ key: BatchTableKey; range: string }>) => {
-        const query = entries.map(e => `ranges=${encodeURIComponent(e.range)}`).join('&');
-        return fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values:batchGet?${query}`, {
-          cache: 'no-store',
-          headers: { Authorization: `Bearer ${token}` },
-          timeout: 60000
-        });
-      };
+    let resolvedTitles = await resolveSpreadsheetSheetTitles(token, spreadsheetId, false);
+    let batchEntries = buildBatchEntries(resolvedTitles, skipFlags);
 
-      let res = batchEntries.length > 0 ? await runBatchGet(batchEntries) : null;
+    const runBatchGet = async (entries: Array<{ key: BatchTableKey; range: string }>) => {
+      const query = entries.map(e => `ranges=${encodeURIComponent(e.range)}`).join('&');
+      return fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values:batchGet?${query}`, {
+        cache: 'no-store',
+        headers: { Authorization: `Bearer ${token}` },
+        timeout: 60000
+      });
+    };
 
-      // Self-healing: if cached tab names became stale (e.g. a tab was renamed in Sheets), refresh titles once and retry batchGet
-      if (res && res.status === 400) {
-        invalidateSpreadsheetSheetTitlesCache(spreadsheetId);
-        resolvedTitles = await resolveSpreadsheetSheetTitles(token, spreadsheetId, true);
-        batchEntries = buildBatchEntries(resolvedTitles);
-        if (batchEntries.length > 0) {
-          res = await runBatchGet(batchEntries);
-        }
-      }
+    let res = batchEntries.length > 0 ? await runBatchGet(batchEntries) : null;
 
-      if (res && res.status === 401) {
-        throw new Error('[HTTP 401] Request had invalid authentication credentials.');
-      }
-
-      if (res && res.status === 429) {
-        throw new Error('[HTTP 429] Batas antrean permintaan Google Sheets sementara tercapai. Silakan tunggu beberapa detik lalu coba sinkron ulang.');
-      }
-
-      if (res && res.ok) {
-        const data = await res.json();
-        const valueRanges: { range?: string; values?: any[][] }[] = data.valueRanges || [];
-
-        const directRows: Record<BatchTableKey, any[][]> = {
-          pengajuan: [],
-          laporan: [],
-          users: [],
-          site: [],
-          activity: [],
-          resetDeviceLog: []
-        };
-
-        batchEntries.forEach((entry, idx) => {
-          directRows[entry.key] = valueRanges[idx]?.values || [];
-        });
-        rowsByKey = directRows;
+    // Self-healing: if cached tab names became stale (e.g. a tab was renamed in Sheets), refresh titles once and retry batchGet
+    if (res && res.status === 400) {
+      invalidateSpreadsheetSheetTitlesCache(spreadsheetId);
+      resolvedTitles = await resolveSpreadsheetSheetTitles(token, spreadsheetId, true);
+      batchEntries = buildBatchEntries(resolvedTitles, skipFlags);
+      if (batchEntries.length > 0) {
+        res = await runBatchGet(batchEntries);
       }
     }
 
     const activeHistories = await activeHistoriesPromise;
 
-    if (rowsByKey) {
+    if (res && res.status === 401) {
+      throw new Error('[HTTP 401] Request had invalid authentication credentials.');
+    }
+
+    if (res && res.status === 429) {
+      throw new Error('[HTTP 429] Batas antrean permintaan Google Sheets sementara tercapai. Silakan tunggu beberapa detik lalu coba sinkron ulang.');
+    }
+
+    if (res && res.ok) {
+      const data = await res.json();
+      const valueRanges: { range?: string; values?: any[][] }[] = data.valueRanges || [];
+
+      const rowsByKey: Record<BatchTableKey, any[][]> = {
+        pengajuan: [],
+        laporan: [],
+        users: [],
+        site: [],
+        activity: [],
+        resetDeviceLog: []
+      };
+
+      batchEntries.forEach((entry, idx) => {
+        rowsByKey[entry.key] = valueRanges[idx]?.values || [];
+      });
+
       const requests = parseSheetRows<BudgetRequest>(PENGAJUAN_HEADERS, rowsByKey.pengajuan, mapToBudgetRequest);
       seedKnownPengajuanUids(spreadsheetId, requests.map(r => r.id));
       seedLaporanHeadersFromSyncRow(spreadsheetId, rowsByKey.laporan?.[0]);
       // OPTIMASI-2: Seed in-memory row index & lastNonEmptyRow maps from sync so subsequent updates/appends skip GET !A:A
       seedSheetRowIndexFromTable(spreadsheetId, 'Pengajuan', rowsByKey.pengajuan, 'UID', ['id', 'pengajuanuid', 'request_uid', 'requestid']);
       seedSheetRowIndexFromTable(spreadsheetId, 'Laporan', rowsByKey.laporan, 'ItemUID', ['id', 'item_uid']);
-      seedSheetRowIndexFromTable(spreadsheetId, 'Users', rowsByKey.users, 'Email', ['email', 'userid']);
+      if (!skipFlags.skipUsers && rowsByKey.users.length > 0) {
+        seedSheetRowIndexFromTable(spreadsheetId, 'Users', rowsByKey.users, 'Email', ['email', 'userid']);
+      }
       if (resolvedOpts.includeActivity) {
         seedActivityHeadersVerifiedFromSyncRow(spreadsheetId, rowsByKey.activity?.[0]);
         seedSheetRowIndexFromTable(spreadsheetId, 'Activity', rowsByKey.activity, 'ActivityID', ['id', 'activity_id']);
@@ -3417,11 +3659,27 @@ export async function fetchAllDatabaseTables(
         item => Boolean(item.id && item.id.trim() !== '' && item.requestId && item.requestId.trim() !== '')
       );
       seedAllBbmUsageCacheFromItems(spreadsheetId, rawUsageItems);
-      const profiles = parseSheetRows<UserProfile>(USERS_HEADERS, rowsByKey.users, mapToUserProfile);
+
+      let profiles: UserProfile[] = [];
+      if (skipFlags.skipUsers && cachedVersionedUsers && cachedVersionedUsers.profiles.length > 0) {
+        profiles = cachedVersionedUsers.profiles;
+      } else {
+        profiles = parseSheetRows<UserProfile>(USERS_HEADERS, rowsByKey.users, mapToUserProfile);
+        if (profiles.length > 0) {
+          saveCachedVersionedUsers(spreadsheetId, Math.max(1, serverMasterVersions.users), profiles);
+        }
+      }
 
       let sites: SiteInfo[] = [];
       if (resolvedOpts.includeSite) {
-        sites = parseSitesRows(rowsByKey.site);
+        if (skipFlags.skipSite && cachedVersionedSites && cachedVersionedSites.sites.length > 0) {
+          sites = cachedVersionedSites.sites;
+        } else {
+          sites = parseSitesRows(rowsByKey.site);
+          if (sites.length > 0) {
+            saveCachedVersionedSites(spreadsheetId, Math.max(1, serverMasterVersions.site), sites);
+          }
+        }
         if (sites.length === 0) {
           try {
             if (typeof window !== 'undefined') {

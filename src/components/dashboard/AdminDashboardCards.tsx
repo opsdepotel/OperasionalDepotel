@@ -545,6 +545,7 @@ export const AdminDashboardCards: React.FC<AdminDashboardCardsProps> = ({
           driveFolderId={driveFolderId}
           adminEmail={email}
           onConfigUpdated={onConfigUpdated}
+          onMasterCacheRefreshed={onOrphanCleanupCompleted}
         />
       </Suspense>
 

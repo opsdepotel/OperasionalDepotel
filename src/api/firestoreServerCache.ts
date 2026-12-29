@@ -65,7 +65,8 @@ export function encodeCachePayload(value: unknown): {
     };
   }
 
-  const compressed = zlib.gzipSync(Buffer.from(jsonText, 'utf8'), { level: 6 });
+  // Use level 1 (Z_BEST_SPEED) to minimize Vercel Fluid Active CPU while retaining ~85-90% of gzip compression ratio
+  const compressed = zlib.gzipSync(Buffer.from(jsonText, 'utf8'), { level: 1 });
   const base64Payload = compressed.toString('base64');
   const byteLength = Buffer.byteLength(base64Payload, 'utf8');
 
@@ -232,7 +233,7 @@ export async function setSharedServerCache<T>(
     }
 
     const now = Date.now();
-    const safeTtlMs = Math.max(30_000, Math.min(24 * 60 * 60 * 1000, Math.floor(ttlMs)));
+    const safeTtlMs = Math.max(30_000, Math.min(365 * 24 * 60 * 60 * 1000, Math.floor(ttlMs)));
     const docData: StoredCacheDocument = {
       v: 1,
       encoding: encoded.encoding,

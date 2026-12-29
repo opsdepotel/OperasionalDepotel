@@ -4,7 +4,11 @@ import { readServerConfig } from './expressApp.js';
 import { Role, UserProfile } from '../types.js';
 import { createSessionToken, verifySessionToken } from './sessionToken.js';
 import { invalidateServerRoleCache, seedServerRoleCacheFromUsersRows } from './authMiddleware.js';
-import { invalidateServerSyncCache } from './syncRoutes.js';
+import {
+  getSharedPublicUsersRows,
+  invalidateServerSyncCache,
+  seedMasterUsersPublicCacheFromRows
+} from './syncRoutes.js';
 
 export const authRouter = express.Router();
 
@@ -15,18 +19,18 @@ function normalizeHeader(h: string): string {
   return (h || '').toLowerCase().replace(/[^a-z0-9]/g, '');
 }
 
-// Server-side In-Memory Cache for Users sheet:
-// - Warm TTL (60s) eliminates redundant Users GetValues bursts across concurrent logins/verify-session calls.
-// - Immediately invalidated on any profile/DeviceID edit via invalidateUsersSheetCache().
-// - Login always performs a live fallback re-fetch before rejecting an unrecognized user or wrong password.
+// Server-side Permanent In-Memory Cache for Users sheet:
+// - Stays permanently warm in RAM until invalidated by Users profile/DeviceID edit or Administrator Master Refresh.
+// - Plaintext passwords remain in server RAM ONLY (never persisted to Firestore).
+// - Login & Verify-Session ALWAYS perform an automatic live fallback re-fetch before rejecting an unrecognized user or wrong password (zero lockout guarantee).
 interface UsersSheetCache {
   spreadsheetId: string;
   timestamp: number;
   values: any[][];
 }
 let usersSheetCache: UsersSheetCache | null = null;
-const USERS_WARM_CACHE_TTL_MS = 60 * 1000; // 60 seconds warm cache (invalidated immediately on edits)
-const USERS_FALLBACK_CACHE_MAX_AGE_MS = 5 * 60 * 1000; // 5 minutes max fallback age on network error
+const USERS_WARM_CACHE_TTL_MS = 365 * 24 * 60 * 60 * 1000; // Permanent in RAM until invalidated/refreshed
+const USERS_FALLBACK_CACHE_MAX_AGE_MS = 365 * 24 * 60 * 60 * 1000; // Graceful fallback on transient Google Sheets outage
 const inFlightUsersFetchBySheet = new Map<
   string,
   Promise<{ ok: boolean; values?: any[][]; status?: number; error?: string }>
@@ -116,6 +120,7 @@ async function fetchLiveUsersSheetRowsDeduped(
         values: freshValues
       };
       seedServerRoleCacheFromUsersRows(freshValues, now, { spreadsheetId });
+      seedMasterUsersPublicCacheFromRows(spreadsheetId, freshValues, now);
     }
 
     return { ok: true, values: freshValues };
@@ -179,7 +184,7 @@ authRouter.post('/login', async (req, res) => {
     let values: any[][] = [];
     let usedCache = false;
 
-    // 2. Use warm 60s RAM cache when fresh (invalidated immediately on edits; live retry runs if credentials don't match)
+    // 2. Use permanent warm RAM cache when available (invalidated immediately on edits; live retry runs before any rejection)
     if (
       usersSheetCache &&
       usersSheetCache.spreadsheetId === spreadsheetId &&
@@ -440,9 +445,11 @@ authRouter.post('/verify-session', async (req, res) => {
       ? customSheetId.trim()
       : config.spreadsheetId;
 
-    // 3. Use warm 60s RAM cache (invalidated immediately on any profile/DeviceID edit) or deduplicated live fetch
+    // 3. Use permanent warm RAM cache -> else shared password-redacted Firestore master cache (0 Sheets calls on cold start)
+    //    -> else deduplicated live Google Sheets fetch. Always retries live Sheets before rejecting an unrecognized user.
     const now = Date.now();
     let values: any[][] = [];
+    let usedCache = false;
     if (
       usersSheetCache &&
       usersSheetCache.spreadsheetId === spreadsheetId &&
@@ -450,35 +457,43 @@ authRouter.post('/verify-session', async (req, res) => {
       usersSheetCache.values.length >= 2
     ) {
       values = usersSheetCache.values;
+      usedCache = true;
     } else {
-      const liveRes = await fetchLiveUsersSheetRowsDeduped(spreadsheetId);
-      if (liveRes.ok && liveRes.values) {
-        values = liveRes.values;
-      } else if (
-        usersSheetCache &&
-        usersSheetCache.spreadsheetId === spreadsheetId &&
-        now - usersSheetCache.timestamp < USERS_FALLBACK_CACHE_MAX_AGE_MS &&
-        usersSheetCache.values.length >= 2
-      ) {
-        // Graceful fallback ONLY if live Google Sheets request fails transiently
-        values = usersSheetCache.values;
+      const sharedPublicRows = await getSharedPublicUsersRows(spreadsheetId);
+      if (sharedPublicRows && sharedPublicRows.length >= 2) {
+        values = sharedPublicRows;
+        usedCache = true;
       } else {
-        if (verifiedPayload) {
-          return res.json({
-            success: true,
-            user: {
-              userId: verifiedPayload.userId,
-              email: verifiedPayload.email,
-              role: verifiedPayload.role,
-              deviceId: verifiedPayload.deviceId
-            },
-            sessionToken
+        const liveRes = await fetchLiveUsersSheetRowsDeduped(spreadsheetId);
+        if (liveRes.ok && liveRes.values) {
+          values = liveRes.values;
+        } else if (
+          usersSheetCache &&
+          usersSheetCache.spreadsheetId === spreadsheetId &&
+          now - usersSheetCache.timestamp < USERS_FALLBACK_CACHE_MAX_AGE_MS &&
+          usersSheetCache.values.length >= 2
+        ) {
+          // Graceful fallback ONLY if live Google Sheets request fails transiently
+          values = usersSheetCache.values;
+          usedCache = true;
+        } else {
+          if (verifiedPayload) {
+            return res.json({
+              success: true,
+              user: {
+                userId: verifiedPayload.userId,
+                email: verifiedPayload.email,
+                role: verifiedPayload.role,
+                deviceId: verifiedPayload.deviceId
+              },
+              sessionToken
+            });
+          }
+          return res.status(liveRes.status || 502).json({
+            success: false,
+            error: 'Database operasional Google Sheets sedang tidak dapat dijangkau. Silakan coba beberapa saat lagi.'
           });
         }
-        return res.status(liveRes.status || 502).json({
-          success: false,
-          error: 'Database operasional Google Sheets sedang tidak dapat dijangkau. Silakan coba beberapa saat lagi.'
-        });
       }
     }
 
@@ -489,91 +504,104 @@ authRouter.post('/verify-session', async (req, res) => {
       });
     }
 
-    const rawHeaders: string[] = values[0].map(h => String(h || '').trim());
-    const headerNorms = rawHeaders.map(normalizeHeader);
+    const findSessionUserInRows = (rows: any[][]) => {
+      if (!Array.isArray(rows) || rows.length < 2) return null;
+      const rawHeaders: string[] = rows[0].map(h => String(h || '').trim());
+      const headerNorms = rawHeaders.map(normalizeHeader);
 
-    const findCol = (...keywords: string[]) => {
-      return headerNorms.findIndex(h => {
-        return keywords.some(k => {
-          const kNorm = normalizeHeader(k);
-          return h === kNorm || h.includes(kNorm);
+      const findCol = (...keywords: string[]) => {
+        return headerNorms.findIndex(h => {
+          return keywords.some(k => {
+            const kNorm = normalizeHeader(k);
+            return h === kNorm || h.includes(kNorm);
+          });
         });
-      });
-    };
+      };
 
-    const colIdx = {
-      userId: findCol('userid', 'user_id', 'uid'),
-      password: findCol('password', 'pass', 'katasandi', 'sandi'),
-      nama: findCol('nama', 'name'),
-      email: findCol('email'),
-      role: findCol('role', 'peran', 'jabatan'),
-      managerEmail: findCol('manageremail', 'manager_email', 'atasan', 'approver'),
-      divisi: findCol('divisi', 'division'),
-      subDivisi: findCol('subdivisi', 'subdivision'),
-      aksesBBM: findCol('aksesbbm', 'bbm'),
-      mobile: findCol('mobile'),
-      deviceId: findCol('deviceid', 'device_id'),
-      fotoProfile: findCol('fotoprofile', 'fotoprofileurl', 'photo'),
-      fotoProfileFileId: findCol('fotoprofilefileid', 'photofileid', 'fileid'),
-      pushSubscriptions: findCol('pushsubscriptions', 'pushsubscription', 'subscription'),
-      isSupervisor: findCol('issupervisor', 'supervisor')
-    };
+      const colIdx = {
+        userId: findCol('userid', 'user_id', 'uid'),
+        password: findCol('password', 'pass', 'katasandi', 'sandi'),
+        nama: findCol('nama', 'name'),
+        email: findCol('email'),
+        role: findCol('role', 'peran', 'jabatan'),
+        managerEmail: findCol('manageremail', 'manager_email', 'atasan', 'approver'),
+        divisi: findCol('divisi', 'division'),
+        subDivisi: findCol('subdivisi', 'subdivision'),
+        aksesBBM: findCol('aksesbbm', 'bbm'),
+        mobile: findCol('mobile'),
+        deviceId: findCol('deviceid', 'device_id'),
+        fotoProfile: findCol('fotoprofile', 'fotoprofileurl', 'photo'),
+        fotoProfileFileId: findCol('fotoprofilefileid', 'photofileid', 'fileid'),
+        pushSubscriptions: findCol('pushsubscriptions', 'pushsubscription', 'subscription'),
+        isSupervisor: findCol('issupervisor', 'supervisor')
+      };
 
-    let foundUser: any = null;
-    for (let i = 1; i < values.length; i++) {
-      const row = values[i];
-      if (!row || row.length === 0) continue;
+      for (let i = 1; i < rows.length; i++) {
+        const row = rows[i];
+        if (!row || row.length === 0) continue;
 
-      const rawEmail = (colIdx.email !== -1 && row[colIdx.email] !== undefined ? String(row[colIdx.email]) : '').trim();
-      const rawUserId = (colIdx.userId !== -1 && row[colIdx.userId] !== undefined ? String(row[colIdx.userId]) : '').trim();
-      const uEmail = rawEmail.toLowerCase();
-      const uId = (rawUserId || (rawEmail ? rawEmail.split('@')[0] : '')).toLowerCase();
+        const rawEmail = (colIdx.email !== -1 && row[colIdx.email] !== undefined ? String(row[colIdx.email]) : '').trim();
+        const rawUserId = (colIdx.userId !== -1 && row[colIdx.userId] !== undefined ? String(row[colIdx.userId]) : '').trim();
+        const uEmail = rawEmail.toLowerCase();
+        const uId = (rawUserId || (rawEmail ? rawEmail.split('@')[0] : '')).toLowerCase();
 
-      if ((uId && uId === cleanTargetId) || (uEmail && uEmail === cleanTargetId)) {
-        const rawRole = (colIdx.role !== -1 && row[colIdx.role] !== undefined ? String(row[colIdx.role]) : '').trim().toUpperCase();
-        let roleVal: Role = Role.USER;
-        if (rawRole === 'ADMIN' || rawRole === 'ADMINISTRATOR') {
-          roleVal = Role.ADMINISTRATOR;
-        } else if (rawRole === 'FINANCE' || rawRole === 'KEUANGAN') {
-          roleVal = Role.FINANCE;
-        } else if (rawRole === 'MANAGER') {
-          roleVal = Role.MANAGER;
-        } else if (rawRole === 'DIREKTUR' || rawRole === 'DIRECTOR') {
-          roleVal = Role.DIREKTUR;
+        if ((uId && uId === cleanTargetId) || (uEmail && uEmail === cleanTargetId)) {
+          const rawRole = (colIdx.role !== -1 && row[colIdx.role] !== undefined ? String(row[colIdx.role]) : '').trim().toUpperCase();
+          let roleVal: Role = Role.USER;
+          if (rawRole === 'ADMIN' || rawRole === 'ADMINISTRATOR') {
+            roleVal = Role.ADMINISTRATOR;
+          } else if (rawRole === 'FINANCE' || rawRole === 'KEUANGAN') {
+            roleVal = Role.FINANCE;
+          } else if (rawRole === 'MANAGER') {
+            roleVal = Role.MANAGER;
+          } else if (rawRole === 'DIREKTUR' || rawRole === 'DIRECTOR') {
+            roleVal = Role.DIREKTUR;
+          }
+
+          const rawAksesBBM = colIdx.aksesBBM !== -1 && row[colIdx.aksesBBM] !== undefined ? String(row[colIdx.aksesBBM]).trim().toUpperCase() : '';
+          const isAksesBBM = rawAksesBBM === 'TRUE' || rawAksesBBM === 'YA' || rawAksesBBM === '1';
+
+          const rawMobile = colIdx.mobile !== -1 && row[colIdx.mobile] !== undefined ? String(row[colIdx.mobile]).trim().toUpperCase() : '';
+          const isMobile = rawMobile === 'TRUE' || rawMobile === 'YA' || rawMobile === '1';
+
+          const rawSubDiv = (colIdx.subDivisi !== -1 && row[colIdx.subDivisi] !== undefined ? String(row[colIdx.subDivisi]) : '').trim();
+          const subUpper = rawSubDiv.toUpperCase();
+          const cleanSubDiv = (subUpper === 'TRUE' || subUpper === 'FALSE' || subUpper === 'YA' || subUpper === 'TIDAK' || subUpper === '1' || subUpper === '0' || subUpper === 'NULL' || subUpper === 'UNDEFINED' || subUpper === '-') ? '' : rawSubDiv;
+
+          const supIdx = colIdx.isSupervisor !== -1 ? colIdx.isSupervisor : 15;
+          const rawSup = supIdx < row.length && row[supIdx] !== undefined ? String(row[supIdx]).trim().toUpperCase() : '';
+          const isSupervisor = ['TRUE', 'YA', 'YES', '1', 'BENAR', 'Y', 'AKTIF', 'ACTIVE'].includes(rawSup);
+
+          return {
+            userId: rawUserId || (rawEmail ? rawEmail.split('@')[0] : ''),
+            nama: (colIdx.nama !== -1 && row[colIdx.nama] !== undefined ? String(row[colIdx.nama]) : '').trim(),
+            email: rawEmail,
+            role: roleVal,
+            managerEmail: (colIdx.managerEmail !== -1 && row[colIdx.managerEmail] !== undefined ? String(row[colIdx.managerEmail]) : '').trim(),
+            divisi: (colIdx.divisi !== -1 && row[colIdx.divisi] !== undefined ? String(row[colIdx.divisi]) : '').trim(),
+            subDivisi: cleanSubDiv,
+            aksesBBM: isAksesBBM,
+            mobile: isMobile,
+            deviceId: (colIdx.deviceId !== -1 && row[colIdx.deviceId] !== undefined ? String(row[colIdx.deviceId]) : '').trim(),
+            fotoProfile: (colIdx.fotoProfile !== -1 && row[colIdx.fotoProfile] !== undefined ? String(row[colIdx.fotoProfile]) : '').trim(),
+            fotoProfileFileId: (colIdx.fotoProfileFileId !== -1 && row[colIdx.fotoProfileFileId] !== undefined ? String(row[colIdx.fotoProfileFileId]) : '').trim(),
+            pushSubscriptions: (colIdx.pushSubscriptions !== -1 && row[colIdx.pushSubscriptions] !== undefined ? String(row[colIdx.pushSubscriptions]) : '').trim(),
+            isSupervisor,
+            password: ''
+          };
         }
+      }
+      return null;
+    };
 
-        const rawAksesBBM = colIdx.aksesBBM !== -1 && row[colIdx.aksesBBM] !== undefined ? String(row[colIdx.aksesBBM]).trim().toUpperCase() : '';
-        const isAksesBBM = rawAksesBBM === 'TRUE' || rawAksesBBM === 'YA' || rawAksesBBM === '1';
+    let foundUser = findSessionUserInRows(values);
 
-        const rawMobile = colIdx.mobile !== -1 && row[colIdx.mobile] !== undefined ? String(row[colIdx.mobile]).trim().toUpperCase() : '';
-        const isMobile = rawMobile === 'TRUE' || rawMobile === 'YA' || rawMobile === '1';
-
-        const rawSubDiv = (colIdx.subDivisi !== -1 && row[colIdx.subDivisi] !== undefined ? String(row[colIdx.subDivisi]) : '').trim();
-        const subUpper = rawSubDiv.toUpperCase();
-        const cleanSubDiv = (subUpper === 'TRUE' || subUpper === 'FALSE' || subUpper === 'YA' || subUpper === 'TIDAK' || subUpper === '1' || subUpper === '0' || subUpper === 'NULL' || subUpper === 'UNDEFINED' || subUpper === '-') ? '' : rawSubDiv;
-
-        const supIdx = colIdx.isSupervisor !== -1 ? colIdx.isSupervisor : 15;
-        const rawSup = supIdx < row.length && row[supIdx] !== undefined ? String(row[supIdx]).trim().toUpperCase() : '';
-        const isSupervisor = ['TRUE', 'YA', 'YES', '1', 'BENAR', 'Y', 'AKTIF', 'ACTIVE'].includes(rawSup);
-
-        foundUser = {
-          userId: rawUserId || (rawEmail ? rawEmail.split('@')[0] : ''),
-          nama: (colIdx.nama !== -1 && row[colIdx.nama] !== undefined ? String(row[colIdx.nama]) : '').trim(),
-          email: rawEmail,
-          role: roleVal,
-          managerEmail: (colIdx.managerEmail !== -1 && row[colIdx.managerEmail] !== undefined ? String(row[colIdx.managerEmail]) : '').trim(),
-          divisi: (colIdx.divisi !== -1 && row[colIdx.divisi] !== undefined ? String(row[colIdx.divisi]) : '').trim(),
-          subDivisi: cleanSubDiv,
-          aksesBBM: isAksesBBM,
-          mobile: isMobile,
-          deviceId: (colIdx.deviceId !== -1 && row[colIdx.deviceId] !== undefined ? String(row[colIdx.deviceId]) : '').trim(),
-          fotoProfile: (colIdx.fotoProfile !== -1 && row[colIdx.fotoProfile] !== undefined ? String(row[colIdx.fotoProfile]) : '').trim(),
-          fotoProfileFileId: (colIdx.fotoProfileFileId !== -1 && row[colIdx.fotoProfileFileId] !== undefined ? String(row[colIdx.fotoProfileFileId]) : '').trim(),
-          pushSubscriptions: (colIdx.pushSubscriptions !== -1 && row[colIdx.pushSubscriptions] !== undefined ? String(row[colIdx.pushSubscriptions]) : '').trim(),
-          isSupervisor,
-          password: ''
-        };
-        break;
+    // Zero-lockout safety net: if session user wasn't in permanent cache (e.g. just added in Google Sheets),
+    // re-fetch live Users sheet once before rejecting.
+    if (usedCache && !foundUser) {
+      const liveRes = await fetchLiveUsersSheetRowsDeduped(spreadsheetId);
+      if (liveRes.ok && liveRes.values && liveRes.values.length >= 2) {
+        foundUser = findSessionUserInRows(liveRes.values);
       }
     }
 

@@ -34,11 +34,15 @@ import {
 } from './usageRoutes.js';
 import type { UsageReportItem } from '../types.js';
 import { activityRouter } from './activityRoutes.js';
-import { authRouter } from './authRoutes.js';
+import { authRouter, invalidateUsersSheetCache } from './authRoutes.js';
 import { kategoriLaporanRouter } from './kategoriLaporanRoutes.js';
 import { archiveRouter } from './archiveRoutes.js';
 import { orphanCleanupRouter } from './orphanCleanupRoutes.js';
-import { syncRouter, invalidateServerSyncCache } from './syncRoutes.js';
+import {
+  syncRouter,
+  invalidateServerSyncCache,
+  getMasterCacheVersions
+} from './syncRoutes.js';
 import {
   getFewShotKategoriPromptBlock,
   syncKategoriLaporanForUsageItem
@@ -568,21 +572,26 @@ expressApp.get('/api/health', (req, res) => {
 });
 
 // Centralized Database & Folder Config Endpoints
-const handleGetConfig = (req: express.Request, res: express.Response) => {
+const handleGetConfig = async (req: express.Request, res: express.Response) => {
   try {
     const config = readServerConfig();
-    // Vercel Edge CDN optimization: Cache response on Edge CDN for 24 hours (s-maxage=86400),
-    // stale-while-revalidate for 7 days (604800s). Allows instant Edge CDN serving with 0ms CPU.
-    // Automatically bypassed with 0ms delay when force=1 or no-cache header is sent.
+    const meta = await getMasterCacheVersions(config.spreadsheetId);
+    // Vercel Edge CDN optimization: Serve cached config from Edge CDN with 0ms Fluid Active CPU.
+    // 5-minute s-maxage keeps Admin Master Cache Refresh version stamps propagating rapidly with ~0ms CPU.
     const isBypass = req.query.force === '1' || req.headers['cache-control']?.includes('no-cache');
     if (isBypass) {
       res.setHeader('Cache-Control', 'no-store, max-age=0');
     } else {
-      res.setHeader('Cache-Control', 'public, max-age=1800, s-maxage=86400, stale-while-revalidate=604800');
+      res.setHeader('Cache-Control', 'public, max-age=300, s-maxage=300, stale-while-revalidate=3600');
     }
     res.json({
       success: true,
-      ...config
+      ...config,
+      masterCacheVersions: {
+        site: meta.site,
+        users: meta.users,
+        sheetTitles: meta.sheetTitles
+      }
     });
   } catch (error: any) {
     res.status(500).json({
@@ -607,6 +616,10 @@ const handlePostConfig = (req: express.Request, res: express.Response) => {
       driveFolderId: driveFolderId ? driveFolderId.trim() : undefined,
       updatedBy: userEmail || actorRole || 'ADMINISTRATOR'
     });
+
+    // Clear all permanent master & operational caches when global active spreadsheet switches
+    invalidateServerSyncCache(undefined, undefined, { includeMaster: true, includeTitles: true });
+    invalidateUsersSheetCache();
 
     res.json({
       success: true,

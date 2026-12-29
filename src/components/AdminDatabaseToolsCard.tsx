@@ -23,7 +23,10 @@ import {
   ShieldAlert,
   Image as ImageIcon,
   Link2,
-  Eye
+  Eye,
+  Layers,
+  Users,
+  MapPin
 } from 'lucide-react';
 import { useBackHandler } from '../hooks/useBackHandler';
 import { AdminBackupCard } from './AdminBackupCard';
@@ -41,7 +44,11 @@ import {
   DRIVE_FOLDER_ID,
   fetchGlobalConfig,
   updateGlobalConfig,
-  GlobalAppConfigResponse
+  GlobalAppConfigResponse,
+  fetchAdminMasterCacheStatus,
+  refreshAdminMasterCache,
+  MasterCacheStatusSummary,
+  MasterCacheTarget
 } from '../lib/googleApi';
 
 interface AdminDatabaseToolsCardProps {
@@ -50,6 +57,7 @@ interface AdminDatabaseToolsCardProps {
   driveFolderId?: string | null;
   adminEmail?: string;
   onConfigUpdated?: (newSheetId: string, newFolderId: string) => void;
+  onMasterCacheRefreshed?: () => void;
 }
 
 export const AdminDatabaseToolsCard: React.FC<AdminDatabaseToolsCardProps> = ({
@@ -57,7 +65,8 @@ export const AdminDatabaseToolsCard: React.FC<AdminDatabaseToolsCardProps> = ({
   spreadsheetId,
   driveFolderId,
   adminEmail = 'admin@depotel.co.id',
-  onConfigUpdated
+  onConfigUpdated,
+  onMasterCacheRefreshed
 }) => {
   // Modal States
   const [isBackupModalOpen, setIsBackupModalOpen] = useState(false);
@@ -65,11 +74,27 @@ export const AdminDatabaseToolsCard: React.FC<AdminDatabaseToolsCardProps> = ({
   const [isPhotoMigrationModalOpen, setIsPhotoMigrationModalOpen] = useState(false);
   const [isStatusInfoModalOpen, setIsStatusInfoModalOpen] = useState(false);
   const [isLastBackupDetailModalOpen, setIsLastBackupDetailModalOpen] = useState(false);
+  const [isMasterCacheModalOpen, setIsMasterCacheModalOpen] = useState(false);
+
+  // Permanent Master Cache States (SiteID, Users, Nama Tab)
+  const [masterCacheStatus, setMasterCacheStatus] = useState<MasterCacheStatusSummary | null>(null);
+  const [isLoadingMasterCache, setIsLoadingMasterCache] = useState(false);
+  const [refreshingMasterTarget, setRefreshingMasterTarget] = useState<'all' | MasterCacheTarget | null>(null);
+  const [masterCacheMsg, setMasterCacheMsg] = useState<string | null>(null);
+  const [masterCacheErr, setMasterCacheErr] = useState<string | null>(null);
 
   useBackHandler(
     isLastBackupDetailModalOpen,
     () => setIsLastBackupDetailModalOpen(false),
     'admin-last-backup-detail-modal'
+  );
+
+  useBackHandler(
+    isMasterCacheModalOpen,
+    () => {
+      if (!refreshingMasterTarget) setIsMasterCacheModalOpen(false);
+    },
+    'admin-master-cache-modal'
   );
 
   // Server Config State
@@ -125,6 +150,54 @@ export const AdminDatabaseToolsCard: React.FC<AdminDatabaseToolsCardProps> = ({
       console.warn('Gagal memuat status hasil backup terakhir:', err);
     } finally {
       setIsLoadingMirrorStatus(false);
+    }
+  };
+
+  const loadMasterCacheStatus = async (targetSheetId?: string) => {
+    setIsLoadingMasterCache(true);
+    setMasterCacheErr(null);
+    try {
+      const res = await fetchAdminMasterCacheStatus(targetSheetId || currentActiveSheet);
+      setMasterCacheStatus(res.masterCache);
+    } catch (err: any) {
+      setMasterCacheErr(err?.message || 'Gagal memuat status cache master dari server.');
+    } finally {
+      setIsLoadingMasterCache(false);
+    }
+  };
+
+  const handleOpenMasterCacheModal = () => {
+    setMasterCacheMsg(null);
+    setMasterCacheErr(null);
+    setIsMasterCacheModalOpen(true);
+    void loadMasterCacheStatus(currentActiveSheet);
+  };
+
+  const handleRefreshMasterCache = async (target: 'all' | MasterCacheTarget) => {
+    setRefreshingMasterTarget(target);
+    setMasterCacheMsg(null);
+    setMasterCacheErr(null);
+    try {
+      const targets: MasterCacheTarget[] =
+        target === 'all' ? ['site', 'users', 'sheetTitles'] : [target];
+      const res = await refreshAdminMasterCache(targets, currentActiveSheet);
+      setMasterCacheStatus(res.masterCache);
+      const labelMap: Record<MasterCacheTarget, string> = {
+        site: 'SiteID',
+        users: 'Users',
+        sheetTitles: 'Struktur Nama Tab'
+      };
+      const refreshedLabels = targets.map((t) => labelMap[t]).join(', ');
+      setMasterCacheMsg(
+        `Cache permanen ${refreshedLabels} berhasil diperbarui dari Google Sheets dan langsung aktif untuk seluruh pengguna.`
+      );
+      if (onMasterCacheRefreshed) {
+        onMasterCacheRefreshed();
+      }
+    } catch (err: any) {
+      setMasterCacheErr(err?.message || 'Gagal menyegarkan cache master dari Google Sheets.');
+    } finally {
+      setRefreshingMasterTarget(null);
     }
   };
 
@@ -275,6 +348,16 @@ export const AdminDatabaseToolsCard: React.FC<AdminDatabaseToolsCardProps> = ({
           >
             <ImageIcon className="w-3.5 h-3.5" />
             <span>Migrasi Foto</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={handleOpenMasterCacheModal}
+            className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-full text-xs font-bold transition-all cursor-pointer border border-teal-300/80 bg-teal-50 text-teal-800 hover:bg-teal-600 hover:text-white hover:border-teal-600 shadow-2xs"
+            id="badge-tools-db-master-cache"
+          >
+            <Layers className="w-3.5 h-3.5" />
+            <span>Refresh Cache Master</span>
           </button>
 
           <button
@@ -1138,6 +1221,240 @@ export const AdminDatabaseToolsCard: React.FC<AdminDatabaseToolsCardProps> = ({
               </div>
             );
           })(),
+          document.body
+        )}
+
+      {/* Modal Kelola & Refresh Cache Master Permanen (Khusus Administrator) */}
+      {isMasterCacheModalOpen &&
+        createPortal(
+          <div
+            className="fixed inset-0 z-[100000] flex items-center justify-center p-3 sm:p-4 bg-slate-900/60 backdrop-blur-xs overflow-y-auto animate-fade-in"
+            onClick={(e) => {
+              if (e.target === e.currentTarget && !refreshingMasterTarget) {
+                setIsMasterCacheModalOpen(false);
+              }
+            }}
+          >
+            <div
+              className="bg-white w-full max-w-2xl rounded-3xl shadow-2xl border border-slate-200 overflow-hidden flex flex-col max-h-[92vh] my-auto animate-in fade-in zoom-in-95 duration-150"
+              onClick={(e) => e.stopPropagation()}
+              id="admin-master-cache-modal"
+            >
+              {/* Header */}
+              <div className="bg-gradient-to-r from-teal-700 to-emerald-700 p-4 sm:p-5 text-white flex items-center justify-between gap-3 shrink-0">
+                <div className="flex items-center gap-3">
+                  <div className="w-10 h-10 rounded-xl bg-white/15 flex items-center justify-center shrink-0">
+                    <Layers className="w-5 h-5 text-white" />
+                  </div>
+                  <div>
+                    <h3 className="font-display font-bold text-sm sm:text-base">
+                      Cache Master Permanen Server
+                    </h3>
+                    <p className="text-[11px] text-teal-100">
+                      Refresh manual khusus Administrator setelah perubahan SiteID, Users, atau struktur tab di Google Sheets.
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => !refreshingMasterTarget && setIsMasterCacheModalOpen(false)}
+                  disabled={Boolean(refreshingMasterTarget)}
+                  className="text-white/80 hover:text-white p-1.5 rounded-lg hover:bg-white/10 transition-colors cursor-pointer disabled:opacity-50"
+                  title="Tutup"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+
+              {/* Body */}
+              <div className="p-4 sm:p-5 overflow-y-auto space-y-4 text-xs">
+                <div className="p-3 rounded-2xl bg-teal-50/80 border border-teal-200 text-teal-900 flex items-start gap-2.5">
+                  <Info className="w-4 h-4 text-teal-700 shrink-0 mt-0.5" />
+                  <div className="space-y-1 text-[11px] leading-relaxed">
+                    <p className="font-bold">Cara Kerja Cache Master Permanen:</p>
+                    <p>
+                      Data <strong>SiteID</strong>, <strong>Users</strong>, dan <strong>Struktur Nama Tab</strong> disimpan permanen di server agar hemat kuota Google Sheets API. Perubahan <strong>Users</strong> melalui aplikasi (termasuk Device Binding &amp; Reset Device ID) tetap menyegarkan cache secara otomatis, sedangkan edit manual langsung di Google Sheets dapat disegarkan melalui tombol di bawah ini.
+                    </p>
+                  </div>
+                </div>
+
+                {masterCacheErr && (
+                  <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 flex items-start gap-2">
+                    <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                    <span>{masterCacheErr}</span>
+                  </div>
+                )}
+
+                {masterCacheMsg && (
+                  <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 flex items-start gap-2">
+                    <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+                    <span>{masterCacheMsg}</span>
+                  </div>
+                )}
+
+                {isLoadingMasterCache && !masterCacheStatus ? (
+                  <div className="py-8 flex flex-col items-center justify-center gap-2 text-slate-500">
+                    <Loader2 className="w-6 h-6 animate-spin text-teal-600" />
+                    <span>Memuat status cache master...</span>
+                  </div>
+                ) : (
+                  <div className="space-y-3">
+                    {/* 1. Sheet SiteID */}
+                    <div className="p-3.5 rounded-2xl border border-slate-200 bg-slate-50/70 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                      <div className="flex items-start gap-3 min-w-0">
+                        <div className="w-9 h-9 rounded-xl bg-emerald-100 text-emerald-700 flex items-center justify-center shrink-0">
+                          <MapPin className="w-4 h-4" />
+                        </div>
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span className="font-bold text-slate-900 text-xs">Sheet SiteID</span>
+                            <span
+                              className={`text-[10px] font-bold px-2 py-0.5 rounded-full border ${
+                                masterCacheStatus?.site.cached
+                                  ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                  : 'bg-amber-50 text-amber-700 border-amber-200'
+                              }`}
+                            >
+                              {masterCacheStatus?.site.cached
+                                ? `${masterCacheStatus.site.count.toLocaleString('id-ID')} Site Tersimpan`
+                                : 'Belum Dimuat'}
+                            </span>
+                          </div>
+                          <p className="text-[11px] text-slate-500 mt-0.5">
+                            {masterCacheStatus?.site.updatedAt
+                              ? `Terakhir diperbarui: ${formatBackupTimestamp(new Date(masterCacheStatus.site.updatedAt).toISOString())}`
+                              : 'Akan otomatis dimuat saat sinkronisasi atau klik Refresh.'}
+                          </p>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void handleRefreshMasterCache('site')}
+                        disabled={Boolean(refreshingMasterTarget)}
+                        id="btn-refresh-master-site"
+                        className="px-3.5 py-2 rounded-xl bg-white hover:bg-emerald-600 hover:text-white border border-emerald-300 text-emerald-800 font-bold text-xs inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50 shrink-0"
+                      >
+                        <RefreshCw className={`w-3.5 h-3.5 ${refreshingMasterTarget === 'site' || refreshingMasterTarget === 'all' ? 'animate-spin' : ''}`} />
+                        <span>{refreshingMasterTarget === 'site' ? 'Menyegarkan...' : 'Refresh SiteID'}</span>
+                      </button>
+                    </div>
+
+                    {/* 2. Sheet Users */}
+                    <div className="p-3.5 rounded-2xl border border-slate-200 bg-slate-50/70 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                      <div className="flex items-start gap-3 min-w-0">
+                        <div className="w-9 h-9 rounded-xl bg-indigo-100 text-indigo-700 flex items-center justify-center shrink-0">
+                          <Users className="w-4 h-4" />
+                        </div>
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span className="font-bold text-slate-900 text-xs">Sheet Users</span>
+                            <span
+                              className={`text-[10px] font-bold px-2 py-0.5 rounded-full border ${
+                                masterCacheStatus?.users.cached
+                                  ? 'bg-indigo-50 text-indigo-700 border-indigo-200'
+                                  : 'bg-amber-50 text-amber-700 border-amber-200'
+                              }`}
+                            >
+                              {masterCacheStatus?.users.cached
+                                ? `${masterCacheStatus.users.count.toLocaleString('id-ID')} Akun Tersimpan`
+                                : 'Belum Dimuat'}
+                            </span>
+                          </div>
+                          <p className="text-[11px] text-slate-500 mt-0.5">
+                            {masterCacheStatus?.users.updatedAt
+                              ? `Terakhir diperbarui: ${formatBackupTimestamp(new Date(masterCacheStatus.users.updatedAt).toISOString())}`
+                              : 'Akan otomatis dimuat saat login/sinkronisasi atau klik Refresh.'}
+                          </p>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void handleRefreshMasterCache('users')}
+                        disabled={Boolean(refreshingMasterTarget)}
+                        id="btn-refresh-master-users"
+                        className="px-3.5 py-2 rounded-xl bg-white hover:bg-indigo-600 hover:text-white border border-indigo-300 text-indigo-800 font-bold text-xs inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50 shrink-0"
+                      >
+                        <RefreshCw className={`w-3.5 h-3.5 ${refreshingMasterTarget === 'users' || refreshingMasterTarget === 'all' ? 'animate-spin' : ''}`} />
+                        <span>{refreshingMasterTarget === 'users' ? 'Menyegarkan...' : 'Refresh Users'}</span>
+                      </button>
+                    </div>
+
+                    {/* 3. Struktur Nama Tab */}
+                    <div className="p-3.5 rounded-2xl border border-slate-200 bg-slate-50/70 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                      <div className="flex items-start gap-3 min-w-0">
+                        <div className="w-9 h-9 rounded-xl bg-sky-100 text-sky-700 flex items-center justify-center shrink-0">
+                          <FileSpreadsheet className="w-4 h-4" />
+                        </div>
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span className="font-bold text-slate-900 text-xs">Struktur Nama Tab</span>
+                            <span
+                              className={`text-[10px] font-bold px-2 py-0.5 rounded-full border ${
+                                masterCacheStatus?.sheetTitles.cached
+                                  ? 'bg-sky-50 text-sky-700 border-sky-200'
+                                  : 'bg-amber-50 text-amber-700 border-amber-200'
+                              }`}
+                            >
+                              {masterCacheStatus?.sheetTitles.cached
+                                ? `${masterCacheStatus.sheetTitles.count} Tab Terdaftar`
+                                : 'Belum Dimuat'}
+                            </span>
+                          </div>
+                          <p className="text-[11px] text-slate-500 mt-0.5">
+                            {masterCacheStatus?.sheetTitles.updatedAt
+                              ? `Terakhir diperbarui: ${formatBackupTimestamp(new Date(masterCacheStatus.sheetTitles.updatedAt).toISOString())}`
+                              : 'Akan otomatis dimuat saat sinkronisasi atau klik Refresh.'}
+                          </p>
+                          {masterCacheStatus?.sheetTitles.titles && masterCacheStatus.sheetTitles.titles.length > 0 && (
+                            <p className="text-[10px] text-slate-400 mt-1 truncate" title={masterCacheStatus.sheetTitles.titles.join(', ')}>
+                              Tab: {masterCacheStatus.sheetTitles.titles.join(', ')}
+                            </p>
+                          )}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void handleRefreshMasterCache('sheetTitles')}
+                        disabled={Boolean(refreshingMasterTarget)}
+                        id="btn-refresh-master-titles"
+                        className="px-3.5 py-2 rounded-xl bg-white hover:bg-sky-600 hover:text-white border border-sky-300 text-sky-800 font-bold text-xs inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50 shrink-0"
+                      >
+                        <RefreshCw className={`w-3.5 h-3.5 ${refreshingMasterTarget === 'sheetTitles' || refreshingMasterTarget === 'all' ? 'animate-spin' : ''}`} />
+                        <span>{refreshingMasterTarget === 'sheetTitles' ? 'Menyegarkan...' : 'Refresh Nama Tab'}</span>
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* Footer */}
+              <div className="p-4 bg-slate-50 border-t border-slate-200 flex items-center justify-between gap-2 flex-wrap">
+                <button
+                  type="button"
+                  onClick={() => void handleRefreshMasterCache('all')}
+                  disabled={Boolean(refreshingMasterTarget)}
+                  id="btn-refresh-master-all"
+                  className="px-4 py-2 rounded-xl bg-teal-600 hover:bg-teal-700 text-white font-bold text-xs inline-flex items-center gap-2 shadow-sm shadow-teal-200 transition-all cursor-pointer disabled:opacity-50"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${refreshingMasterTarget === 'all' ? 'animate-spin' : ''}`} />
+                  <span>
+                    {refreshingMasterTarget === 'all'
+                      ? 'Menyegarkan Semua Cache Master...'
+                      : 'Refresh Semua Cache Master'}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => !refreshingMasterTarget && setIsMasterCacheModalOpen(false)}
+                  disabled={Boolean(refreshingMasterTarget)}
+                  className="px-5 py-2 rounded-xl bg-slate-800 hover:bg-slate-900 text-white font-bold text-xs transition-all cursor-pointer disabled:opacity-50"
+                >
+                  Tutup
+                </button>
+              </div>
+            </div>
+          </div>,
           document.body
         )}
     </div>
