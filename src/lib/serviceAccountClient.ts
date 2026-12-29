@@ -12,9 +12,35 @@ export interface ServiceAccountStatus {
   serviceAccountEmail: string | null;
 }
 
+const SESSION_SA_TOKEN_KEY = 'op_sa_token_session_v1';
+
 let cachedServiceToken: string | null = null;
 let cachedTokenExpiry = 0;
+let cachedServiceEmail = '';
 let inFlightTokenPromise: Promise<{ token: string; email: string } | null> | null = null;
+
+function hydrateTokenFromSessionStorage(): void {
+  if (cachedServiceToken && cachedTokenExpiry > Date.now() + 120000) return;
+  try {
+    if (typeof sessionStorage === 'undefined') return;
+    const raw = sessionStorage.getItem(SESSION_SA_TOKEN_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw);
+    if (
+      parsed &&
+      typeof parsed.token === 'string' &&
+      parsed.token.length > 20 &&
+      typeof parsed.expiresAt === 'number' &&
+      parsed.expiresAt > Date.now() + 120000
+    ) {
+      cachedServiceToken = parsed.token;
+      cachedTokenExpiry = parsed.expiresAt;
+      cachedServiceEmail = typeof parsed.email === 'string' ? parsed.email : '';
+    } else {
+      sessionStorage.removeItem(SESSION_SA_TOKEN_KEY);
+    }
+  } catch {}
+}
 
 /**
  * Invalidates the cached token, forcing the next call to fetch a fresh token.
@@ -22,12 +48,19 @@ let inFlightTokenPromise: Promise<{ token: string; email: string } | null> | nul
 export function invalidateServiceAccountToken(): void {
   cachedServiceToken = null;
   cachedTokenExpiry = 0;
+  cachedServiceEmail = '';
+  try {
+    if (typeof sessionStorage !== 'undefined') {
+      sessionStorage.removeItem(SESSION_SA_TOKEN_KEY);
+    }
+  } catch {}
 }
 
 /**
  * Returns true if no Service Account token is cached or it is within 2 minutes of expiry.
  */
 export function isServiceAccountTokenExpired(): boolean {
+  hydrateTokenFromSessionStorage();
   return !cachedServiceToken || cachedTokenExpiry <= Date.now() + 120000;
 }
 
@@ -36,21 +69,29 @@ export function isServiceAccountTokenExpired(): boolean {
  * Safe to use before Google API calls without interfering with personal OAuth tokens.
  */
 export function isServiceAccountTokenStale(): boolean {
+  hydrateTokenFromSessionStorage();
   return Boolean(cachedServiceToken) && cachedTokenExpiry <= Date.now() + 120000;
 }
 
 /**
  * Retrieves a valid OAuth token from the Service Account backend.
- * Automatically caches for up to 50 minutes before requesting a fresh one.
+ * Automatically caches in RAM + sessionStorage for up to 50 minutes so tab reloads avoid redundant
+ * /api/google/token and Google Token Service API calls (automatically cleared when tab/browser closes).
  * Deduplicates simultaneous calls to prevent duplicate token requests.
  */
 export async function fetchServiceAccountToken(forceRefresh = false): Promise<{ token: string; email: string } | null> {
   const now = Date.now();
   if (forceRefresh) {
     invalidateServiceAccountToken();
-  } else if (cachedServiceToken && cachedTokenExpiry > now + 120000) {
-    const email = localStorage.getItem('op_service_account_email') || 'service-account@google.iam.gserviceaccount.com';
-    return { token: cachedServiceToken, email };
+  } else {
+    hydrateTokenFromSessionStorage();
+    if (cachedServiceToken && cachedTokenExpiry > now + 120000) {
+      const email =
+        cachedServiceEmail ||
+        (typeof localStorage !== 'undefined' ? localStorage.getItem('op_service_account_email') : '') ||
+        'service-account@google.iam.gserviceaccount.com';
+      return { token: cachedServiceToken, email };
+    }
   }
 
   if (inFlightTokenPromise) {
@@ -63,10 +104,24 @@ export async function fetchServiceAccountToken(forceRefresh = false): Promise<{ 
       const data = await res.json().catch(() => ({}));
       const validToken = data.accessToken || data.token;
       if (res.ok && data.success && validToken) {
+        const resolvedEmail = data.serviceAccountEmail || 'service-account@google.iam.gserviceaccount.com';
         cachedServiceToken = validToken;
         cachedTokenExpiry = Date.now() + 3000 * 1000; // ~50 minutes
+        cachedServiceEmail = resolvedEmail;
+        try {
+          if (typeof sessionStorage !== 'undefined') {
+            sessionStorage.setItem(
+              SESSION_SA_TOKEN_KEY,
+              JSON.stringify({
+                token: validToken,
+                expiresAt: cachedTokenExpiry,
+                email: resolvedEmail
+              })
+            );
+          }
+        } catch {}
         if (typeof localStorage !== 'undefined') {
-          // In-Memory Token Model: purge any legacy access tokens from storage
+          // Session-Scoped Token Model: purge any legacy persistent access tokens from localStorage
           try {
             localStorage.removeItem('g_access_token');
             localStorage.removeItem('g_token_timestamp');
@@ -83,7 +138,7 @@ export async function fetchServiceAccountToken(forceRefresh = false): Promise<{ 
         }
         return {
           token: validToken,
-          email: data.serviceAccountEmail || 'service-account@google.iam.gserviceaccount.com'
+          email: resolvedEmail
         };
       } else {
         const errMsg = data.error || `Server API /api/google/token mengembalikan HTTP ${res.status}`;

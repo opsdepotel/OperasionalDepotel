@@ -357,7 +357,8 @@ async function fetchFreshHistoryCache(spreadsheetId: string): Promise<CachedHist
     throw new Error('Google Auth token tidak tersedia di server environment variables.');
   }
 
-  const batchUrl = `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values:batchGet?ranges=Pengajuan&ranges=ItemReviewHistory`;
+  // Only Columns A..H (UID, UserEmail, ..., Status) are needed to classify active/closed/cancelled UIDs (>50% smaller payload & faster Vercel parse)
+  const batchUrl = `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values:batchGet?ranges=${encodeURIComponent('Pengajuan!A:H')}&ranges=ItemReviewHistory`;
   const res = await fetch(batchUrl, {
     cache: 'no-store',
     headers: {

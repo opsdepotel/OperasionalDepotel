@@ -1161,10 +1161,11 @@ export default function App() {
   ]);
 
   // Proactively register Web Push Subscription for active user if notification permission is granted
+  // Uses silentBackground deduplication so unchanged subscriptions make 0 server & 0 Google Sheets calls on reload.
   useEffect(() => {
     if (userProfile && userProfile.email && typeof window !== 'undefined' && 'Notification' in window) {
       if (Notification.permission === 'granted') {
-        subscribeToPushNotifications(userProfile).catch((err) => {
+        subscribeToPushNotifications(userProfile, { silentBackground: true }).catch((err) => {
           console.warn('[WebPush] Background registration error:', err);
         });
       }
@@ -1883,7 +1884,7 @@ export default function App() {
 
   const MANUAL_REFRESH_COOLDOWN_MS = 8_000;
   const SITE_SOFT_REFRESH_TTL_MS = 20 * 60 * 1000;
-  const ACTIVITY_SOFT_REFRESH_TTL_MS = 5 * 60 * 1000;
+  const ACTIVITY_SOFT_REFRESH_TTL_MS = 20 * 60 * 1000;
 
   type ManualRefreshOptions = {
     bypassCooldown?: boolean;
@@ -1918,11 +1919,9 @@ export default function App() {
         activeRole === Role.ADMINISTRATOR ||
         (userProfile?.role || '').toString().toUpperCase() === Role.ADMINISTRATOR;
 
-      // Instant server Users/Role cache invalidation (RAM + Firestore) when Administrator refreshes,
-      // ensuring direct manual edits in Google Sheets Users tab take effect immediately across instances.
-      if (isAdministrator) {
-        fetch('/api/auth/invalidate-users-cache', { method: 'POST' }).catch(() => {});
-      }
+      // Note: Permanent Users master cache is refreshed explicitly via Administrator's
+      // "Refresh Cache Master" tool (or automatically on saveUserProfile), so normal dashboard
+      // Refresh taps no longer invalidate Users cache for all clients.
 
       // Clear local client caches so UI reads fresh data without wiping shared server caches for other users
       invalidateClientActiveHistoriesCache();
@@ -4724,36 +4723,15 @@ export default function App() {
       );
     }
 
-    // Optimistically update activities state immediately, then sync full list in background if token is available
+    // Update activities state & local cache in-place without redundant full-sheet GET Activity
     setActivities(prev => {
       const exists = prev.some(a => a.id.toUpperCase() === savedActivity.id.toUpperCase());
-      const next = exists ? prev : [savedActivity, ...prev];
+      const next = exists
+        ? prev.map(a => (a.id.toUpperCase() === savedActivity.id.toUpperCase() ? savedActivity : a))
+        : [savedActivity, ...prev];
       safeSetJson('op_app_cached_activities', next, 30);
       return next;
     });
-
-    if (spreadsheetId) {
-      try {
-        if (!activeToken || isGoogleTokenExpired()) {
-          const saData = await fetchServiceAccountToken().catch(() => null);
-          if (saData?.token) {
-            activeToken = saData.token;
-            setToken(saData.token);
-          }
-        }
-        if (activeToken) {
-          const allActs = await fetchUserActivities(activeToken, spreadsheetId);
-          if (allActs.length > 0) {
-            const hasSaved = allActs.some(a => a.id.toUpperCase() === savedActivity.id.toUpperCase());
-            const mergedActs = hasSaved ? allActs : [savedActivity, ...allActs];
-            setActivities(mergedActs);
-            safeSetJson('op_app_cached_activities', mergedActs, 30);
-          }
-        }
-      } catch (fetchErr) {
-        console.warn('[handleSaveActivity] Post-save activity list refresh skipped:', fetchErr);
-      }
-    }
 
     // Seamless Background Auto-Bind check on activity submission
     if (userProfile && activeToken && spreadsheetId) {
@@ -4899,28 +4877,32 @@ export default function App() {
       }
     }
 
-    // Refresh activities state
-    try {
-      const allActs = await fetchUserActivities(activeToken, spreadsheetId);
-      setActivities(allActs);
-      safeSetJson('op_app_cached_activities', allActs, 30);
-    } catch (fetchErr) {
-      setActivities(prev => [newActivity, ...prev]);
-    }
+    // Update activities state & local cache in-place (avoids redundant full-table GET Activity)
+    setActivities(prev => {
+      const exists = prev.some(a => a.id.toUpperCase() === newActivity.id.toUpperCase());
+      const next = exists
+        ? prev.map(a => (a.id.toUpperCase() === newActivity.id.toUpperCase() ? newActivity : a))
+        : [newActivity, ...prev];
+      safeSetJson('op_app_cached_activities', next, 30);
+      return next;
+    });
   };
 
   const handleUpdateActivity = async (updatedActivity: UserActivity) => {
     const currentToken = token || 'mock_demo_token';
     const currentSheetId = spreadsheetId || 'mock_sheet_id';
 
-    // Optimistic UI state update
-    setActivities(prev => prev.map(a => a.id.toUpperCase() === updatedActivity.id.toUpperCase() ? { ...a, ...updatedActivity } : a));
+    // Optimistic UI state & cache update in-place
+    setActivities(prev => {
+      const next = prev.map(a =>
+        a.id.toUpperCase() === updatedActivity.id.toUpperCase() ? { ...a, ...updatedActivity } : a
+      );
+      safeSetJson('op_app_cached_activities', next, 30);
+      return next;
+    });
 
     try {
       await updateUserActivity(currentToken, currentSheetId, updatedActivity);
-      const allActs = await fetchUserActivities(currentToken, currentSheetId);
-      setActivities(allActs);
-      safeSetJson('op_app_cached_activities', allActs, 30);
     } catch (err) {
       console.error('Error updating activity in database:', err);
     }
@@ -4937,20 +4919,15 @@ export default function App() {
 
     try {
       await updateUserActivity(currentToken, currentSheetId, updatedActivity);
-      setActivities(prev =>
-        prev.map(a =>
+      setActivities(prev => {
+        const next = prev.map(a =>
           a.id.toUpperCase() === updatedActivity.id.toUpperCase()
             ? { ...a, backupVerified: true }
             : a
-        )
-      );
-      try {
-        const allActs = await fetchUserActivities(currentToken, currentSheetId);
-        setActivities(allActs);
-        safeSetJson('op_app_cached_activities', allActs, 30);
-      } catch (refreshErr) {
-        console.warn('Backup verified, but refresh activities failed:', refreshErr);
-      }
+        );
+        safeSetJson('op_app_cached_activities', next, 30);
+        return next;
+      });
     } catch (err: any) {
       const msg = String(err?.message || '');
       if (msg.includes('401') || msg.toLowerCase().includes('authentication credentials') || msg.toLowerCase().includes('unauthorized')) {
@@ -5293,16 +5270,6 @@ export default function App() {
         }
       }
 
-      if (itemsToBatchUpdate.length > 0) {
-        await batchUpdateUsageItems(currentToken, currentSheetId, itemsToBatchUpdate, {
-          reviewOnly: true
-        });
-      }
-
-      if (historyLogs.length > 0) {
-        await createBatchItemReviewHistories(currentToken, currentSheetId, historyLogs);
-      }
-
       const isReqTalangan = reqToUse.id.startsWith('OPT-') || 
                             reqToUse.id.startsWith('BBMDS') || 
                             reqToUse.id.startsWith('BBM_DurenSawit') || 
@@ -5337,7 +5304,21 @@ export default function App() {
         managerActionAmount: updatedManagerActionAmount,
         managerComment: updatedManagerComment
       };
-      await updateBudgetRequest(currentToken, currentSheetId, updatedReq);
+
+      // Commit Laporan review updates + parent Pengajuan status update together in 1 verify batchGet + 1 values:batchUpdate
+      if (itemsToBatchUpdate.length > 0) {
+        await batchUpdateUsageItems(currentToken, currentSheetId, itemsToBatchUpdate, {
+          reviewOnly: true,
+          updatedRequest: updatedReq
+        });
+      } else {
+        await updateBudgetRequest(currentToken, currentSheetId, updatedReq);
+      }
+
+      if (historyLogs.length > 0) {
+        await createBatchItemReviewHistories(currentToken, currentSheetId, historyLogs);
+      }
+
       return { updatedItemsMap, updatedReq };
     }, 'Gagal memproses review penggunaan.');
 
@@ -5418,9 +5399,10 @@ export default function App() {
   const handleCloseRequest = async (req: BudgetRequest) => {
     if (!token || !spreadsheetId) return;
 
-    // Anti race-condition guard: verify latest Laporan items in live database before closing
+    // Anti race-condition guard: verify latest Laporan items from real-time patched server cache before closing
+    // (avoids forcing a full-table Laporan re-read + Firestore gzip rewrite on every Closing)
     try {
-      const freshItems = await fetchUsageItemsForUid(token, spreadsheetId, req.id, { forceFresh: true });
+      const freshItems = await fetchUsageItemsForUid(token, spreadsheetId, req.id, { forceFresh: false });
       if (freshItems.length > 0) {
         const hasUnapprovedItem = freshItems.some(
           i => i.statusManager !== ItemStatus.APPROVED || i.statusAdmin !== ItemStatus.APPROVED

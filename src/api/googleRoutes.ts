@@ -405,21 +405,16 @@ googleAuthRouter.get('/photo-file/:fileId', async (req, res) => {
     }
 
     const serviceDrive = createLightDriveClient(authObj.auth);
-    
-    // Get metadata for content-type
-    const meta = await serviceDrive.files.get({
-      fileId,
-      fields: 'id, name, mimeType',
-      supportsAllDrives: true
-    }).catch(() => null);
 
+    // Single Drive API call: read Content-Type directly from the alt=media stream response (saves 50% Drive API calls)
     const streamRes = await serviceDrive.files.get(
       { fileId, alt: 'media', supportsAllDrives: true },
       { responseType: 'stream' }
     );
 
-    res.setHeader('Content-Type', meta?.data?.mimeType || 'image/jpeg');
-    res.setHeader('Cache-Control', 'public, max-age=3600');
+    const contentTypeHeader = streamRes.headers?.['content-type'];
+    res.setHeader('Content-Type', contentTypeHeader || 'image/jpeg');
+    res.setHeader('Cache-Control', 'public, max-age=86400, immutable');
     streamRes.data.pipe(res);
   } catch (err: any) {
     console.warn(`Could not serve photo binary for file ${req.params.fileId}:`, err?.message || err);

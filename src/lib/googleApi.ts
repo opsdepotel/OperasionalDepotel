@@ -1991,6 +1991,7 @@ export async function fetchBudgetRequestById(
 
   const firstAttempt = await fetchRowAtSheetIdx(rowIdx + 1);
   if (firstAttempt && firstAttempt.id.trim().toUpperCase() === cleanUid.toUpperCase()) {
+    markSheetRowLiveVerified(spreadsheetId, 'Pengajuan', cleanUid, rowIdx);
     return firstAttempt;
   }
 
@@ -2010,6 +2011,7 @@ export async function fetchBudgetRequestById(
     if (liveRowIdx === -1) return null;
     const liveAttempt = await fetchRowAtSheetIdx(liveRowIdx + 1);
     if (liveAttempt && liveAttempt.id.trim().toUpperCase() === cleanUid.toUpperCase()) {
+      markSheetRowLiveVerified(spreadsheetId, 'Pengajuan', cleanUid, liveRowIdx);
       return liveAttempt;
     }
     return liveAttempt;
@@ -2065,7 +2067,13 @@ export async function fetchProfiles(token: string, spreadsheetId: string): Promi
       throw new Error(`[Google Sheets HTTP ${res.status}] ${errTxt || res.statusText || 'Gagal membaca tabel Users'}`);
     }
     const data = await res.json();
-    return parseSheetRows<UserProfile>(USERS_HEADERS, data.values, mapToUserProfile);
+    const parsedProfiles = parseSheetRows<UserProfile>(USERS_HEADERS, data.values, mapToUserProfile);
+    if (parsedProfiles.length > 0) {
+      const serverMasterVersions = getKnownServerMasterVersions(spreadsheetId);
+      saveCachedVersionedUsers(spreadsheetId, Math.max(1, serverMasterVersions.users), parsedProfiles);
+      seedSheetRowIndexFromTable(spreadsheetId, 'Users', data.values || [], 'Email', ['email', 'userid']);
+    }
+    return parsedProfiles;
   });
 }
 
@@ -3874,13 +3882,64 @@ export async function createBudgetRequest(
 
 // OPTIMASI-2: Client in-memory Row Index Map & lastNonEmptyRow cache { `${spreadsheetId}:${sheetNameLower}` -> { rowsById, lastNonEmptyRow, seededAt } }
 const SHEET_ROW_INDEX_TTL_MS = 30 * 60 * 1000;
+const LIVE_VERIFIED_ROW_TTL_MS = 15 * 1000; // 15s short-lived live-verification window (eliminates immediate double-verify after fetchBudgetRequestById)
 const sheetRowIndexCache = new Map<
   string,
   { rowsById: Map<string, number>; lastNonEmptyRow: number; seededAt: number }
 >();
+const liveVerifiedRowCache = new Map<string, { rowIdx: number; verifiedAt: number }>();
 
 function getSheetRowIndexCacheKey(spreadsheetId: string, sheetName: string): string {
   return `${spreadsheetId}:${String(sheetName || '').trim().toLowerCase()}`;
+}
+
+function getLiveVerifiedRowKey(spreadsheetId: string, sheetName: string, targetValue: string): string {
+  return `${spreadsheetId}:${String(sheetName || '').trim().toLowerCase()}:${String(targetValue || '').trim().toUpperCase()}`;
+}
+
+function markSheetRowLiveVerified(
+  spreadsheetId: string,
+  sheetName: string,
+  targetValue: string,
+  rowIdx: number
+): void {
+  if (!spreadsheetId || !sheetName || !targetValue || !Number.isFinite(rowIdx) || rowIdx < 1) return;
+  liveVerifiedRowCache.set(getLiveVerifiedRowKey(spreadsheetId, sheetName, targetValue), {
+    rowIdx,
+    verifiedAt: Date.now()
+  });
+}
+
+function isSheetRowRecentlyLiveVerified(
+  spreadsheetId: string,
+  sheetName: string,
+  targetValue: string,
+  expectedRowIdx: number
+): boolean {
+  if (!spreadsheetId || !sheetName || !targetValue || expectedRowIdx < 1) return false;
+  const key = getLiveVerifiedRowKey(spreadsheetId, sheetName, targetValue);
+  const entry = liveVerifiedRowCache.get(key);
+  if (!entry) return false;
+  if (entry.rowIdx !== expectedRowIdx || Date.now() - entry.verifiedAt > LIVE_VERIFIED_ROW_TTL_MS) {
+    liveVerifiedRowCache.delete(key);
+    return false;
+  }
+  return true;
+}
+
+function clearLiveVerifiedRows(spreadsheetId?: string, sheetName?: string): void {
+  if (!spreadsheetId) {
+    liveVerifiedRowCache.clear();
+    return;
+  }
+  const prefix = sheetName
+    ? `${spreadsheetId}:${String(sheetName || '').trim().toLowerCase()}:`
+    : `${spreadsheetId}:`;
+  for (const k of Array.from(liveVerifiedRowCache.keys())) {
+    if (k.startsWith(prefix)) {
+      liveVerifiedRowCache.delete(k);
+    }
+  }
 }
 
 export function parseStartRowIndexFromUpdatedRange(updatedRange?: string): number {
@@ -4061,6 +4120,7 @@ function shiftOrRecordCachedRowOnInsert(
           entry.rowsById.set(k, idx + rowCount);
         }
       }
+      clearLiveVerifiedRows(spreadsheetId, sheetName);
       entry.lastNonEmptyRow = Math.max((entry.lastNonEmptyRow || 1) + rowCount, insertedEndRow1Based);
     } else {
       entry.lastNonEmptyRow = Math.max(entry.lastNonEmptyRow || 1, insertedEndRow1Based);
@@ -4086,9 +4146,11 @@ function deleteCachedSheetRowIndex(
   if (entry) {
     entry.rowsById.delete(String(targetValue).trim().toUpperCase());
   }
+  liveVerifiedRowCache.delete(getLiveVerifiedRowKey(spreadsheetId, sheetName, targetValue));
 }
 
 export function clearSheetRowIndexCache(spreadsheetId?: string, sheetName?: string): void {
+  clearLiveVerifiedRows(spreadsheetId, sheetName);
   if (!spreadsheetId) {
     sheetRowIndexCache.clear();
     return;
@@ -4250,8 +4312,12 @@ async function resolveVerifiedRowIndexForWrite(
 ): Promise<number> {
   const cachedIdx = getCachedSheetRowIndex(spreadsheetId, sheetName, targetValue);
   if (cachedIdx !== -1) {
+    if (isSheetRowRecentlyLiveVerified(spreadsheetId, sheetName, targetValue, cachedIdx)) {
+      return cachedIdx;
+    }
     const matches = await verifySheetRowIdMatches(token, spreadsheetId, sheetName, cachedIdx, targetValue);
     if (matches) {
+      markSheetRowLiveVerified(spreadsheetId, sheetName, targetValue, cachedIdx);
       return cachedIdx;
     }
     console.warn(
@@ -4890,16 +4956,24 @@ export async function updateUsageItem(
   notifyServerSyncCacheInvalidated(spreadsheetId, ['laporan']);
 }
 
-// Batch Update multiple Laporan Items using cached row indices (0 read requests when warm) + 1 values:batchUpdate request
+// Batch Update multiple Laporan Items (and optionally 1 parent Pengajuan row atomically in the same
+// verify batchGet + write values:batchUpdate, cutting Google Sheets API calls by ~50% per review session).
 export async function batchUpdateUsageItems(
   token: string,
   spreadsheetId: string,
   items: UsageReportItem[],
-  options?: { reviewOnly?: boolean }
+  options?: { reviewOnly?: boolean; updatedRequest?: BudgetRequest }
 ): Promise<void> {
-  if (!items || items.length === 0) return;
+  const updatedRequest = options?.updatedRequest;
+  if ((!items || items.length === 0) && !updatedRequest) return;
+  if (!items || items.length === 0) {
+    if (updatedRequest) {
+      await updateBudgetRequest(token, spreadsheetId, updatedRequest);
+    }
+    return;
+  }
   const reviewOnly = Boolean(options?.reviewOnly);
-  if (items.length === 1 && !reviewOnly) {
+  if (items.length === 1 && !reviewOnly && !updatedRequest) {
     return updateUsageItem(token, spreadsheetId, items[0]);
   }
 
@@ -4908,6 +4982,9 @@ export async function batchUpdateUsageItems(
     const byId = new Map(items.map(it => [it.id, it]));
     const updatedList = list.map(existing => byId.get(existing.id) || existing);
     setMockData('mock_db_laporan', updatedList);
+    if (updatedRequest) {
+      await updateBudgetRequest(token, spreadsheetId, updatedRequest);
+    }
     return;
   }
 
@@ -4924,19 +5001,43 @@ export async function batchUpdateUsageItems(
     }
   }
 
+  // Optionally piggyback parent Pengajuan row verification into the SAME batchGet
+  let verifiedRequestRowIdx = -1;
+  let shouldVerifyRequestInBatch = false;
+  let candidateRequestRowIdx = -1;
+  if (updatedRequest?.id) {
+    const cachedReqIdx = getCachedSheetRowIndex(spreadsheetId, 'Pengajuan', updatedRequest.id);
+    if (cachedReqIdx >= 1) {
+      candidateRequestRowIdx = cachedReqIdx;
+      if (isSheetRowRecentlyLiveVerified(spreadsheetId, 'Pengajuan', updatedRequest.id, cachedReqIdx)) {
+        verifiedRequestRowIdx = cachedReqIdx;
+      } else {
+        shouldVerifyRequestInBatch = true;
+      }
+    }
+  }
+
   const liveHeadersPromise = getLiveLaporanHeaders(token, spreadsheetId);
 
-  // Verify-Before-Write Guard for cached rows: batch-check live Col A IDs in 1 single batchGet
-  if (!hasCacheMiss && items.length > 0) {
-    const checkRanges = items
-      .map(it => {
-        const idLower = String(it.id || '').trim().toLowerCase();
+  // Verify-Before-Write Guard for cached rows: batch-check live Col A IDs (Laporan + optional Pengajuan) in 1 single batchGet
+  if ((!hasCacheMiss && items.length > 0) || shouldVerifyRequestInBatch) {
+    const checkRanges: string[] = [];
+    const checkedItemIndices: number[] = [];
+    if (!hasCacheMiss && items.length > 0) {
+      for (let idx = 0; idx < items.length; idx++) {
+        const idLower = String(items[idx].id || '').trim().toLowerCase();
         const rIdx = rowIndexMap.get(idLower);
-        return typeof rIdx === 'number' && rIdx >= 1
-          ? `ranges=${encodeURIComponent(`Laporan!A${rIdx + 1}`)}`
-          : '';
-      })
-      .filter(Boolean);
+        if (typeof rIdx === 'number' && rIdx >= 1) {
+          checkRanges.push(`ranges=${encodeURIComponent(`Laporan!A${rIdx + 1}`)}`);
+          checkedItemIndices.push(idx);
+        }
+      }
+    }
+    const reqCheckPosition = shouldVerifyRequestInBatch && candidateRequestRowIdx >= 1 ? checkRanges.length : -1;
+    if (reqCheckPosition !== -1) {
+      checkRanges.push(`ranges=${encodeURIComponent(`Pengajuan!A${candidateRequestRowIdx + 1}`)}`);
+    }
+
     if (checkRanges.length > 0) {
       const verifyRes = await fetch(
         `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values:batchGet?${checkRanges.join('&')}`,
@@ -4946,13 +5047,14 @@ export async function batchUpdateUsageItems(
         throw new Error('[HTTP 401] Request had invalid authentication credentials.');
       }
       if (!verifyRes.ok) {
-        hasCacheMiss = true;
+        if (!hasCacheMiss) hasCacheMiss = true;
       } else {
         const verifyJson = await verifyRes.json();
         const ranges: any[] = Array.isArray(verifyJson?.valueRanges) ? verifyJson.valueRanges : [];
-        for (let idx = 0; idx < items.length; idx++) {
-          const expectedUpper = String(items[idx].id || '').trim().toUpperCase();
-          const liveCellUpper = String(ranges[idx]?.values?.[0]?.[0] ?? '').trim().toUpperCase();
+        for (let k = 0; k < checkedItemIndices.length; k++) {
+          const itemIdx = checkedItemIndices[k];
+          const expectedUpper = String(items[itemIdx].id || '').trim().toUpperCase();
+          const liveCellUpper = String(ranges[k]?.values?.[0]?.[0] ?? '').trim().toUpperCase();
           if (liveCellUpper !== expectedUpper) {
             console.warn(
               `[batchUpdateUsageItems] Stale cached row detected for ${expectedUpper} (found "${liveCellUpper}"); re-scanning Laporan!A:A.`
@@ -4960,6 +5062,19 @@ export async function batchUpdateUsageItems(
             clearSheetRowIndexCache(spreadsheetId, 'Laporan');
             hasCacheMiss = true;
             break;
+          }
+        }
+        if (reqCheckPosition !== -1 && updatedRequest) {
+          const expectedReqUpper = String(updatedRequest.id || '').trim().toUpperCase();
+          const liveReqCellUpper = String(ranges[reqCheckPosition]?.values?.[0]?.[0] ?? '').trim().toUpperCase();
+          if (liveReqCellUpper === expectedReqUpper) {
+            verifiedRequestRowIdx = candidateRequestRowIdx;
+            markSheetRowLiveVerified(spreadsheetId, 'Pengajuan', updatedRequest.id, candidateRequestRowIdx);
+          } else {
+            console.warn(
+              `[batchUpdateUsageItems] Stale cached Pengajuan row ${candidateRequestRowIdx + 1} for ${expectedReqUpper} (found "${liveReqCellUpper}"); falling back to live scan.`
+            );
+            clearSheetRowIndexCache(spreadsheetId, 'Pengajuan');
           }
         }
       }
@@ -5023,6 +5138,40 @@ export async function batchUpdateUsageItems(
     }
   }
 
+  // Piggyback verified parent Pengajuan row into the SAME values:batchUpdate request (saves 1 PUT request)
+  let requestIncludedInBatch = false;
+  if (updatedRequest && verifiedRequestRowIdx >= 1) {
+    const reqNowTimestamp = updatedRequest.timestamp
+      ? formatTimestamp(updatedRequest.timestamp)
+      : formatTimestamp(new Date());
+    updatedRequest.timestamp = reqNowTimestamp;
+    const reqSheetRowIdx = verifiedRequestRowIdx + 1;
+    const reqRowData = objectToRow(PENGAJUAN_HEADERS, {
+      UID: updatedRequest.id,
+      UserEmail: updatedRequest.userEmail,
+      ManagerEmail: updatedRequest.managerEmail,
+      TanggalPemakaian: keepSheetDateAsPlainText(updatedRequest.tanggalPemakaian),
+      SiteID: updatedRequest.siteId,
+      JumlahPengajuan: updatedRequest.jumlahPengajuan,
+      Keterangan: updatedRequest.keterangan,
+      Status: updatedRequest.status,
+      ManagerActionAmount: updatedRequest.managerActionAmount,
+      ManagerComment: updatedRequest.managerComment,
+      AdminActionAmount: updatedRequest.adminActionAmount,
+      AdminComment: updatedRequest.adminComment || '',
+      CreatedAt: keepSheetDateAsPlainText(updatedRequest.createdAt),
+      BuktiTransferUrl: sanitizeBuktiUrlForSheets(updatedRequest.buktiTransferUrl),
+      BuktiTransferFileId: updatedRequest.buktiTransferFileId || '',
+      AdminActionTime: keepSheetDateAsPlainText(updatedRequest.adminActionTime || ''),
+      Timestamp: keepSheetDateAsPlainText(reqNowTimestamp)
+    });
+    batchData.push({
+      range: `Pengajuan!${reqSheetRowIdx}:${reqSheetRowIdx}`,
+      values: [reqRowData]
+    });
+    requestIncludedInBatch = true;
+  }
+
   // 2. Commit matched rows via bounded chunked values:batchUpdate (eliminates 25s monolith spikes)
   if (batchData.length > 0) {
     const batchResult = await executeChunkedValuesBatchUpdate(
@@ -5052,6 +5201,21 @@ export async function batchUpdateUsageItems(
     items
   });
   notifyServerSyncCacheInvalidated(spreadsheetId, ['laporan']);
+
+  // 4. Finalize parent Pengajuan update (either notify caches if already committed in batch, or fallback to updateBudgetRequest)
+  if (updatedRequest) {
+    if (requestIncludedInBatch) {
+      patchClientHistoriesOnRequestChange('upsert', updatedRequest.id, updatedRequest.status);
+      notifyServerHistoryCachePatched({
+        spreadsheetId,
+        action: 'upsert_request',
+        request: { id: updatedRequest.id, status: updatedRequest.status, userEmail: updatedRequest.userEmail }
+      });
+      notifyServerSyncCacheInvalidated(spreadsheetId, ['pengajuan']);
+    } else {
+      await updateBudgetRequest(token, spreadsheetId, updatedRequest);
+    }
+  }
 }
 
 // Delete Laporan Item
@@ -5822,6 +5986,22 @@ export async function saveUserPushSubscriptionToSheet(
 
     const newSubObj = typeof subscription === 'string' ? JSON.parse(subscription) : subscription;
     const endpoint = (newSubObj as any)?.endpoint;
+    const newP256dh = String((newSubObj as any)?.keys?.p256dh || '');
+    const newAuth = String((newSubObj as any)?.keys?.auth || '');
+
+    // Skip redundant PUT Users!N when exact endpoint + keys are already stored in Users sheet
+    const alreadyIdentical = Boolean(
+      endpoint &&
+      subsList.some(
+        s =>
+          s?.endpoint === endpoint &&
+          String(s?.keys?.p256dh || '') === newP256dh &&
+          String(s?.keys?.auth || '') === newAuth
+      )
+    );
+    if (alreadyIdentical) {
+      return true;
+    }
 
     // Filter out same endpoint if exists, then add updated
     subsList = subsList.filter(s => s?.endpoint !== endpoint);

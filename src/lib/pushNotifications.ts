@@ -75,11 +75,54 @@ export async function getCurrentPushSubscription(): Promise<PushSubscription | n
   }
 }
 
+const PUSH_SYNCED_FINGERPRINT_KEY = 'dioms_push_synced_fp_v1';
+
+function buildPushSubscriptionFingerprint(
+  email: string,
+  spreadsheetId: string,
+  subJson: PushSubscriptionJSON
+): string {
+  const cleanEmail = String(email || '').trim().toLowerCase();
+  const cleanSid = String(spreadsheetId || '').trim();
+  const endpoint = String(subJson?.endpoint || '').trim();
+  const p256dh = String(subJson?.keys?.p256dh || '').trim();
+  const auth = String(subJson?.keys?.auth || '').trim();
+  return `${cleanEmail}|${cleanSid}|${endpoint}|${p256dh}|${auth}`;
+}
+
+function profileAlreadyContainsPushSubscription(
+  user: UserProfile | { email: string; nama?: string; name?: string; role?: string; pushSubscriptions?: string },
+  subJson: PushSubscriptionJSON
+): 'yes' | 'no' | 'unknown' {
+  const raw = (user as any)?.pushSubscriptions;
+  if (typeof raw !== 'string' || !raw.trim()) return 'unknown';
+  const endpoint = String(subJson?.endpoint || '').trim();
+  const p256dh = String(subJson?.keys?.p256dh || '').trim();
+  const auth = String(subJson?.keys?.auth || '').trim();
+  if (!endpoint) return 'no';
+  try {
+    const parsed = JSON.parse(raw);
+    const list = Array.isArray(parsed) ? parsed : (parsed && typeof parsed === 'object' ? [parsed] : []);
+    const matched = list.some(
+      (s: any) =>
+        s?.endpoint === endpoint &&
+        String(s?.keys?.p256dh || '').trim() === p256dh &&
+        String(s?.keys?.auth || '').trim() === auth
+    );
+    return matched ? 'yes' : 'no';
+  } catch {
+    return 'unknown';
+  }
+}
+
 /**
  * Subscribes the current device/browser to Web Push Notifications and registers it with the backend.
+ * When `options.silentBackground` is true, unchanged subscriptions (matching endpoint + keys fingerprint)
+ * skip redundant /api/push/vapid-public-key, /api/push/subscribe, and Google Sheets Users writes.
  */
 export async function subscribeToPushNotifications(
-  user: UserProfile | { email: string; nama?: string; name?: string; role?: string }
+  user: UserProfile | { email: string; nama?: string; name?: string; role?: string },
+  options?: { silentBackground?: boolean }
 ): Promise<{ success: boolean; subscription?: PushSubscription; error?: string }> {
   if (!isPushNotificationSupported()) {
     return {
@@ -89,6 +132,12 @@ export async function subscribeToPushNotifications(
   }
 
   if (Notification.permission !== 'granted') {
+    if (options?.silentBackground) {
+      return {
+        success: false,
+        error: 'Izin notifikasi belum diberikan.',
+      };
+    }
     const permission = await Notification.requestPermission();
     if (permission !== 'granted') {
       return {
@@ -100,25 +149,47 @@ export async function subscribeToPushNotifications(
 
   try {
     const registration = await navigator.serviceWorker.ready;
-    const publicKey = await getVapidPublicKey();
-    const convertedKey = urlBase64ToUint8Array(publicKey);
 
-    // Retrieve existing or create new subscription
+    // Retrieve existing subscription first (avoids calling /api/push/vapid-public-key when already subscribed)
     let subscription = await registration.pushManager.getSubscription();
 
     if (!subscription) {
+      const publicKey = await getVapidPublicKey();
+      const convertedKey = urlBase64ToUint8Array(publicKey);
       subscription = await registration.pushManager.subscribe({
         userVisibleOnly: true,
         applicationServerKey: convertedKey,
       });
     }
 
-    // Register subscription on backend
     const subJson = subscription.toJSON();
+    const storedSheetId = typeof localStorage !== 'undefined' ? localStorage.getItem(SPREADSHEET_ID_KEY) || SPREADSHEET_ID : SPREADSHEET_ID;
+    const fingerprint = buildPushSubscriptionFingerprint(user.email, storedSheetId, subJson);
+
+    // Fast deduplication path for background mount checks: 0 Vercel calls & 0 Google Sheets calls when unchanged
+    if (options?.silentBackground && subJson?.endpoint) {
+      let cachedFp = '';
+      try {
+        cachedFp = typeof localStorage !== 'undefined' ? localStorage.getItem(PUSH_SYNCED_FINGERPRINT_KEY) || '' : '';
+      } catch {}
+      const profileMatch = profileAlreadyContainsPushSubscription(user, subJson);
+      if ((cachedFp && cachedFp === fingerprint && profileMatch !== 'no') || profileMatch === 'yes') {
+        try {
+          if (typeof localStorage !== 'undefined' && cachedFp !== fingerprint) {
+            localStorage.setItem(PUSH_SYNCED_FINGERPRINT_KEY, fingerprint);
+          }
+        } catch {}
+        return {
+          success: true,
+          subscription,
+        };
+      }
+    }
+
+    // Register subscription on backend
     const userName = (user as any).nama || (user as any).name || '';
     const userRole = (user as any).role || '';
     const storedToken = typeof localStorage !== 'undefined' ? localStorage.getItem('g_access_token') || '' : '';
-    const storedSheetId = typeof localStorage !== 'undefined' ? localStorage.getItem(SPREADSHEET_ID_KEY) || SPREADSHEET_ID : SPREADSHEET_ID;
 
     const payload = {
       subscription: subJson,
@@ -144,10 +215,11 @@ export async function subscribeToPushNotifications(
     try {
       localStorage.setItem('dioms_push_subscribed', 'true');
       localStorage.setItem('dioms_push_email', user.email);
+      localStorage.setItem(PUSH_SYNCED_FINGERPRINT_KEY, fingerprint);
     } catch {}
 
-    // Persist directly to Google Sheets Column N (PushSubscriptions) in Users sheet
-    if (storedToken && storedSheetId && user.email) {
+    // Persist directly to Google Sheets Column N (PushSubscriptions) in Users sheet only if not already identical
+    if (storedToken && storedSheetId && user.email && profileAlreadyContainsPushSubscription(user, subJson) !== 'yes') {
       saveUserPushSubscriptionToSheet(storedToken, storedSheetId, user.email, subJson, {
         deviceId: (user as any).deviceId || (typeof localStorage !== 'undefined' ? localStorage.getItem('op_device_id') || '' : '')
       }).catch((sheetErr) => {
@@ -189,6 +261,7 @@ export async function unsubscribeFromPushNotifications(): Promise<boolean> {
 
       try {
         localStorage.removeItem('dioms_push_subscribed');
+        localStorage.removeItem(PUSH_SYNCED_FINGERPRINT_KEY);
       } catch {}
 
       return true;

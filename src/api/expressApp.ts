@@ -421,11 +421,12 @@ async function fetchImageAsBase64(
     };
 
     try {
-      // When preferHighRes is enabled (e.g. narrow vertical SPBU thermal receipts), try original un-downscaled binary first
-      const firstResult = preferHighRes ? await tryDriveMedia() : await tryDriveThumb();
+      // Try original binary via alt=media FIRST (1 single Drive API call instead of 2 metadata+thumbnail calls,
+      // and sharper resolution for AI OCR). Falls back to thumbnail only if direct media fails or exceeds 10 MB.
+      const firstResult = await tryDriveMedia();
       if (firstResult) return firstResult;
 
-      const secondResult = preferHighRes ? await tryDriveThumb() : await tryDriveMedia();
+      const secondResult = await tryDriveThumb();
       if (secondResult) return secondResult;
     } catch (tokenErr) {
       console.warn('Drive API token fetch on server failed:', tokenErr);
