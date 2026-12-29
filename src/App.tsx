@@ -6056,6 +6056,10 @@ export default function App() {
 
   // Pagination slice for CLOSED list & progressive render slice for non-CLOSED lists (smooth mobile scroll)
   const isClosedListPaginated = statusFilter === 'CLOSED';
+  const isFinanceActiveOnlyList =
+    activeRole === Role.FINANCE &&
+    dashboardTab !== 'SUBMISSION' &&
+    (statusFilter === 'PENDING' || statusFilter === 'REPORTING' || statusFilter === 'APPROVED');
   const totalClosedCount = sortedRequests.length;
   const totalClosedPages = isClosedListPaginated ? Math.max(1, Math.ceil(totalClosedCount / closedPageSize)) : 1;
   const safeClosedPage = Math.min(closedPage, totalClosedPages);
@@ -6882,52 +6886,54 @@ export default function App() {
                         )}
                       </div>
 
-                      <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
-                        <div className="flex items-center gap-2 flex-wrap">
-                          <button
-                            type="button"
-                            onClick={() => handleSearchArchiveList(searchQuery)}
-                            disabled={isSearchingArchiveList}
-                            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-[11px] font-bold border transition-all cursor-pointer disabled:opacity-60 ${
-                              showArchivedInList
-                                ? 'bg-amber-600 text-white border-amber-600 shadow-2xs'
-                                : 'bg-amber-50 hover:bg-amber-100 text-amber-900 border-amber-200'
-                            }`}
-                          >
-                            {isSearchingArchiveList ? (
-                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                            ) : (
-                              <Archive className="w-3.5 h-3.5" />
-                            )}
-                            <span>
-                              {showArchivedInList
-                                ? (searchQuery.trim() ? 'Cari Ulang di Arsip (View Only)' : 'Muat Ulang Data Arsip (View Only)')
-                                : 'Cari di Data Arsip (View Only)'}
-                            </span>
-                            {(archiveSummary?.totalArchivedFinancialUids || 0) > 0 && (
-                              <span className={`px-1.5 py-0.5 rounded text-[9px] font-mono ${
-                                showArchivedInList ? 'bg-amber-700 text-amber-100' : 'bg-amber-200/70 text-amber-900'
-                              }`}>
-                                {archiveSummary?.totalArchivedFinancialUids} UID
-                              </span>
-                            )}
-                          </button>
-                          {showArchivedInList && (
+                      {!isFinanceActiveOnlyList && (
+                        <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                          <div className="flex items-center gap-2 flex-wrap">
                             <button
                               type="button"
-                              onClick={() => setShowArchivedInList(false)}
-                              className="text-[11px] font-bold text-slate-500 hover:text-slate-800 px-2 py-1 rounded-lg hover:bg-slate-100 cursor-pointer"
+                              onClick={() => handleSearchArchiveList(searchQuery)}
+                              disabled={isSearchingArchiveList}
+                              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-[11px] font-bold border transition-all cursor-pointer disabled:opacity-60 ${
+                                showArchivedInList
+                                  ? 'bg-amber-600 text-white border-amber-600 shadow-2xs'
+                                  : 'bg-amber-50 hover:bg-amber-100 text-amber-900 border-amber-200'
+                              }`}
                             >
-                              Tutup Arsip
+                              {isSearchingArchiveList ? (
+                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                              ) : (
+                                <Archive className="w-3.5 h-3.5" />
+                              )}
+                              <span>
+                                {showArchivedInList
+                                  ? (searchQuery.trim() ? 'Cari Ulang di Arsip (View Only)' : 'Muat Ulang Data Arsip (View Only)')
+                                  : 'Cari di Data Arsip (View Only)'}
+                              </span>
+                              {(archiveSummary?.totalArchivedFinancialUids || 0) > 0 && (
+                                <span className={`px-1.5 py-0.5 rounded text-[9px] font-mono ${
+                                  showArchivedInList ? 'bg-amber-700 text-amber-100' : 'bg-amber-200/70 text-amber-900'
+                                }`}>
+                                  {archiveSummary?.totalArchivedFinancialUids} UID
+                                </span>
+                              )}
                             </button>
+                            {showArchivedInList && (
+                              <button
+                                type="button"
+                                onClick={() => setShowArchivedInList(false)}
+                                className="text-[11px] font-bold text-slate-500 hover:text-slate-800 px-2 py-1 rounded-lg hover:bg-slate-100 cursor-pointer"
+                              >
+                                Tutup Arsip
+                              </button>
+                            )}
+                          </div>
+                          {archiveSummary && archiveSummary.financialBatchCount > 0 && (
+                            <span className="text-[10px] text-slate-500 font-medium">
+                              {archiveSummary.financialBatchCount} file arsip finansial tersedia
+                            </span>
                           )}
                         </div>
-                        {archiveSummary && archiveSummary.financialBatchCount > 0 && (
-                          <span className="text-[10px] text-slate-500 font-medium">
-                            {archiveSummary.financialBatchCount} file arsip finansial tersedia
-                          </span>
-                        )}
-                      </div>
+                      )}
 
                       {statusFilter === 'CLOSED' && activeRole === Role.FINANCE && (
                         <div className="bg-slate-50 border border-slate-200 rounded-xl p-3.5 space-y-3 mt-2 animate-slide-up">
@@ -7185,17 +7191,23 @@ export default function App() {
                         <ClipboardList className="w-10 h-10 text-slate-300 mx-auto" />
                         <div>
                           <p>Tidak ditemukan pengajuan dana pada data aktif.</p>
-                          <p className="text-[10px] text-slate-400 mt-1">Sesuaikan filter status, kata kunci, atau cek di Data Arsip (UID &gt;60 hari).</p>
+                          <p className="text-[10px] text-slate-400 mt-1">
+                            {isFinanceActiveOnlyList
+                              ? 'Sesuaikan kata kunci pencarian.'
+                              : 'Sesuaikan filter status, kata kunci, atau cek di Data Arsip (UID >60 hari).'}
+                          </p>
                         </div>
-                        <button
-                          type="button"
-                          onClick={() => handleSearchArchiveList(searchQuery)}
-                          disabled={isSearchingArchiveList}
-                          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold shadow-sm transition-all cursor-pointer disabled:opacity-60"
-                        >
-                          {isSearchingArchiveList ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Archive className="w-3.5 h-3.5" />}
-                          <span>Cari di Data Arsip (View Only)</span>
-                        </button>
+                        {!isFinanceActiveOnlyList && (
+                          <button
+                            type="button"
+                            onClick={() => handleSearchArchiveList(searchQuery)}
+                            disabled={isSearchingArchiveList}
+                            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold shadow-sm transition-all cursor-pointer disabled:opacity-60"
+                          >
+                            {isSearchingArchiveList ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Archive className="w-3.5 h-3.5" />}
+                            <span>Cari di Data Arsip (View Only)</span>
+                          </button>
+                        )}
                       </div>
                     ) : (
                       <div className="space-y-3">
@@ -8314,7 +8326,7 @@ export default function App() {
                     )}
 
                     {/* View-Only Archived Financial UIDs Section */}
-                    {showArchivedInList && (
+                    {!isFinanceActiveOnlyList && showArchivedInList && (
                       <div className="mt-4 pt-4 border-t-2 border-dashed border-amber-200 space-y-3">
                         <div className="flex items-center justify-between gap-2 flex-wrap bg-amber-50 border border-amber-200 rounded-xl px-3.5 py-2.5">
                           <div className="flex items-center gap-2 min-w-0">
