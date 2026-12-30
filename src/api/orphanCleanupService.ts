@@ -112,13 +112,6 @@ const OPERATIONAL_TABS: TabDefinition[] = [
     aliases: ['ResetDeviceLog'],
     primaryKeyHeaders: ['logid', 'id'],
     primaryKeyFallbackIdx: 0
-  },
-  {
-    key: 'devicePermissionsLog',
-    canonicalName: 'DevicePermissionsLog',
-    aliases: ['DevicePermissionsLog'],
-    primaryKeyHeaders: ['logid', 'id'],
-    primaryKeyFallbackIdx: 0
   }
 ];
 
@@ -1163,8 +1156,7 @@ function analyzeOperationalTabs(
       }
     },
     buildCompactionOnlyPlan('activity'),
-    buildCompactionOnlyPlan('resetDeviceLog'),
-    buildCompactionOnlyPlan('devicePermissionsLog')
+    buildCompactionOnlyPlan('resetDeviceLog')
   ];
 
   const totalExactDups = plans.reduce((sum, p) => sum + p.summary.exactDuplicateRows, 0);

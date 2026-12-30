@@ -2,7 +2,7 @@
  * Server-side Database Archiving Engine (Financial & Non-Financial) + View-Only Archive Reader.
  *
  * Safeguards:
- * - Strict separation between NON_FINANCIAL (>60 days: Activity, ResetDeviceLog, DevicePermissionsLog)
+ * - Strict separation between NON_FINANCIAL (>60 days: Activity, ResetDeviceLog)
  *   and FINANCIAL (>60 days CLOSED / CANCELLED UIDs with linked Laporan, ItemReviewHistory, KategoriLaporan).
  * - Mandatory Per-User & Global Zero-Diff Balance Verification before removing ANY financial row.
  * - Synthetic Carry-Forward rows (`ADJ-CF-*`, `siteId: 'ADJUSTMENT'`, `jumlahPengajuan: 0`) preserve
@@ -99,13 +99,6 @@ const ACTIVITY_DEFAULT_HEADERS = [
 
 const RESET_DEVICE_LOG_DEFAULT_HEADERS = [
   'LogID', 'Timestamp', 'AdminEmail', 'AdminNama', 'TargetUserEmail', 'TargetUserNama', 'OldDeviceId', 'Keterangan'
-];
-
-const DEVICE_PERMISSIONS_LOG_SHEET = 'DevicePermissionsLog';
-const DEVICE_PERMISSIONS_LOG_DEFAULT_HEADERS = [
-  'LogID', 'Timestamp', 'UserEmail', 'UserNama', 'Role', 'DivisiSubDivisi',
-  'IzinKamera', 'IzinLokasi', 'IzinNotifikasi', 'SemuaDiizinkan',
-  'TipePerangkat', 'InfoBrowser', 'UserAgent'
 ];
 
 const ARCHIVE_META_RAM_TTL_MS = 5 * 60 * 1000;
@@ -1102,7 +1095,7 @@ export async function getArchiveSummary(
 }
 
 // ---------------------------------------------------------------------------
-// NON-FINANCIAL ARCHIVE (Activity, ResetDeviceLog, DevicePermissionsLog > 60d)
+// NON-FINANCIAL ARCHIVE (Activity, ResetDeviceLog > 60d)
 // ---------------------------------------------------------------------------
 
 interface NonFinancialPlan {
@@ -1112,7 +1105,6 @@ interface NonFinancialPlan {
   tabs: {
     activity: { exists: boolean; header: any[]; oldLen: number; toArchive: any[][]; toKeep: any[][]; expectedIds: string[] };
     resetDeviceLog: { exists: boolean; header: any[]; oldLen: number; toArchive: any[][]; toKeep: any[][]; expectedIds: string[] };
-    devicePermissionsLog: { exists: boolean; header: any[]; oldLen: number; toArchive: any[][]; toKeep: any[][]; expectedIds: string[] };
   };
   preview: ArchivePreviewResult;
 }
@@ -1136,8 +1128,7 @@ async function computeNonFinancialPlan(
 
   const actTab = titleMap.get('activity');
   const resetTab = titleMap.get('resetdevicelog');
-  const permTab = titleMap.get(DEVICE_PERMISSIONS_LOG_SHEET.toLowerCase());
-  const tabsToRead = [actTab, resetTab, permTab].filter((x): x is string => Boolean(x));
+  const tabsToRead = [actTab, resetTab].filter((x): x is string => Boolean(x));
 
   const rawByTab = await batchGetTabsRaw(token, spreadsheetId, tabsToRead);
 
@@ -1210,17 +1201,7 @@ async function computeNonFinancialPlan(
     [1]
   );
 
-  const devicePermissionsLog = partitionByDate(
-    permTab ? rawByTab[permTab] : undefined,
-    DEVICE_PERMISSIONS_LOG_DEFAULT_HEADERS,
-    ['logid', 'id'],
-    ['timestamp'],
-    0,
-    [1]
-  );
-
-  const totalRowsToArchive =
-    activity.toArchive.length + resetDeviceLog.toArchive.length + devicePermissionsLog.toArchive.length;
+  const totalRowsToArchive = activity.toArchive.length + resetDeviceLog.toArchive.length;
 
   const preview: ArchivePreviewResult = {
     type: 'NON_FINANCIAL',
@@ -1232,13 +1213,11 @@ async function computeNonFinancialPlan(
     totalRowsToArchive,
     rowCounts: {
       activity: activity.toArchive.length,
-      resetDeviceLog: resetDeviceLog.toArchive.length,
-      devicePermissionsLog: devicePermissionsLog.toArchive.length
+      resetDeviceLog: resetDeviceLog.toArchive.length
     },
     remainingRowCounts: {
       activity: activity.toKeep.length,
-      resetDeviceLog: resetDeviceLog.toKeep.length,
-      devicePermissionsLog: devicePermissionsLog.toKeep.length
+      resetDeviceLog: resetDeviceLog.toKeep.length
     },
     warnings:
       totalRowsToArchive === 0
@@ -1250,7 +1229,7 @@ async function computeNonFinancialPlan(
     cutoffDate,
     targetFileName,
     existingArchiveSpreadsheetId: existingBatch?.archiveSpreadsheetId,
-    tabs: { activity, resetDeviceLog, devicePermissionsLog },
+    tabs: { activity, resetDeviceLog },
     preview
   };
 }
@@ -1927,12 +1906,6 @@ export async function executeArchiveOperation(
       if (plan.tabs.resetDeviceLog.toArchive.length > 0) {
         archiveTabSpecs.push({ title: 'ResetDeviceLog', headers: plan.tabs.resetDeviceLog.header.map(String) });
       }
-      if (plan.tabs.devicePermissionsLog.toArchive.length > 0) {
-        archiveTabSpecs.push({
-          title: DEVICE_PERMISSIONS_LOG_SHEET,
-          headers: plan.tabs.devicePermissionsLog.header.map(String)
-        });
-      }
       await ensureTabsAndHeaders(token, targetSheet.spreadsheetId, archiveTabSpecs);
 
       // 3. Copy rows to archive spreadsheet
@@ -1941,14 +1914,6 @@ export async function executeArchiveOperation(
       }
       if (plan.tabs.resetDeviceLog.toArchive.length > 0) {
         await appendRowsChunked(token, targetSheet.spreadsheetId, 'ResetDeviceLog', plan.tabs.resetDeviceLog.toArchive);
-      }
-      if (plan.tabs.devicePermissionsLog.toArchive.length > 0) {
-        await appendRowsChunked(
-          token,
-          targetSheet.spreadsheetId,
-          DEVICE_PERMISSIONS_LOG_SHEET,
-          plan.tabs.devicePermissionsLog.toArchive
-        );
       }
 
       // 4. Verify archived rows exist BEFORE touching active tabs
@@ -1962,11 +1927,6 @@ export async function executeArchiveOperation(
           tabTitle: 'ResetDeviceLog',
           expectedIds: plan.tabs.resetDeviceLog.expectedIds,
           minTotalDataRows: plan.tabs.resetDeviceLog.toArchive.length
-        },
-        {
-          tabTitle: DEVICE_PERMISSIONS_LOG_SHEET,
-          expectedIds: plan.tabs.devicePermissionsLog.expectedIds,
-          minTotalDataRows: plan.tabs.devicePermissionsLog.toArchive.length
         }
       ]);
 
@@ -1989,16 +1949,6 @@ export async function executeArchiveOperation(
           plan.tabs.resetDeviceLog.header,
           plan.tabs.resetDeviceLog.toKeep,
           plan.tabs.resetDeviceLog.oldLen
-        );
-      }
-      if (plan.tabs.devicePermissionsLog.exists && plan.tabs.devicePermissionsLog.toArchive.length > 0) {
-        await compactActiveTabSafely(
-          token,
-          sid,
-          DEVICE_PERMISSIONS_LOG_SHEET,
-          plan.tabs.devicePermissionsLog.header,
-          plan.tabs.devicePermissionsLog.toKeep,
-          plan.tabs.devicePermissionsLog.oldLen
         );
       }
 

@@ -209,6 +209,176 @@ async function executeServerValuesBatchClearWithRetry(
   }
 }
 
+interface MirrorSheetGridInfo {
+  sheetId: number;
+  rowCount: number;
+  columnCount: number;
+}
+
+function extractSheetGridInfoMap(sheetsArray: any[]): Map<string, MirrorSheetGridInfo> {
+  const map = new Map<string, MirrorSheetGridInfo>();
+  for (const s of Array.isArray(sheetsArray) ? sheetsArray : []) {
+    const title = String(s?.properties?.title || '').trim();
+    const sheetId = s?.properties?.sheetId;
+    if (!title || typeof sheetId !== 'number') continue;
+    map.set(title.toLowerCase(), {
+      sheetId,
+      rowCount: Math.max(0, Number(s?.properties?.gridProperties?.rowCount ?? 1000) || 0),
+      columnCount: Math.max(0, Number(s?.properties?.gridProperties?.columnCount ?? 26) || 0)
+    });
+  }
+  return map;
+}
+
+function registerAddedSheetsInGridMap(
+  gridMap: Map<string, MirrorSheetGridInfo>,
+  addSheetResponse: any
+): void {
+  const replies: any[] = Array.isArray(addSheetResponse?.data?.replies)
+    ? addSheetResponse.data.replies
+    : [];
+  for (const reply of replies) {
+    const props = reply?.addSheet?.properties;
+    const title = String(props?.title || '').trim();
+    const sheetId = props?.sheetId;
+    if (!title || typeof sheetId !== 'number') continue;
+    gridMap.set(title.toLowerCase(), {
+      sheetId,
+      rowCount: Math.max(0, Number(props?.gridProperties?.rowCount ?? 1000) || 0),
+      columnCount: Math.max(0, Number(props?.gridProperties?.columnCount ?? 26) || 0)
+    });
+  }
+}
+
+function parseSheetTitleFromA1Range(range: string): { titleKey: string; startRow: number } | null {
+  const str = String(range || '').trim();
+  const bangIdx = str.lastIndexOf('!');
+  if (bangIdx <= 0) return null;
+  let rawTitle = str.slice(0, bangIdx).trim();
+  if (rawTitle.startsWith("'") && rawTitle.endsWith("'")) {
+    rawTitle = rawTitle.slice(1, -1).replace(/''/g, "'");
+  }
+  if (!rawTitle) return null;
+  const cellPart = str.slice(bangIdx + 1).trim();
+  const rowMatch = cellPart.match(/^[A-Za-z]+(\d+)/);
+  const startRow = rowMatch ? Math.max(1, Number(rowMatch[1]) || 1) : 1;
+  return { titleKey: rawTitle.toLowerCase(), startRow };
+}
+
+/**
+ * Ensures every target tab in batchWriteData has sufficient grid rows/columns before
+ * calling values:batchUpdate, preventing HTTP 400 "exceeds grid limits" errors.
+ * Uses already-fetched sheet metadata (0 extra read requests) and expands once with
+ * a generous +500-row buffer only when a tab actually runs out of space.
+ */
+async function ensureMirrorSheetGridCapacity(
+  sheets: ReturnType<typeof createLightSheetsClient>,
+  spreadsheetId: string,
+  batchWriteData: Array<{ range: string; values: any[][] }>,
+  gridByTitle: Map<string, MirrorSheetGridInfo>,
+  deadlineMs?: number
+): Promise<void> {
+  if (!Array.isArray(batchWriteData) || batchWriteData.length === 0 || gridByTitle.size === 0) {
+    return;
+  }
+
+  const requiredByTitle = new Map<string, { rows: number; cols: number }>();
+  for (const entry of batchWriteData) {
+    const parsed = parseSheetTitleFromA1Range(entry.range);
+    if (!parsed) continue;
+    const values = Array.isArray(entry.values) ? entry.values : [];
+    if (values.length === 0) continue;
+    const entryMaxRow = parsed.startRow + values.length - 1;
+    let entryMaxCol = 0;
+    for (let r = 0; r < values.length; r++) {
+      const row = values[r];
+      if (Array.isArray(row) && row.length > entryMaxCol) {
+        entryMaxCol = row.length;
+      }
+    }
+    const prev = requiredByTitle.get(parsed.titleKey);
+    if (!prev) {
+      requiredByTitle.set(parsed.titleKey, { rows: entryMaxRow, cols: entryMaxCol });
+    } else {
+      if (entryMaxRow > prev.rows) prev.rows = entryMaxRow;
+      if (entryMaxCol > prev.cols) prev.cols = entryMaxCol;
+    }
+  }
+
+  const requests: any[] = [];
+  const pendingUpdates: Array<{ titleKey: string; addRows: number; addCols: number }> = [];
+
+  for (const [titleKey, reqDims] of requiredByTitle.entries()) {
+    const grid = gridByTitle.get(titleKey);
+    if (!grid) continue;
+
+    let addRows = 0;
+    let addCols = 0;
+
+    if (reqDims.rows > grid.rowCount) {
+      addRows = (reqDims.rows - grid.rowCount) + 500;
+      requests.push({
+        appendDimension: {
+          sheetId: grid.sheetId,
+          dimension: 'ROWS',
+          length: addRows
+        }
+      });
+    }
+
+    if (reqDims.cols > grid.columnCount) {
+      addCols = (reqDims.cols - grid.columnCount) + 2;
+      requests.push({
+        appendDimension: {
+          sheetId: grid.sheetId,
+          dimension: 'COLUMNS',
+          length: addCols
+        }
+      });
+    }
+
+    if (addRows > 0 || addCols > 0) {
+      pendingUpdates.push({ titleKey, addRows, addCols });
+    }
+  }
+
+  if (requests.length === 0) return;
+
+  let attempt = 0;
+  while (true) {
+    try {
+      await sheets.spreadsheets.batchUpdate({
+        spreadsheetId,
+        requestBody: { requests }
+      });
+      for (const u of pendingUpdates) {
+        const g = gridByTitle.get(u.titleKey);
+        if (g) {
+          g.rowCount += u.addRows;
+          g.columnCount += u.addCols;
+        }
+      }
+      return;
+    } catch (err: any) {
+      const status = getHttpErrorStatus(err);
+      if (SERVER_TRANSIENT_STATUS_CODES.has(status) && attempt < 2) {
+        const baseDelay =
+          status === 429
+            ? (getRetryAfterDelayMs(err) ?? (attempt === 0 ? 4000 : 10000))
+            : (attempt === 0 ? 1000 : 2500);
+        const remainingBudget = deadlineMs ? deadlineMs - Date.now() - 2500 : baseDelay;
+        if (remainingBudget >= 800) {
+          const waitMs = Math.min(baseDelay, remainingBudget);
+          attempt++;
+          await new Promise((resolve) => setTimeout(resolve, waitMs));
+          continue;
+        }
+      }
+      throw err;
+    }
+  }
+}
+
 async function executeChunkedServerValuesBatchUpdate(
   sheets: ReturnType<typeof createLightSheetsClient>,
   spreadsheetId: string,
@@ -1456,16 +1626,18 @@ async function runMirrorDriveBackup(params: {
       }),
       sheets.spreadsheets.get({
         spreadsheetId: targetMirrorId,
-        fields: 'properties.title,sheets(properties(sheetId,title))'
+        fields: 'properties.title,sheets(properties(sheetId,title,gridProperties(rowCount,columnCount)))'
       })
     ]);
 
     const masterTabTitles: string[] = ((masterMetaRes.data?.sheets as any[]) || [])
       .map((s) => String(s?.properties?.title || '').trim())
       .filter(Boolean);
-    const mirrorTabTitles: string[] = ((mirrorMetaRes.data?.sheets as any[]) || [])
+    const mirrorSheetsList: any[] = (mirrorMetaRes.data?.sheets as any[]) || [];
+    const mirrorTabTitles: string[] = mirrorSheetsList
       .map((s) => String(s?.properties?.title || '').trim())
       .filter(Boolean);
+    const mirrorGridByTitle = extractSheetGridInfoMap(mirrorSheetsList);
 
     if (masterTabTitles.length === 0) {
       throw new Error('Spreadsheet Master tidak memiliki tab yang dapat dibaca.');
@@ -1595,7 +1767,7 @@ async function runMirrorDriveBackup(params: {
     const existingMirrorTabSet = new Set(mirrorTabTitles);
     const missingTabs = masterTabTitles.filter((t) => !existingMirrorTabSet.has(t));
     if (missingTabs.length > 0) {
-      await sheets.spreadsheets.batchUpdate({
+      const addTabsRes = await sheets.spreadsheets.batchUpdate({
         spreadsheetId: targetMirrorId,
         requestBody: {
           requests: missingTabs.map((title) => ({
@@ -1603,6 +1775,7 @@ async function runMirrorDriveBackup(params: {
           }))
         }
       });
+      registerAddedSheetsInGridMap(mirrorGridByTitle, addTabsRes);
       details.push(`Menambahkan ${missingTabs.length} tab baru ke Spreadsheet Backup: ${missingTabs.join(', ')}.`);
     }
 
@@ -1653,8 +1826,15 @@ async function runMirrorDriveBackup(params: {
       }
     }
 
-    // Clear ONLY trailing removed rows (if any), then write minimal changed row ranges (RAW preserves dates/zeros/IDs)
+    // Ensure Mirror tabs have enough rows/columns before writing, then commit minimal diff ranges
     if (batchWriteData.length > 0) {
+      await ensureMirrorSheetGridCapacity(
+        sheets,
+        targetMirrorId,
+        batchWriteData,
+        mirrorGridByTitle,
+        mirrorWriteDeadlineMs
+      );
       await executeChunkedServerValuesBatchUpdate(
         sheets,
         targetMirrorId,
@@ -1801,11 +1981,13 @@ async function runMirrorDriveBackup(params: {
             if (newArchMirrorId && photoIdMap.size > 0) {
               const archMeta = await sheets.spreadsheets.get({
                 spreadsheetId: newArchMirrorId,
-                fields: 'sheets(properties(title))'
+                fields: 'sheets(properties(sheetId,title,gridProperties(rowCount,columnCount)))'
               });
-              const archTabs = ((archMeta.data?.sheets as any[]) || [])
+              const archSheetsList: any[] = (archMeta.data?.sheets as any[]) || [];
+              const archTabs = archSheetsList
                 .map((s) => String(s?.properties?.title || '').trim())
                 .filter(Boolean);
+              const archGridByTitle = extractSheetGridInfoMap(archSheetsList);
               if (archTabs.length > 0) {
                 const archValsRes = await sheets.spreadsheets.values.batchGet({
                   spreadsheetId: newArchMirrorId,
@@ -1829,6 +2011,13 @@ async function runMirrorDriveBackup(params: {
                   }
                 });
                 if (archBatchData.length > 0) {
+                  await ensureMirrorSheetGridCapacity(
+                    sheets,
+                    newArchMirrorId,
+                    archBatchData,
+                    archGridByTitle,
+                    mirrorWriteDeadlineMs
+                  );
                   await executeChunkedServerValuesBatchUpdate(
                     sheets,
                     newArchMirrorId,
@@ -1868,16 +2057,18 @@ async function runMirrorDriveBackup(params: {
               }),
               sheets.spreadsheets.get({
                 spreadsheetId: existingArchMirror.id,
-                fields: 'sheets(properties(title))'
+                fields: 'sheets(properties(sheetId,title,gridProperties(rowCount,columnCount)))'
               })
             ]);
 
             const srcTabs = ((srcArchSheetMeta.data?.sheets as any[]) || [])
               .map((s) => String(s?.properties?.title || '').trim())
               .filter(Boolean);
-            const mirTabs = ((mirArchSheetMeta.data?.sheets as any[]) || [])
+            const mirSheetsList: any[] = (mirArchSheetMeta.data?.sheets as any[]) || [];
+            const mirTabs = mirSheetsList
               .map((s) => String(s?.properties?.title || '').trim())
               .filter(Boolean);
+            const mirArchGridByTitle = extractSheetGridInfoMap(mirSheetsList);
 
             if (srcTabs.length === 0) {
               archivedSheetsSummary.upToDate++;
@@ -1927,12 +2118,13 @@ async function runMirrorDriveBackup(params: {
             const mirTabSet = new Set(mirTabs);
             const missingArchTabs = srcTabs.filter((t) => !mirTabSet.has(t));
             if (missingArchTabs.length > 0) {
-              await sheets.spreadsheets.batchUpdate({
+              const addArchTabsRes = await sheets.spreadsheets.batchUpdate({
                 spreadsheetId: existingArchMirror.id,
                 requestBody: {
                   requests: missingArchTabs.map((title) => ({ addSheet: { properties: { title } } }))
                 }
               });
+              registerAddedSheetsInGridMap(mirArchGridByTitle, addArchTabsRes);
             }
 
             const archPhotoIdMap = new Map<string, string>(photoIdMap);
@@ -1959,6 +2151,13 @@ async function runMirrorDriveBackup(params: {
 
             if (archBatchWrite.length > 0 || archRangesToClear.length > 0) {
               if (archBatchWrite.length > 0) {
+                await ensureMirrorSheetGridCapacity(
+                  sheets,
+                  existingArchMirror.id,
+                  archBatchWrite,
+                  mirArchGridByTitle,
+                  mirrorWriteDeadlineMs
+                );
                 await executeChunkedServerValuesBatchUpdate(
                   sheets,
                   existingArchMirror.id,

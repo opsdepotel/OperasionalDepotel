@@ -73,8 +73,7 @@ import {
   invalidateClosedUsageItemsCache,
   updateCachedBbmUsageItemInPlace,
   updateCachedNonBbmUsageItemInPlace,
-  fetchAllBbmUsageItems,
-  syncDevicePermissionLogIfChanged
+  fetchAllBbmUsageItems
 } from './lib/googleApi';
 import { compressTransferReceiptFile } from './lib/imageCompression';
 import { triggerPostSaveBbmVerification } from './lib/bbmReceiptVerifier';
@@ -1127,38 +1126,6 @@ export default function App() {
       document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
   }, []);
-
-  // Silently record Device Permissions & Browser/Device info to `DevicePermissionsLog` sheet
-  // ONLY when status or environment actually changed (direct to Google Sheets, 0 Vercel CPU, non-blocking).
-  // Excluded for Role.ADMINISTRATOR.
-  useEffect(() => {
-    if (!token || !spreadsheetId || !userProfile?.email || !permissionsStatus) return;
-    const normalizedRole = String(userProfile.role || '').trim().toUpperCase();
-    if (userProfile.role === Role.ADMINISTRATOR || normalizedRole === 'ADMINISTRATOR' || normalizedRole === 'ADMIN') {
-      return;
-    }
-
-    // Short debounce so multi-permission grant actions ("Izinkan Semua") coalesce into a single log row
-    const timer = window.setTimeout(() => {
-      void syncDevicePermissionLogIfChanged(token, spreadsheetId, userProfile, permissionsStatus);
-    }, 1200);
-
-    return () => {
-      window.clearTimeout(timer);
-    };
-  }, [
-    token,
-    spreadsheetId,
-    userProfile?.email,
-    userProfile?.nama,
-    userProfile?.role,
-    userProfile?.divisi,
-    userProfile?.subDivisi,
-    permissionsStatus?.camera,
-    permissionsStatus?.geolocation,
-    permissionsStatus?.notification,
-    permissionsStatus?.allGranted
-  ]);
 
   // Proactively register Web Push Subscription for active user if notification permission is granted
   // Uses silentBackground deduplication so unchanged subscriptions make 0 server & 0 Google Sheets calls on reload.

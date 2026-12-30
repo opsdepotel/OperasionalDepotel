@@ -262,9 +262,8 @@ export const AdminArchiveModal: React.FC<AdminArchiveModalProps> = ({
                     </h4>
                     <p className="text-xs text-slate-700 mt-1 leading-relaxed">
                       Memindahkan baris log non-keuangan yang berusia <strong>lebih dari 60 hari</strong> dari tab{' '}
-                      <span className="font-semibold">Activity</span>,{' '}
-                      <span className="font-semibold">ResetDeviceLog</span>, dan{' '}
-                      <span className="font-semibold">DevicePermissionsLog</span> ke Spreadsheet Arsip tahunan.
+                      <span className="font-semibold">Activity</span> dan{' '}
+                      <span className="font-semibold">ResetDeviceLog</span> ke Spreadsheet Arsip tahunan.
                       Proses ini <strong>tidak menyentuh saldo, pengajuan, maupun laporan keuangan</strong>.
                     </p>
                   </div>
@@ -291,7 +290,7 @@ export const AdminArchiveModal: React.FC<AdminArchiveModalProps> = ({
 
               {currentPreview && (
                 <div className="space-y-4">
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <div className="p-3.5 rounded-2xl border border-slate-200 bg-white">
                       <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">
                         Tab Activity (&gt;60 Hari)
@@ -314,18 +313,6 @@ export const AdminArchiveModal: React.FC<AdminArchiveModalProps> = ({
                       </div>
                       <p className="text-[11px] text-slate-500 mt-0.5">
                         Tetap aktif: {(currentPreview.remainingRowCounts.resetDeviceLog || 0).toLocaleString('id-ID')} baris
-                      </p>
-                    </div>
-                    <div className="p-3.5 rounded-2xl border border-slate-200 bg-white">
-                      <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">
-                        DevicePermissionsLog (&gt;60 Hari)
-                      </span>
-                      <div className="text-xl font-display font-bold text-indigo-700 mt-1">
-                        {(currentPreview.rowCounts.devicePermissionsLog || 0).toLocaleString('id-ID')}{' '}
-                        <span className="text-xs font-normal text-slate-400">baris diarsipkan</span>
-                      </div>
-                      <p className="text-[11px] text-slate-500 mt-0.5">
-                        Tetap aktif: {(currentPreview.remainingRowCounts.devicePermissionsLog || 0).toLocaleString('id-ID')} baris
                       </p>
                     </div>
                   </div>
@@ -701,8 +688,7 @@ export const AdminArchiveModal: React.FC<AdminArchiveModalProps> = ({
                       (batch.rowCounts.itemReviewHistory || 0) +
                       (batch.rowCounts.kategoriLaporan || 0) +
                       (batch.rowCounts.activity || 0) +
-                      (batch.rowCounts.resetDeviceLog || 0) +
-                      (batch.rowCounts.devicePermissionsLog || 0);
+                      (batch.rowCounts.resetDeviceLog || 0);
                     return (
                       <div
                         key={batch.archiveId}
