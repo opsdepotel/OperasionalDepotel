@@ -22,7 +22,11 @@ import {
   KATEGORI_LAPORAN_SHEET,
   invalidateKategoriRowsCache
 } from './kategoriLaporanService.js';
-import { invalidateServerSyncCache } from './syncRoutes.js';
+import {
+  bumpMasterCacheVersion,
+  getMasterCacheVersions,
+  invalidateServerSyncCache
+} from './syncRoutes.js';
 import {
   deleteSharedServerCache,
   getSharedServerCache,
@@ -101,8 +105,8 @@ const RESET_DEVICE_LOG_DEFAULT_HEADERS = [
   'LogID', 'Timestamp', 'AdminEmail', 'AdminNama', 'TargetUserEmail', 'TargetUserNama', 'OldDeviceId', 'Keterangan'
 ];
 
-const ARCHIVE_META_RAM_TTL_MS = 5 * 60 * 1000;
-const ARCHIVE_META_SHARED_TTL_MS = 10 * 60 * 1000;
+const ARCHIVE_META_RAM_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours RAM TTL (ArchiveMeta only changes on explicit Admin archive execute)
+const ARCHIVE_META_SHARED_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours Firestore TTL (invalidated immediately on executeArchiveOperation)
 const ARCHIVE_READ_RAM_TTL_MS = 10 * 60 * 1000;
 const USERS_SUBORDINATE_TTL_MS = 5 * 60 * 1000;
 const CHUNK_MAX_ROWS = 400;
@@ -1031,10 +1035,54 @@ function archiveBatchToRow(batch: ArchiveBatchMeta): Array<string | number | boo
   ];
 }
 
+async function hasArchiveMetaTab(
+  token: string,
+  spreadsheetId: string,
+  forceRefresh: boolean
+): Promise<boolean> {
+  const targetLower = ARCHIVE_META_SHEET.toLowerCase();
+  const masterMeta = await getMasterCacheVersions(spreadsheetId).catch(() => null);
+  const cachedTitles = Array.isArray(masterMeta?.titles) ? masterMeta.titles : [];
+
+  if (!forceRefresh && cachedTitles.length > 0) {
+    return cachedTitles.some((t) => String(t || '').trim().toLowerCase() === targetLower);
+  }
+
+  // Query spreadsheet metadata (always HTTP 200) instead of probing a potentially missing range (HTTP 400)
+  const metaRes = await fetchWithRetry(
+    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}?fields=sheets.properties.title`,
+    {
+      cache: 'no-store',
+      headers: { Authorization: `Bearer ${token}` }
+    },
+    15_000,
+    1
+  );
+
+  if (!metaRes.ok) {
+    // Fallback conservatively to reading ArchiveMeta if metadata lookup transiently failed
+    return true;
+  }
+
+  const metaJson: any = await metaRes.json().catch(() => null);
+  const liveTitles: string[] = Array.isArray(metaJson?.sheets)
+    ? metaJson.sheets
+        .map((s: any) => String(s?.properties?.title || '').trim())
+        .filter(Boolean)
+    : [];
+
+  if (liveTitles.length > 0 && cachedTitles.length === 0) {
+    void bumpMasterCacheVersion(spreadsheetId, ['sheetTitles'], { titles: liveTitles });
+  }
+
+  return liveTitles.some((t) => t.toLowerCase() === targetLower);
+}
+
 /**
  * Loads `ArchiveMeta` summary (Opsi B Roll-up + batch history) using 3-tier cache:
- * L1 RAM (5 min) -> L2 Shared Firestore Cache (10 min) -> L3 Google Sheets `ArchiveMeta` tab.
- * Gracefully returns an empty summary if `ArchiveMeta` tab has not been created yet (0 errors).
+ * L1 RAM (6 hours) -> L2 Shared Firestore Cache (24 hours) -> L3 Google Sheets `ArchiveMeta` tab.
+ * Checks cached/live spreadsheet sheet titles first so a non-existent `ArchiveMeta` tab never
+ * triggers HTTP 400 errors on Google Sheets API.
  */
 export async function getArchiveSummary(
   spreadsheetId: string,
@@ -1058,9 +1106,32 @@ export async function getArchiveSummary(
     }
   }
 
+  // Fast path: if cached sheet titles already prove ArchiveMeta does not exist, avoid any Google Sheets API call
+  if (!forceRefresh) {
+    const masterMeta = await getMasterCacheVersions(sid).catch(() => null);
+    const cachedTitles = Array.isArray(masterMeta?.titles) ? masterMeta.titles : [];
+    if (
+      cachedTitles.length > 0 &&
+      !cachedTitles.some((t) => String(t || '').trim().toLowerCase() === ARCHIVE_META_SHEET.toLowerCase())
+    ) {
+      const emptySummary = buildRollupSummary(sid, []);
+      archiveSummaryRamCache.set(sid, { summary: emptySummary, cachedAt: now });
+      void setSharedServerCache(getArchiveMetaSharedKey(sid), emptySummary, ARCHIVE_META_SHARED_TTL_MS);
+      return emptySummary;
+    }
+  }
+
   const tokenRes = await getServerAccessToken();
   if (!tokenRes.token) {
     throw new Error('Token Google server tidak tersedia.');
+  }
+
+  const archiveTabExists = await hasArchiveMetaTab(tokenRes.token, sid, forceRefresh);
+  if (!archiveTabExists) {
+    const emptySummary = buildRollupSummary(sid, []);
+    archiveSummaryRamCache.set(sid, { summary: emptySummary, cachedAt: now });
+    void setSharedServerCache(getArchiveMetaSharedKey(sid), emptySummary, ARCHIVE_META_SHARED_TTL_MS);
+    return emptySummary;
   }
 
   const readUrl = `https://sheets.googleapis.com/v4/spreadsheets/${sid}/values/${encodeURIComponent(
@@ -1979,8 +2050,19 @@ export async function executeArchiveOperation(
       await ensureTabsAndHeaders(token, sid, [{ title: ARCHIVE_META_SHEET, headers: ARCHIVE_META_HEADERS }]);
       await appendRowsChunked(token, sid, ARCHIVE_META_SHEET, [archiveBatchToRow(batch)]);
 
+      const curMeta = await getMasterCacheVersions(sid).catch(() => null);
+      if (
+        curMeta &&
+        Array.isArray(curMeta.titles) &&
+        curMeta.titles.length > 0 &&
+        !curMeta.titles.some((t) => t.trim().toLowerCase() === ARCHIVE_META_SHEET.toLowerCase())
+      ) {
+        void bumpMasterCacheVersion(sid, ['sheetTitles'], {
+          titles: [...curMeta.titles, ARCHIVE_META_SHEET]
+        });
+      }
       invalidateArchiveCaches(sid);
-      invalidateServerSyncCache(sid, ['activity', 'resetDeviceLog']);
+      invalidateServerSyncCache(sid, ['activity', 'resetDeviceLog'], { includeTitles: true });
       const updatedSummary = await getArchiveSummary(sid, true);
 
       return {
@@ -2138,8 +2220,19 @@ export async function executeArchiveOperation(
     invalidateUsageCache(sid);
     invalidateHistoryCache(sid);
     invalidateKategoriRowsCache(sid);
+    const curMeta = await getMasterCacheVersions(sid).catch(() => null);
+    if (
+      curMeta &&
+      Array.isArray(curMeta.titles) &&
+      curMeta.titles.length > 0 &&
+      !curMeta.titles.some((t) => t.trim().toLowerCase() === ARCHIVE_META_SHEET.toLowerCase())
+    ) {
+      void bumpMasterCacheVersion(sid, ['sheetTitles'], {
+        titles: [...curMeta.titles, ARCHIVE_META_SHEET]
+      });
+    }
     invalidateArchiveCaches(sid);
-    invalidateServerSyncCache(sid);
+    invalidateServerSyncCache(sid, undefined, { includeTitles: true });
 
     const updatedSummary = await getArchiveSummary(sid, true);
     return {

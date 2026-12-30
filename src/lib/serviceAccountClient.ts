@@ -100,13 +100,23 @@ export async function fetchServiceAccountToken(forceRefresh = false): Promise<{ 
 
   inFlightTokenPromise = (async () => {
     try {
-      const res = await fetch('/api/google/token');
+      const tokenUrl = forceRefresh ? '/api/google/token?forceRefresh=true' : '/api/google/token';
+      const res = await fetch(tokenUrl, { cache: 'no-store' });
       const data = await res.json().catch(() => ({}));
       const validToken = data.accessToken || data.token;
       if (res.ok && data.success && validToken) {
         const resolvedEmail = data.serviceAccountEmail || 'service-account@google.iam.gserviceaccount.com';
+        const serverExpiresInSec =
+          typeof data.expiresIn === 'number' && Number.isFinite(data.expiresIn) && data.expiresIn > 60
+            ? Math.min(3500, Math.floor(data.expiresIn))
+            : null;
+        // Stay 3 minutes ahead of server expiry (clock-skew safe via relative expiresIn) so proactive refresh beats 401
+        const effectiveLifetimeMs =
+          serverExpiresInSec !== null
+            ? Math.max(60 * 1000, (serverExpiresInSec - 180) * 1000)
+            : 2700 * 1000;
         cachedServiceToken = validToken;
-        cachedTokenExpiry = Date.now() + 3000 * 1000; // ~50 minutes
+        cachedTokenExpiry = Date.now() + effectiveLifetimeMs;
         cachedServiceEmail = resolvedEmail;
         try {
           if (typeof sessionStorage !== 'undefined') {

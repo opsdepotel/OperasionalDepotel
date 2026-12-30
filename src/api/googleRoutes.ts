@@ -533,7 +533,8 @@ googleAuthRouter.get('/status', async (req, res) => {
  */
 googleAuthRouter.get('/token', async (req, res) => {
   try {
-    const tokenResult = await getServerAccessToken();
+    const forceRefresh = req.query.forceRefresh === 'true';
+    const tokenResult = await getServerAccessToken({ forceRefresh });
     if (!tokenResult.token) {
       return res.status(503).json({
         success: false,
@@ -543,10 +544,15 @@ googleAuthRouter.get('/token', async (req, res) => {
     }
 
     const status = getGoogleAuthStatus();
+    const expiresAt = tokenResult.expiresAt ?? Date.now() + 3000 * 1000;
+    const expiresIn = Math.max(60, Math.floor((expiresAt - Date.now()) / 1000));
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
     res.json({
       success: true,
       token: tokenResult.token,
       accessToken: tokenResult.token,
+      expiresAt,
+      expiresIn,
       authMode: tokenResult.type,
       serviceAccountEmail: status.serviceAccountEmail
     });

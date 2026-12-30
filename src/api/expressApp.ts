@@ -235,6 +235,21 @@ function isGeminiQuotaError(err: any): boolean {
   );
 }
 
+function isGeminiTimeoutOrAbortError(err: any): boolean {
+  const name = String(err?.name || '');
+  const causeName = String(err?.cause?.name || '');
+  const msg = `${String(err?.message || '')} ${String(err?.cause?.message || '')}`.toLowerCase();
+  return (
+    name === 'TimeoutError' ||
+    name === 'AbortError' ||
+    causeName === 'TimeoutError' ||
+    causeName === 'AbortError' ||
+    msg.includes('timed out') ||
+    msg.includes('operation was aborted') ||
+    msg.includes('aborted due to timeout')
+  );
+}
+
 function isGeminiModelInCooldown(modelName: string): boolean {
   hydrateCooldownFromDiskOnce();
   const until = geminiModelCooldownUntil.get(modelName);
@@ -247,7 +262,12 @@ function isGeminiModelInCooldown(modelName: string): boolean {
   return true;
 }
 
-function markGeminiModelCooldown(modelName: string, err?: any, overrideCooldownMs?: number): void {
+function markGeminiModelCooldown(
+  modelName: string,
+  err?: any,
+  overrideCooldownMs?: number,
+  reasonLabel?: string
+): void {
   hydrateCooldownFromDiskOnce();
   const msg = `${String(err?.message || '')} ${String(err?.cause?.message || '')}`.toLowerCase();
   const isDailyLimit =
@@ -270,10 +290,11 @@ function markGeminiModelCooldown(modelName: string, err?: any, overrideCooldownM
   if (nextUntil > existing) {
     geminiModelCooldownUntil.set(modelName, nextUntil);
     persistCooldownToDisk();
+    const label =
+      reasonLabel ||
+      (overrideCooldownMs ? '503/outage' : isDailyLimit ? 'daily quota' : 'RPM/429');
     console.warn(
-      `[gemini-cooldown] Model ${modelName} paused for ${Math.round(cooldownMs / 1000)}s (${
-        overrideCooldownMs ? '503/outage' : isDailyLimit ? 'daily quota' : 'RPM/429'
-      }).`
+      `[gemini-cooldown] Model ${modelName} paused for ${Math.round(cooldownMs / 1000)}s (${label}).`
     );
   }
 }
@@ -890,15 +911,12 @@ Berikan analisis yang objektif, teliti, dan terstruktur dalam format JSON.`;
             ai = await getGenAI(true);
           }
 
-          const isTimeoutErr =
-            modelErr?.name === 'TimeoutError' ||
-            errLower.includes('timed out') ||
-            errLower.includes('aborted due to timeout');
+          const isTimeoutErr = isGeminiTimeoutOrAbortError(modelErr);
 
           if (isTimeoutErr) {
             sawNetworkError = true;
             ai = await getGenAI(true);
-            markGeminiModelCooldown(modelName, modelErr, 90 * 1000);
+            markGeminiModelCooldown(modelName, modelErr, 90 * 1000, 'timeout/aborted');
           }
 
           const isHighDemandErr =
@@ -1154,13 +1172,9 @@ Berikan analisis yang objektif, teliti, dan terstruktur dalam format JSON.`;
             escLower.includes('high demand')
           ) {
             markGeminiModelCooldown(escalationModel, escalateErr, 3 * 60 * 1000);
-          } else if (
-            escalateErr?.name === 'TimeoutError' ||
-            escLower.includes('timed out') ||
-            escLower.includes('aborted due to timeout')
-          ) {
+          } else if (isGeminiTimeoutOrAbortError(escalateErr)) {
             ai = await getGenAI(true);
-            markGeminiModelCooldown(escalationModel, escalateErr, 90 * 1000);
+            markGeminiModelCooldown(escalationModel, escalateErr, 90 * 1000, 'timeout/aborted');
           }
           console.warn(
             `[check-screen-recapture] Secondary escalation (${escalationModel}) skipped, trying next or keeping Stage 1 result:`,
@@ -2496,13 +2510,9 @@ Pedoman penting pembacaan struk SPBU Indonesia:
             errLower.includes('high demand')
           ) {
             markGeminiModelCooldown(m, err, 3 * 60 * 1000);
-          } else if (
-            err?.name === 'TimeoutError' ||
-            errLower.includes('timed out') ||
-            errLower.includes('aborted due to timeout')
-          ) {
+          } else if (isGeminiTimeoutOrAbortError(err)) {
             ai = await getGenAI(true);
-            markGeminiModelCooldown(m, err, 90 * 1000);
+            markGeminiModelCooldown(m, err, 90 * 1000, 'timeout/aborted');
           } else if (
             errStr.includes('ECONNRESET') ||
             errStr.includes('UND_ERR_SOCKET') ||
@@ -3124,13 +3134,9 @@ Pedoman wajib agar pembacaan 100% akurat:
             errLower.includes('high demand')
           ) {
             markGeminiModelCooldown(m, err, 3 * 60 * 1000);
-          } else if (
-            err?.name === 'TimeoutError' ||
-            errLower.includes('timed out') ||
-            errLower.includes('aborted due to timeout')
-          ) {
+          } else if (isGeminiTimeoutOrAbortError(err)) {
             ai = await getGenAI(true);
-            markGeminiModelCooldown(m, err, 90 * 1000);
+            markGeminiModelCooldown(m, err, 90 * 1000, 'timeout/aborted');
           } else if (
             errStr.includes('ECONNRESET') ||
             errStr.includes('UND_ERR_SOCKET') ||

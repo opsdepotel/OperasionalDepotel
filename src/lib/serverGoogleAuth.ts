@@ -175,19 +175,32 @@ const OAUTH_FAILURE_COOLDOWN_MS = 30 * 60 * 1000; // 30 minutes circuit breaker 
 /**
  * Gets a fresh access token using either Server OAuth Refresh Token or Service Account.
  */
-export async function getServerAccessToken(): Promise<{
+export async function getServerAccessToken(options?: {
+  forceRefresh?: boolean;
+}): Promise<{
   token: string | null;
   type: 'oauth' | 'service_account' | 'none';
+  expiresAt?: number;
   error?: string;
 }> {
   const now = Date.now();
+  const forceRefresh = Boolean(options?.forceRefresh);
+
+  if (forceRefresh) {
+    cachedOAuthTokenInfo = null;
+    cachedTokenInfo = null;
+  }
 
   // 1. Primary: Try OAuth Refresh Token Auto-Renew (unless circuit breaker is active)
   if (now >= oauthFailureCooldownUntil) {
     const oauthClient = getServerOAuthClient();
     if (oauthClient) {
-      if (cachedOAuthTokenInfo && cachedOAuthTokenInfo.expiresAt > now + 120000) {
-        return { token: cachedOAuthTokenInfo.token, type: 'oauth' };
+      if (!forceRefresh && cachedOAuthTokenInfo && cachedOAuthTokenInfo.expiresAt > now + 120000) {
+        return {
+          token: cachedOAuthTokenInfo.token,
+          type: 'oauth',
+          expiresAt: cachedOAuthTokenInfo.expiresAt
+        };
       }
 
       try {
@@ -195,11 +208,12 @@ export async function getServerAccessToken(): Promise<{
         const token = typeof res === 'string' ? res : res?.token;
         if (token) {
           oauthFailureCooldownUntil = 0;
+          const expiresAt = now + 3500 * 1000;
           cachedOAuthTokenInfo = {
             token,
-            expiresAt: now + 3500 * 1000
+            expiresAt
           };
-          return { token, type: 'oauth' };
+          return { token, type: 'oauth', expiresAt };
         }
       } catch (error: any) {
         const errMsg = error?.response?.data?.error_description || error?.message || String(error);
@@ -212,9 +226,13 @@ export async function getServerAccessToken(): Promise<{
   }
 
   // 2. Secondary: Try Service Account
-  const saToken = await getServiceAccountAccessToken();
+  const saToken = await getServiceAccountAccessToken(forceRefresh);
   if (saToken) {
-    return { token: saToken, type: 'service_account' };
+    return {
+      token: saToken,
+      type: 'service_account',
+      expiresAt: cachedTokenInfo?.expiresAt
+    };
   }
 
   return {
@@ -227,11 +245,14 @@ export async function getServerAccessToken(): Promise<{
 /**
  * Gets a fresh access token using the Service Account credentials.
  */
-export async function getServiceAccountAccessToken(): Promise<string | null> {
+export async function getServiceAccountAccessToken(forceRefresh = false): Promise<string | null> {
   const auth = getServiceAccountAuth();
   if (!auth) return null;
 
   const now = Date.now();
+  if (forceRefresh) {
+    cachedTokenInfo = null;
+  }
   // Return cached token if valid for at least 2 more minutes
   if (cachedTokenInfo && cachedTokenInfo.expiresAt > now + 120000) {
     return cachedTokenInfo.token;
