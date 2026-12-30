@@ -1,15 +1,16 @@
 import express from 'express';
 import { requireFirebaseAuth, resolveUserRole } from './authMiddleware.js';
 import { readServerConfig } from './expressApp.js';
-import {
-  executeArchiveOperation,
-  getArchiveSummary,
-  getArchivedFinancialRequestDetail,
-  previewArchiveOperation,
-  searchArchivedActivities,
-  searchArchivedFinancialRequests
-} from './archiveService.js';
 import { ArchiveCategoryType, Role } from '../types.js';
+
+type ArchiveServiceModule = typeof import('./archiveService.js');
+let archiveServicePromise: Promise<ArchiveServiceModule> | null = null;
+function loadArchiveService(): Promise<ArchiveServiceModule> {
+  if (!archiveServicePromise) {
+    archiveServicePromise = import('./archiveService.js');
+  }
+  return archiveServicePromise;
+}
 
 export const archiveRouter = express.Router();
 
@@ -50,6 +51,7 @@ archiveRouter.get('/summary', requireFirebaseAuth, async (req, res) => {
   try {
     const spreadsheetId = resolveSafeSpreadsheetId(req.query.spreadsheetId);
     const forceRefresh = req.query.forceRefresh === 'true';
+    const { getArchiveSummary } = await loadArchiveService();
     const summary = await getArchiveSummary(spreadsheetId, forceRefresh);
 
     res.setHeader(
@@ -95,6 +97,7 @@ archiveRouter.post('/preview', requireFirebaseAuth, async (req, res) => {
     const spreadsheetId = resolveSafeSpreadsheetId(body.spreadsheetId);
     const minAgeDays = parseMinAgeDays(body.minAgeDays ?? 60);
 
+    const { previewArchiveOperation } = await loadArchiveService();
     const preview = await previewArchiveOperation(type, spreadsheetId, minAgeDays);
     return res.json({
       success: true,
@@ -136,6 +139,7 @@ archiveRouter.post('/execute', requireFirebaseAuth, async (req, res) => {
     const minAgeDays = parseMinAgeDays(body.minAgeDays ?? 60);
     const actorEmail = (req.user!.email || 'administrator').trim();
 
+    const { executeArchiveOperation } = await loadArchiveService();
     const result = await executeArchiveOperation(type, actorEmail, spreadsheetId, minAgeDays);
     return res.json({
       success: true,
@@ -158,6 +162,7 @@ archiveRouter.get('/financial', requireFirebaseAuth, async (req, res) => {
   try {
     const role = await ensureRole(req);
     const spreadsheetId = resolveSafeSpreadsheetId(req.query.spreadsheetId);
+    const { searchArchivedFinancialRequests } = await loadArchiveService();
     const result = await searchArchivedFinancialRequests({
       spreadsheetId,
       actorEmail: req.user!.email || '',
@@ -205,6 +210,7 @@ archiveRouter.get('/financial/:uid', requireFirebaseAuth, async (req, res) => {
         ? req.query.archiveSpreadsheetId.trim()
         : undefined;
 
+    const { getArchivedFinancialRequestDetail } = await loadArchiveService();
     const detail = await getArchivedFinancialRequestDetail({
       uid,
       spreadsheetId,
@@ -243,6 +249,7 @@ archiveRouter.get('/activities', requireFirebaseAuth, async (req, res) => {
   try {
     const role = await ensureRole(req);
     const spreadsheetId = resolveSafeSpreadsheetId(req.query.spreadsheetId);
+    const { searchArchivedActivities } = await loadArchiveService();
     const result = await searchArchivedActivities({
       spreadsheetId,
       actorEmail: req.user!.email || '',

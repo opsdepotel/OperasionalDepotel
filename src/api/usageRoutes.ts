@@ -9,6 +9,7 @@ import { UsageReportItem, ItemStatus, Role } from '../types.js';
 import {
   deleteSharedServerCache,
   getSharedServerCache,
+  scheduleThrottledSharedServerCache,
   setSharedServerCache
 } from './firestoreServerCache.js';
 
@@ -29,7 +30,7 @@ interface SerializedUsageSnapshot {
 
 let cache: CachedUsageData | null = null;
 let lastUsageSpreadsheetId = '';
-const CACHE_TTL_MS = 3 * 60 * 1000; // 3 minutes TTL (aligned with KategoriLaporan cache; invalidated immediately on /api/laporan/invalidate)
+const CACHE_TTL_MS = 15 * 60 * 1000; // 15 minutes TTL (aligned with KategoriLaporan & History caches; invalidated immediately on mutations)
 const SHARED_LAPORAN_HEADER_INDICES_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours shared header index cache
 const FORCE_REFRESH_COOLDOWN_MS = 10 * 1000; // 10 seconds cooldown to protect Google Sheets quota & Vercel CPU
 const inFlightUsageFetches = new Map<string, Promise<CachedUsageData>>();
@@ -111,15 +112,31 @@ function hydrateUsageFromSnapshot(
   };
 }
 
-function persistUsageSnapshotToSharedCache(data: CachedUsageData): void {
+function buildUsageSnapshot(data: CachedUsageData): SerializedUsageSnapshot {
   const rowEntry = laporanRowNumberCache.get(data.spreadsheetId);
   const rowNumberByIdPairs =
     rowEntry && rowEntry.byItemId.size > 0 ? Array.from(rowEntry.byItemId.entries()) : undefined;
-  const snapshot: SerializedUsageSnapshot = {
+  return {
     all: data.all,
     rowNumberByIdPairs
   };
-  void setSharedServerCache(getUsageSharedCacheKey(data.spreadsheetId), snapshot, CACHE_TTL_MS);
+}
+
+function persistUsageSnapshotToSharedCache(
+  data: CachedUsageData,
+  options?: { immediate?: boolean }
+): void {
+  const cacheKey = getUsageSharedCacheKey(data.spreadsheetId);
+  if (options?.immediate) {
+    void setSharedServerCache(cacheKey, buildUsageSnapshot(data), CACHE_TTL_MS);
+    return;
+  }
+  scheduleThrottledSharedServerCache(
+    cacheKey,
+    () => (cache && cache.spreadsheetId === data.spreadsheetId ? buildUsageSnapshot(cache) : null),
+    CACHE_TTL_MS,
+    10_000
+  );
 }
 
 function loadLaporanHeadersFromTmp(
@@ -923,7 +940,7 @@ async function fetchFreshUsageCache(spreadsheetId: string): Promise<CachedUsageD
     spreadsheetId
   };
 
-  persistUsageSnapshotToSharedCache(cache);
+  persistUsageSnapshotToSharedCache(cache, { immediate: true });
   return cache;
 }
 

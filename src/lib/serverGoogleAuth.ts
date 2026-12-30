@@ -1,7 +1,9 @@
 import { OAuth2Client, JWT } from 'google-auth-library';
 import dotenv from 'dotenv';
 
-dotenv.config({ override: true });
+if (!process.env.VERCEL) {
+  dotenv.config({ override: true });
+}
 
 let cachedAuthClient: any = null;
 let cachedTokenInfo: { token: string; expiresAt: number } | null = null;

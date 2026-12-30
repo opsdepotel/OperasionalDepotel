@@ -74,7 +74,9 @@ import {
   serializeNonBbmDetail,
 } from '../lib/nonBbmReceiptVerificationLogic.js';
 
-dotenv.config({ override: true });
+if (!process.env.VERCEL) {
+  dotenv.config({ override: true });
+}
 
 // Server-side App Database Config Storage
 export interface ServerAppConfig {

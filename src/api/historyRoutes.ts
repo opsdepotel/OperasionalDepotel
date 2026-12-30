@@ -6,6 +6,7 @@ import { Role } from '../types.js';
 import {
   deleteSharedServerCache,
   getSharedServerCache,
+  scheduleThrottledSharedServerCache,
   setSharedServerCache
 } from './firestoreServerCache.js';
 
@@ -87,17 +88,29 @@ function hydrateHistoryFromSnapshot(
   };
 }
 
-function persistHistorySnapshotToSharedCache(data: CachedHistoryData): void {
-  const snapshot: SerializedHistorySnapshot = {
+function buildHistorySnapshot(data: CachedHistoryData): SerializedHistorySnapshot {
+  return {
     all: data.all,
     uidToApplicantEmail: Array.from(data.uidToApplicantEmail.entries()),
     closedUids: Array.from(data.closedUids.values()),
     cancelledUids: Array.from(data.cancelledUids.values())
   };
-  void setSharedServerCache(
-    getHistorySharedCacheKey(data.spreadsheetId),
-    snapshot,
-    SHARED_HISTORY_CACHE_TTL_MS
+}
+
+function persistHistorySnapshotToSharedCache(
+  data: CachedHistoryData,
+  options?: { immediate?: boolean }
+): void {
+  const cacheKey = getHistorySharedCacheKey(data.spreadsheetId);
+  if (options?.immediate) {
+    void setSharedServerCache(cacheKey, buildHistorySnapshot(data), SHARED_HISTORY_CACHE_TTL_MS);
+    return;
+  }
+  scheduleThrottledSharedServerCache(
+    cacheKey,
+    () => (cache && cache.spreadsheetId === data.spreadsheetId ? buildHistorySnapshot(cache) : null),
+    SHARED_HISTORY_CACHE_TTL_MS,
+    10_000
   );
 }
 
@@ -498,7 +511,7 @@ async function fetchFreshHistoryCache(spreadsheetId: string): Promise<CachedHist
     spreadsheetId
   };
 
-  persistHistorySnapshotToSharedCache(cache);
+  persistHistorySnapshotToSharedCache(cache, { immediate: true });
   return cache;
 }
 

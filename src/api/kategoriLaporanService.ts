@@ -39,6 +39,7 @@ import type { KategoriLaporanRow, UsageReportItem } from '../types.js';
 import {
   deleteSharedServerCache,
   getSharedServerCache,
+  scheduleThrottledSharedServerCache,
   setSharedServerCache
 } from './firestoreServerCache.js';
 
@@ -64,9 +65,9 @@ const sheetLocks = new Map<string, Promise<unknown>>();
 const LAYER1_RULES = compileCategoryRules();
 
 // Server-side 2-tier cache for KategoriLaporan rows:
-// L1 RAM (3 min) -> L2 Shared Firestore Cache (15 min, anti cold-start, gzip-compressed) -> L3 Google Sheets.
+// L1 RAM (15 min) -> L2 Shared Firestore Cache (15 min, anti cold-start, async gzip-compressed) -> L3 Google Sheets.
 // Updated immediately in-place on any sync/manual edit/delete so sync delay stays zero.
-const KATEGORI_ROWS_CACHE_TTL_MS = 3 * 60 * 1000;
+const KATEGORI_ROWS_CACHE_TTL_MS = 15 * 60 * 1000;
 const KATEGORI_ROWS_SHARED_CACHE_TTL_MS = 15 * 60 * 1000;
 const kategoriRowsMemoryCache = new Map<string, { rows: KategoriLaporanRow[]; cachedAt: number }>();
 const learningModelCache = new Map<
@@ -113,7 +114,7 @@ export function invalidateKategoriRowsCache(spreadsheetId?: string): void {
 function setKategoriRowsCache(
   spreadsheetId: string,
   rows: KategoriLaporanRow[],
-  options?: { skipSharedWrite?: boolean }
+  options?: { skipSharedWrite?: boolean; immediateSharedWrite?: boolean }
 ): void {
   if (!spreadsheetId) return;
   const copy = rows.slice();
@@ -122,11 +123,17 @@ function setKategoriRowsCache(
     cachedAt: Date.now()
   });
   if (!options?.skipSharedWrite) {
-    void setSharedServerCache(
-      getKategoriSharedCacheKey(spreadsheetId),
-      copy,
-      KATEGORI_ROWS_SHARED_CACHE_TTL_MS
-    );
+    const cacheKey = getKategoriSharedCacheKey(spreadsheetId);
+    if (options?.immediateSharedWrite) {
+      void setSharedServerCache(cacheKey, copy, KATEGORI_ROWS_SHARED_CACHE_TTL_MS);
+    } else {
+      scheduleThrottledSharedServerCache(
+        cacheKey,
+        () => kategoriRowsMemoryCache.get(spreadsheetId)?.rows ?? null,
+        KATEGORI_ROWS_SHARED_CACHE_TTL_MS,
+        10_000
+      );
+    }
   }
 }
 
@@ -1323,7 +1330,7 @@ export async function listKategoriLaporanRows(
     const rawValues = await fetchKategoriRangeWithLazyEnsure(tokenRes.token, spreadsheetId);
     const parsed = parseValuesToRows(rawValues);
     const rows = parsed.map(p => p.data);
-    setKategoriRowsCache(spreadsheetId, rows);
+    setKategoriRowsCache(spreadsheetId, rows, { immediateSharedWrite: true });
 
     // Automatically compact pre-existing truly empty interior rows inside the write lock
     // (re-reads fresh sheet inside lock so concurrent writes can never be touched).

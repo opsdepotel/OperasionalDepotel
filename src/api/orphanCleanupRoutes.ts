@@ -1,12 +1,16 @@
 import express from 'express';
 import { requireFirebaseAuth, resolveUserRole } from './authMiddleware.js';
 import { readServerConfig } from './expressApp.js';
-import {
-  executeOrphanCleanupOperation,
-  normalizeOrphanCleanupOptions,
-  previewOrphanCleanupOperation
-} from './orphanCleanupService.js';
 import { Role } from '../types.js';
+
+type OrphanCleanupServiceModule = typeof import('./orphanCleanupService.js');
+let orphanCleanupServicePromise: Promise<OrphanCleanupServiceModule> | null = null;
+function loadOrphanCleanupService(): Promise<OrphanCleanupServiceModule> {
+  if (!orphanCleanupServicePromise) {
+    orphanCleanupServicePromise = import('./orphanCleanupService.js');
+  }
+  return orphanCleanupServicePromise;
+}
 
 export const orphanCleanupRouter = express.Router();
 
@@ -43,6 +47,8 @@ orphanCleanupRouter.post('/preview', requireFirebaseAuth, async (req, res) => {
 
     const body = req.body && typeof req.body === 'object' ? req.body : {};
     const spreadsheetId = resolveSafeSpreadsheetId(body.spreadsheetId);
+    const { normalizeOrphanCleanupOptions, previewOrphanCleanupOperation } =
+      await loadOrphanCleanupService();
     const options = normalizeOrphanCleanupOptions(body.options);
 
     const preview = await previewOrphanCleanupOperation(options, spreadsheetId);
@@ -77,6 +83,8 @@ orphanCleanupRouter.post('/execute', requireFirebaseAuth, async (req, res) => {
 
     const body = req.body && typeof req.body === 'object' ? req.body : {};
     const spreadsheetId = resolveSafeSpreadsheetId(body.spreadsheetId);
+    const { executeOrphanCleanupOperation, normalizeOrphanCleanupOptions } =
+      await loadOrphanCleanupService();
     const options = normalizeOrphanCleanupOptions(body.options);
     const actorEmail = (req.user!.email || 'administrator').trim();
 
