@@ -11,6 +11,7 @@ import {
 } from '../lib/serverPush.js';
 import { syncSubscriptionToGoogleSheets } from '../lib/serverPushToSheets.js';
 import { requireFirebaseAuth, requireRole, resolveUserRole } from './authMiddleware.js';
+import { runInBackground } from './vercelBackground.js';
 import { Role } from '../types.js';
 
 export const pushRouter = express.Router();
@@ -65,11 +66,13 @@ pushRouter.post('/subscribe', requireFirebaseAuth, (req, res) => {
       userAgent,
     });
 
-    syncSubscriptionToGoogleSheets(email, subscription, {
-      userAgent,
-    }).catch((err) => {
-      console.warn('[WebPush Express] Sync to Google Sheets failed:', err);
-    });
+    runInBackground(
+      syncSubscriptionToGoogleSheets(email, subscription, {
+        userAgent,
+      }).catch((err) => {
+        console.warn('[WebPush Express] Sync to Google Sheets failed:', err);
+      })
+    );
 
     res.json({
       success: true,

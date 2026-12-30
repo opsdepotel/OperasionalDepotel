@@ -20,6 +20,7 @@ import {
   getFirestoreDatabaseId,
   hasFirebaseAdminServiceAccount
 } from './firebaseAdminApp.js';
+import { runInBackground } from './vercelBackground.js';
 
 const gzipAsync = promisify(zlib.gzip);
 const gunzipAsync = promisify(zlib.gunzip);
@@ -27,21 +28,26 @@ const gunzipAsync = promisify(zlib.gunzip);
 const CACHE_COLLECTION = 'server_cache';
 const MAX_FIRESTORE_PAYLOAD_BYTES = 750_000; // Safe margin below 1 MiB Firestore document cap
 const GZIP_THRESHOLD_BYTES = 4_096;
-const READ_TIMEOUT_MS = 2_500;
-const WRITE_TIMEOUT_MS = 3_000;
-const CIRCUIT_BREAKER_COOLDOWN_MS = 5 * 60 * 1000; // 5 minutes cooldown after IAM/quota/network failure
+const READ_TIMEOUT_MS = 3_000;
+const WRITE_TIMEOUT_MS = 5_000;
+const CIRCUIT_BREAKER_COOLDOWN_MS = 5 * 60 * 1000; // 5 minutes cooldown after IAM/quota/unconfigured failure
+const VERCEL_TRAILING_COALESCE_MS = 1_500;
 
 let cachedFirestoreDb: Firestore | null = null;
 let circuitOpenUntil = 0;
 let lastCircuitWarnAt = 0;
-const pendingCacheWriteTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const pendingCacheWriteTimers = new Map<
+  string,
+  { timer: ReturnType<typeof setTimeout>; resolve: () => void }
+>();
 const lastCacheWriteAtByDoc = new Map<string, number>();
 
 function clearPendingCacheWrite(docId: string): void {
   const existing = pendingCacheWriteTimers.get(docId);
   if (existing) {
-    clearTimeout(existing);
+    clearTimeout(existing.timer);
     pendingCacheWriteTimers.delete(docId);
+    existing.resolve();
   }
 }
 
@@ -160,7 +166,11 @@ export async function decodeCachePayloadAsync<T>(
   return null;
 }
 
-function tripCircuitBreaker(operation: string, err: any): void {
+function tripCircuitBreaker(
+  operation: string,
+  err: any,
+  options?: { backgroundWrite?: boolean }
+): void {
   const now = Date.now();
   const msg = String(err?.message || err || '');
   const code = err?.code;
@@ -174,11 +184,22 @@ function tripCircuitBreaker(operation: string, err: any): void {
       msg
     );
 
-  circuitOpenUntil = now + (isHardFailure ? CIRCUIT_BREAKER_COOLDOWN_MS : 60_000);
+  // Do NOT disable Firestore GET cache globally because of a transient background SET/DELETE timeout
+  if (isHardFailure) {
+    circuitOpenUntil = now + CIRCUIT_BREAKER_COOLDOWN_MS;
+  } else if (!options?.backgroundWrite) {
+    circuitOpenUntil = now + 30_000;
+  }
+
   if (now - lastCircuitWarnAt >= 60_000) {
     lastCircuitWarnAt = now;
+    const scopeNote = isHardFailure
+      ? '5m cooldown'
+      : options?.backgroundWrite
+        ? 'non-blocking background write'
+        : '30s read cooldown';
     console.warn(
-      `[FirestoreServerCache] ${operation} fallback to Sheets (${isHardFailure ? '5m' : '1m'} cooldown): ${msg.slice(0, 200)}`
+      `[FirestoreServerCache] ${operation} fallback to Sheets (${scopeNote}): ${msg.slice(0, 200)}`
     );
   }
 }
@@ -214,13 +235,20 @@ async function getServerFirestore(): Promise<Firestore | null> {
   }
 
   try {
-    const [app, { getFirestore }] = await Promise.all([
+    const [app, { getFirestore, initializeFirestore }] = await Promise.all([
       getFirebaseAdminApp(),
       import('firebase-admin/firestore')
     ]);
     const dbId = getFirestoreDatabaseId();
-    cachedFirestoreDb =
-      dbId && dbId !== '(default)' ? getFirestore(app, dbId) : getFirestore(app);
+    const isNamedDb = Boolean(dbId && dbId !== '(default)');
+    try {
+      // Use lightweight HTTP/1.1 REST transport instead of heavy gRPC channels on serverless cold starts
+      cachedFirestoreDb = isNamedDb
+        ? initializeFirestore(app, { preferRest: true }, dbId)
+        : initializeFirestore(app, { preferRest: true });
+    } catch {
+      cachedFirestoreDb = isNamedDb ? getFirestore(app, dbId) : getFirestore(app);
+    }
     return cachedFirestoreDb;
   } catch (err) {
     tripCircuitBreaker('init', err);
@@ -274,7 +302,7 @@ export async function getSharedServerCache<T>(
  * If the compressed payload exceeds 750 KB, deletes any stale doc and skips writing cleanly.
  * Never throws.
  */
-export async function setSharedServerCache<T>(
+export function setSharedServerCache<T>(
   rawKey: string,
   value: T,
   ttlMs: number
@@ -283,41 +311,46 @@ export async function setSharedServerCache<T>(
   clearPendingCacheWrite(docId);
   lastCacheWriteAtByDoc.set(docId, Date.now());
 
-  try {
-    const db = await getServerFirestore();
-    if (!db) return false;
+  const writePromise = (async (): Promise<boolean> => {
+    try {
+      const db = await getServerFirestore();
+      if (!db) return false;
 
-    const encoded = await encodeCachePayloadAsync(value);
-    if (!encoded) {
-      // Exceeds safe Firestore document size cap — remove any stale entry and fall back to RAM + Sheets
+      const encoded = await encodeCachePayloadAsync(value);
+      if (!encoded) {
+        // Exceeds safe Firestore document size cap — remove any stale entry and fall back to RAM + Sheets
+        await withTimeout(
+          db.collection(CACHE_COLLECTION).doc(docId).delete(),
+          WRITE_TIMEOUT_MS,
+          `Firestore cache DELETE oversized ${docId}`
+        ).catch(() => {});
+        return false;
+      }
+
+      const now = Date.now();
+      const safeTtlMs = Math.max(30_000, Math.min(365 * 24 * 60 * 60 * 1000, Math.floor(ttlMs)));
+      const docData: StoredCacheDocument = {
+        v: 1,
+        encoding: encoded.encoding,
+        payload: encoded.payload,
+        updatedAt: now,
+        expiresAt: now + safeTtlMs
+      };
+
       await withTimeout(
-        db.collection(CACHE_COLLECTION).doc(docId).delete(),
+        db.collection(CACHE_COLLECTION).doc(docId).set(docData),
         WRITE_TIMEOUT_MS,
-        `Firestore cache DELETE oversized ${docId}`
-      ).catch(() => {});
+        `Firestore cache SET ${docId}`
+      );
+      return true;
+    } catch (err) {
+      tripCircuitBreaker(`set(${rawKey})`, err, { backgroundWrite: true });
       return false;
     }
+  })();
 
-    const now = Date.now();
-    const safeTtlMs = Math.max(30_000, Math.min(365 * 24 * 60 * 60 * 1000, Math.floor(ttlMs)));
-    const docData: StoredCacheDocument = {
-      v: 1,
-      encoding: encoded.encoding,
-      payload: encoded.payload,
-      updatedAt: now,
-      expiresAt: now + safeTtlMs
-    };
-
-    await withTimeout(
-      db.collection(CACHE_COLLECTION).doc(docId).set(docData),
-      WRITE_TIMEOUT_MS,
-      `Firestore cache SET ${docId}`
-    );
-    return true;
-  } catch (err) {
-    tripCircuitBreaker(`set(${rawKey})`, err);
-    return false;
-  }
+  runInBackground(writePromise);
+  return writePromise;
 }
 
 /**
@@ -325,6 +358,8 @@ export async function setSharedServerCache<T>(
  * - First mutation after >= minIntervalMs writes immediately (preserves durability on cold starts
  *   so Google API read count stays zero-increase).
  * - Rapid burst mutations within minIntervalMs coalesce into a single async gzip + Firestore write.
+ * - On Vercel, trailing flushes run inside `waitUntil` with a short coalesce window so they
+ *   complete cleanly instead of freezing mid-flight.
  * Never throws.
  */
 export function scheduleThrottledSharedServerCache<T>(
@@ -350,18 +385,30 @@ export function scheduleThrottledSharedServerCache<T>(
     return;
   }
 
-  const delayMs = Math.max(250, minIntervalMs - elapsed);
-  const timer = setTimeout(() => {
-    pendingCacheWriteTimers.delete(docId);
-    const val = valueGetter();
-    if (val !== null && val !== undefined) {
-      void setSharedServerCache(rawKey, val, ttlMs);
+  const isVercel = Boolean(process.env.VERCEL);
+  const delayMs = isVercel
+    ? Math.min(VERCEL_TRAILING_COALESCE_MS, Math.max(250, minIntervalMs - elapsed))
+    : Math.max(250, minIntervalMs - elapsed);
+
+  const trailingPromise = new Promise<void>((resolve) => {
+    const timer = setTimeout(() => {
+      pendingCacheWriteTimers.delete(docId);
+      const val = valueGetter();
+      if (val !== null && val !== undefined) {
+        void setSharedServerCache(rawKey, val, ttlMs).finally(resolve);
+      } else {
+        resolve();
+      }
+    }, delayMs);
+    if (!isVercel && typeof (timer as any).unref === 'function') {
+      (timer as any).unref();
     }
-  }, delayMs);
-  if (typeof (timer as any).unref === 'function') {
-    (timer as any).unref();
+    pendingCacheWriteTimers.set(docId, { timer, resolve });
+  });
+
+  if (isVercel) {
+    runInBackground(trailingPromise);
   }
-  pendingCacheWriteTimers.set(docId, timer);
 }
 
 /**
@@ -369,21 +416,26 @@ export function scheduleThrottledSharedServerCache<T>(
  * pick up fresh data after mutations (role edits, category edits, history invalidation).
  * Never throws.
  */
-export async function deleteSharedServerCache(rawKey: string): Promise<void> {
+export function deleteSharedServerCache(rawKey: string): Promise<void> {
   const docId = sanitizeCacheDocId(rawKey);
   clearPendingCacheWrite(docId);
   lastCacheWriteAtByDoc.delete(docId);
 
-  try {
-    const db = await getServerFirestore();
-    if (!db) return;
+  const deletePromise = (async (): Promise<void> => {
+    try {
+      const db = await getServerFirestore();
+      if (!db) return;
 
-    await withTimeout(
-      db.collection(CACHE_COLLECTION).doc(docId).delete(),
-      WRITE_TIMEOUT_MS,
-      `Firestore cache DELETE ${docId}`
-    );
-  } catch (err) {
-    tripCircuitBreaker(`delete(${rawKey})`, err);
-  }
+      await withTimeout(
+        db.collection(CACHE_COLLECTION).doc(docId).delete(),
+        WRITE_TIMEOUT_MS,
+        `Firestore cache DELETE ${docId}`
+      );
+    } catch (err) {
+      tripCircuitBreaker(`delete(${rawKey})`, err, { backgroundWrite: true });
+    }
+  })();
+
+  runInBackground(deletePromise);
+  return deletePromise;
 }
