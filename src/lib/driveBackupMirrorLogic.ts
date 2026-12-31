@@ -235,9 +235,17 @@ export function extractHistoricalPhotoIdMap(
   excludeMasterIds?: Set<string>
 ): Map<string, string> {
   const historicalMap = new Map<string, string>();
+  const backupByNormTab = new Map<string, any[][]>();
+  for (const [bTabTitle, bRows] of backupRowsByTab.entries()) {
+    const norm = normalizeTabKey(bTabTitle);
+    if (norm && !backupByNormTab.has(norm)) {
+      backupByNormTab.set(norm, bRows);
+    }
+  }
 
   for (const [tabTitle, masterRows] of masterRowsByTab.entries()) {
-    const backupRows = backupRowsByTab.get(tabTitle);
+    const backupRows =
+      backupRowsByTab.get(tabTitle) || backupByNormTab.get(normalizeTabKey(tabTitle));
     if (!Array.isArray(masterRows) || masterRows.length < 2) continue;
     if (!Array.isArray(backupRows) || backupRows.length < 2) continue;
 
@@ -323,6 +331,78 @@ export function extractHistoricalPhotoIdMap(
   }
 
   return historicalMap;
+}
+
+/**
+ * Extracts all likely Master Google Drive photo File IDs from photo/link columns across tabs.
+ */
+export function extractPhotoFileIdsFromSheetRows(
+  rowsByTab: Map<string, any[][]>
+): Set<string> {
+  const foundIds = new Set<string>();
+  for (const rows of rowsByTab.values()) {
+    if (!Array.isArray(rows) || rows.length < 2) continue;
+    const header = Array.isArray(rows[0]) ? rows[0] : [];
+    const photoCols: number[] = [];
+    for (let c = 0; c < header.length; c++) {
+      const hName = String(header[c] ?? '').trim();
+      if (hName && PHOTO_HEADER_HINT_REGEX.test(hName)) {
+        photoCols.push(c);
+      }
+    }
+    if (photoCols.length === 0) continue;
+
+    for (let r = 1; r < rows.length; r++) {
+      const row = rows[r];
+      if (!Array.isArray(row)) continue;
+      for (const c of photoCols) {
+        const val = row[c];
+        if (typeof val !== 'string') continue;
+        const trimmed = val.trim();
+        if (trimmed.length < 24) continue;
+        if (isLikelyGoogleDriveFileId(trimmed)) {
+          foundIds.add(trimmed);
+          continue;
+        }
+        const tokens = (trimmed.match(DRIVE_ID_TOKEN_REGEX) || []).filter(isLikelyGoogleDriveFileId);
+        for (const tok of tokens) {
+          foundIds.add(tok);
+        }
+      }
+    }
+  }
+  return foundIds;
+}
+
+/**
+ * Returns unique source photo File IDs from an Archive spreadsheet that are not yet resolved
+ * in `resolvedPhotoIdMap` (so only genuinely missing IDs ever trigger a lightweight Drive lookup).
+ */
+export function collectUnresolvedArchivePhotoIds(
+  archiveRowsByTab: Map<string, any[][]>,
+  resolvedPhotoIdMap: Map<string, string>
+): string[] {
+  const allSrcIds = extractPhotoFileIdsFromSheetRows(archiveRowsByTab);
+  const unresolved: string[] = [];
+  for (const id of allSrcIds) {
+    if (!resolvedPhotoIdMap.has(id)) {
+      unresolved.push(id);
+    }
+  }
+  return unresolved;
+}
+
+const BACKUP_SOURCE_PHOTO_DESC_REGEX = /dari\s+berkas\s+([a-zA-Z0-9_-]{20,60})/i;
+
+/**
+ * Extracts the original Master Google Drive File ID recorded in a Backup photo's Drive `description`
+ * (`Salinan cadangan [media] dari berkas <masterId>`).
+ */
+export function parseSourcePhotoIdFromBackupDescription(description?: string | null): string | null {
+  if (!description || typeof description !== 'string') return null;
+  const match = description.match(BACKUP_SOURCE_PHOTO_DESC_REGEX);
+  const candidate = match?.[1]?.trim() || '';
+  return isLikelyGoogleDriveFileId(candidate) ? candidate : null;
 }
 
 function normalizeTabKey(name: string): string {

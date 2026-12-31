@@ -18,6 +18,7 @@ import {
   MirrorSafetyGuardResult,
   PersistedMirrorBackupMeta,
   buildPhotoIdReplacementMap,
+  collectUnresolvedArchivePhotoIds,
   computeArchivedRowAllowanceByTab,
   computeIncrementalBackupCutoffIso,
   evaluateMirrorSafetyGuard,
@@ -28,6 +29,7 @@ import {
   getMirrorBackupSpreadsheetTitle,
   isValidGoogleDriveId,
   parseMirrorMetadataFromDescription,
+  parseSourcePhotoIdFromBackupDescription,
   quoteSheetTabName,
   rewriteSheetRowsPhotoLinks,
   serializeMirrorMetadataToDescription,
@@ -1058,6 +1060,78 @@ async function findExistingFilesByNamesInFolder(
   return existingMap;
 }
 
+/**
+ * Lightweight targeted fallback for Incremental Backup mode:
+ * Resolves only genuinely unmapped Master Photo File IDs in Archive Spreadsheets by querying
+ * non-spreadsheet files in `targetBackupFolderId` whose Drive `description` records the source ID
+ * (`Salinan cadangan [media] dari berkas <masterId>`). Avoids full folder listing while keeping
+ * query volume strictly bounded by batch cap and server time budget.
+ */
+async function resolveUnmappedPhotoIdsFromBackupFolder(
+  drive: any,
+  targetBackupFolderId: string,
+  masterPhotoIds: string[],
+  deadlineMs: number
+): Promise<Map<string, string>> {
+  const resolved = new Map<string, string>();
+  if (
+    !isValidGoogleDriveId(targetBackupFolderId) ||
+    !Array.isArray(masterPhotoIds) ||
+    masterPhotoIds.length === 0
+  ) {
+    return resolved;
+  }
+
+  const uniqueValidIds = Array.from(
+    new Set(masterPhotoIds.map((id) => String(id || '').trim()).filter((id) => isValidGoogleDriveId(id)))
+  );
+  if (uniqueValidIds.length === 0) return resolved;
+
+  const requestedSet = new Set(uniqueValidIds);
+  const batchSize = 12;
+  const maxBatchesPerRun = 10; // Cap at 120 IDs/run to protect serverless CPU & Drive quota
+  const safeDeadlineMs = deadlineMs - 4_000;
+
+  let batchesRun = 0;
+  for (let i = 0; i < uniqueValidIds.length && batchesRun < maxBatchesPerRun; i += batchSize) {
+    if (Date.now() >= safeDeadlineMs) break;
+    batchesRun++;
+    const chunk = uniqueValidIds.slice(i, i + batchSize);
+    const clauses = chunk.map((id) => `fullText contains '${escapeDriveQueryValue(id)}'`).join(' or ');
+
+    try {
+      let pageToken: string | undefined = undefined;
+      do {
+        const listRes: any = await drive.files.list({
+          q: `'${targetBackupFolderId}' in parents and mimeType != '${GOOGLE_SHEETS_MIME}' and mimeType != 'application/vnd.google-apps.folder' and trashed = false and (${clauses})`,
+          pageSize: 100,
+          pageToken,
+          supportsAllDrives: true,
+          includeItemsFromAllDrives: true,
+          fields: 'nextPageToken, files(id, name, description)'
+        });
+        const files = (listRes?.data?.files as DriveFileBasic[]) || [];
+        for (const f of files) {
+          if (!f?.id || !f.description) continue;
+          const srcId = parseSourcePhotoIdFromBackupDescription(f.description);
+          if (srcId && requestedSet.has(srcId) && f.id !== srcId && !resolved.has(srcId)) {
+            resolved.set(srcId, f.id);
+          }
+        }
+        pageToken = listRes?.data?.nextPageToken || undefined;
+      } while (pageToken && Date.now() < safeDeadlineMs);
+    } catch (lookupErr: any) {
+      console.warn(
+        '[backup] Lightweight archive photo ID lookup skipped for batch:',
+        lookupErr?.message || lookupErr
+      );
+      break;
+    }
+  }
+
+  return resolved;
+}
+
 async function resolveExistingMirrorSheet(
   drive: any,
   existingFilesInBackup: DriveFileBasic[],
@@ -1956,6 +2030,8 @@ async function runMirrorDriveBackup(params: {
         console.warn('[backup] Could not list backup folder sheets for archive mirror:', listArchiveErr?.message || listArchiveErr);
       }
 
+      const sharedArchivePhotoIdMap = new Map<string, string>(photoIdMap);
+
       for (const archTarget of archiveTargets) {
         if (Date.now() - runStartedAt >= 48_000) {
           details.push('Sinkronisasi sebagian file arsip dijeda aman untuk menjaga batas waktu server dan akan dilanjutkan pada backup berikutnya.');
@@ -1984,7 +2060,7 @@ async function runMirrorDriveBackup(params: {
               fields: 'id, name, webViewLink, modifiedTime'
             });
             const newArchMirrorId = String(copiedArch?.data?.id || '');
-            if (newArchMirrorId && photoIdMap.size > 0) {
+            if (newArchMirrorId) {
               const archMeta = await sheets.spreadsheets.get({
                 spreadsheetId: newArchMirrorId,
                 fields: 'sheets(properties(sheetId,title,gridProperties(rowCount,columnCount)))'
@@ -2002,20 +2078,65 @@ async function runMirrorDriveBackup(params: {
                 const valRanges: any[] = Array.isArray(archValsRes.data?.valueRanges)
                   ? archValsRes.data.valueRanges
                   : [];
-                const archBatchData: Array<{ range: string; values: any[][] }> = [];
-                const archClearRanges: string[] = [];
+
+                const newArchSrcMap = new Map<string, any[][]>();
                 archTabs.forEach((tabTitle, idx) => {
-                  const rows: any[][] = Array.isArray(valRanges[idx]?.values) ? valRanges[idx].values : [];
-                  const { rows: rewritten, replacementsCount } = rewriteSheetRowsPhotoLinks(rows, photoIdMap);
-                  if (replacementsCount > 0 && rewritten.length > 0) {
-                    totalReplacedLinks += replacementsCount;
-                    const diff = buildSmartTabMirrorDiff(tabTitle, rewritten, rows);
-                    if (diff.changed) {
-                      if (diff.clearRange) archClearRanges.push(diff.clearRange);
-                      archBatchData.push(...diff.writeEntries);
+                  newArchSrcMap.set(tabTitle, Array.isArray(valRanges[idx]?.values) ? valRanges[idx].values : []);
+                });
+
+                const archPhotoIdMap = new Map<string, string>(sharedArchivePhotoIdMap);
+
+                // Tier 1 (0 API calls): Cross-match newly archived rows against pre-compacted [BACKUP] Master rows
+                if (backupRowsByTab.size > 0) {
+                  const preCompactedBackupPhotoMap = extractHistoricalPhotoIdMap(newArchSrcMap, backupRowsByTab);
+                  for (const [mId, bId] of preCompactedBackupPhotoMap.entries()) {
+                    if (!archPhotoIdMap.has(mId)) {
+                      archPhotoIdMap.set(mId, bId);
+                    }
+                    if (!sharedArchivePhotoIdMap.has(mId)) {
+                      sharedArchivePhotoIdMap.set(mId, bId);
                     }
                   }
-                });
+                }
+
+                // Tier 2 (Incremental lightweight fallback): Resolve any still-unmapped archive photo IDs directly
+                // via Drive description metadata inside targetBackupFolderId without running a Full Scan
+                if (useIncrementalScan) {
+                  const unresolvedIds = collectUnresolvedArchivePhotoIds(newArchSrcMap, archPhotoIdMap);
+                  if (unresolvedIds.length > 0) {
+                    const driveResolved = await resolveUnmappedPhotoIdsFromBackupFolder(
+                      drive,
+                      targetBackupFolderId,
+                      unresolvedIds,
+                      mirrorWriteDeadlineMs
+                    );
+                    for (const [mId, bId] of driveResolved.entries()) {
+                      if (!archPhotoIdMap.has(mId)) {
+                        archPhotoIdMap.set(mId, bId);
+                      }
+                      if (!sharedArchivePhotoIdMap.has(mId)) {
+                        sharedArchivePhotoIdMap.set(mId, bId);
+                      }
+                    }
+                  }
+                }
+
+                const archBatchData: Array<{ range: string; values: any[][] }> = [];
+                const archClearRanges: string[] = [];
+                if (archPhotoIdMap.size > 0) {
+                  archTabs.forEach((tabTitle) => {
+                    const rows = newArchSrcMap.get(tabTitle) || [];
+                    const { rows: rewritten, replacementsCount } = rewriteSheetRowsPhotoLinks(rows, archPhotoIdMap);
+                    if (replacementsCount > 0 && rewritten.length > 0) {
+                      totalReplacedLinks += replacementsCount;
+                      const diff = buildSmartTabMirrorDiff(tabTitle, rewritten, rows);
+                      if (diff.changed) {
+                        if (diff.clearRange) archClearRanges.push(diff.clearRange);
+                        archBatchData.push(...diff.writeEntries);
+                      }
+                    }
+                  });
+                }
                 if (archBatchData.length > 0) {
                   await ensureMirrorSheetGridCapacity(
                     sheets,
@@ -2047,6 +2168,7 @@ async function runMirrorDriveBackup(params: {
             // Existing Archive Mirror: skip if unmodified and no new photos were copied on this run
             const mirrorModMs = Date.parse(String(existingArchMirror.modifiedTime || ''));
             if (
+              !forceFullScan &&
               Number.isFinite(sourceArchModMs) &&
               Number.isFinite(mirrorModMs) &&
               mirrorModMs >= sourceArchModMs &&
@@ -2133,11 +2255,51 @@ async function runMirrorDriveBackup(params: {
               registerAddedSheetsInGridMap(mirArchGridByTitle, addArchTabsRes);
             }
 
-            const archPhotoIdMap = new Map<string, string>(photoIdMap);
+            const archPhotoIdMap = new Map<string, string>(sharedArchivePhotoIdMap);
+
+            // Tier 1a (0 API calls): Preserve verified mappings already written in existing Archive Mirror
             const archHistoricalPhotoMap = extractHistoricalPhotoIdMap(srcMap, mirMap);
             for (const [mId, bId] of archHistoricalPhotoMap.entries()) {
               if (!archPhotoIdMap.has(mId)) {
                 archPhotoIdMap.set(mId, bId);
+              }
+              if (!sharedArchivePhotoIdMap.has(mId)) {
+                sharedArchivePhotoIdMap.set(mId, bId);
+              }
+            }
+
+            // Tier 1b (0 API calls): Cross-match newly appended archive rows against pre-compacted [BACKUP] Master rows
+            if (backupRowsByTab.size > 0) {
+              const preCompactedBackupPhotoMap = extractHistoricalPhotoIdMap(srcMap, backupRowsByTab);
+              for (const [mId, bId] of preCompactedBackupPhotoMap.entries()) {
+                if (!archPhotoIdMap.has(mId)) {
+                  archPhotoIdMap.set(mId, bId);
+                }
+                if (!sharedArchivePhotoIdMap.has(mId)) {
+                  sharedArchivePhotoIdMap.set(mId, bId);
+                }
+              }
+            }
+
+            // Tier 2 (Incremental lightweight fallback): Resolve any remaining unmapped photo IDs directly
+            // from targetBackupFolderId Drive descriptions (heals older unmapped links without Full Scan)
+            if (useIncrementalScan) {
+              const unresolvedIds = collectUnresolvedArchivePhotoIds(srcMap, archPhotoIdMap);
+              if (unresolvedIds.length > 0) {
+                const driveResolved = await resolveUnmappedPhotoIdsFromBackupFolder(
+                  drive,
+                  targetBackupFolderId,
+                  unresolvedIds,
+                  mirrorWriteDeadlineMs
+                );
+                for (const [mId, bId] of driveResolved.entries()) {
+                  if (!archPhotoIdMap.has(mId)) {
+                    archPhotoIdMap.set(mId, bId);
+                  }
+                  if (!sharedArchivePhotoIdMap.has(mId)) {
+                    sharedArchivePhotoIdMap.set(mId, bId);
+                  }
+                }
               }
             }
 
