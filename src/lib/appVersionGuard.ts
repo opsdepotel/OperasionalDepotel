@@ -289,6 +289,7 @@ export async function checkForAppUpdate(force = false): Promise<void> {
 export function initAppVersionGuard(): void {
   if (typeof window === 'undefined' || isInitialized) return;
   isInitialized = true;
+  if (CURRENT_BUILD_VERSION === 'dev') return;
 
   // 1. Check shortly after initial mount (non-blocking)
   window.setTimeout(() => {

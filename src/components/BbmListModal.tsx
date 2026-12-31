@@ -7,7 +7,7 @@ import React, { useState, useEffect } from 'react';
 import { createPortal } from 'react-dom';
 import { useBackHandler } from '../hooks/useBackHandler';
 import { BudgetRequest, UsageReportItem, UserProfile, UserActivity, ArchivedActivityRecord, Role, RequestStatus } from '../types';
-import { parseNumericValue, generateUniqueUID, getCachedClosedUsageItems, fetchUsageItemsForUid, SPREADSHEET_ID } from '../lib/googleApi';
+import { parseNumericValue, generateUniqueUID, getCachedClosedUsageItems, fetchUsageItemsForUid, getStoredSpreadsheetId, SPREADSHEET_ID } from '../lib/googleApi';
 import { fetchArchivedActivities, hasNonFinancialArchivesCached } from '../lib/archiveClient';
 import { Fuel, Calendar, Search, MapPin, FileText, X, Image as ImageIcon, CheckCircle2, ChevronRight, Filter, RefreshCw, Activity, Camera, Clock, User, ExternalLink, AlertOctagon, Sparkles, ShieldCheck, AlertTriangle, Send, Coins, Lock, AlertCircle, UploadCloud, Loader2, Archive } from 'lucide-react';
 import { AiScreenRecaptureModal, AiRecaptureResult } from './AiScreenRecaptureModal';
@@ -499,7 +499,8 @@ export const BbmListModal: React.FC<BbmListModalProps> = ({
       return;
     }
 
-    if (hasNonFinancialArchivesCached(SPREADSHEET_ID) === false) {
+    const activeSpreadsheetId = getStoredSpreadsheetId();
+    if (hasNonFinancialArchivesCached(activeSpreadsheetId) === false) {
       setArchivedUserActivities([]);
       setIsLoadingArchivedUserActivities(false);
       return;
@@ -510,7 +511,7 @@ export const BbmListModal: React.FC<BbmListModalProps> = ({
     setArchivedUserActivities([]);
 
     fetchArchivedActivities({
-      spreadsheetId: SPREADSHEET_ID,
+      spreadsheetId: activeSpreadsheetId,
       userEmail: selectedActivityModalEmail,
       startDate: selectedActivityModalDate,
       endDate: selectedActivityModalDate,

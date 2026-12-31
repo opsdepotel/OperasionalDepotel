@@ -1,5 +1,9 @@
 import { apiFetch } from './apiClient';
-import { getKnownServerArchiveMetaVersion, saveKnownServerMasterVersions } from './googleApi';
+import {
+  getKnownServerArchiveMetaVersion,
+  getStoredSpreadsheetId,
+  saveKnownServerMasterVersions
+} from './googleApi';
 import type {
   ArchiveCategoryType,
   ArchiveExecuteResult,
@@ -33,6 +37,7 @@ interface CachedArchivedActivitiesEntry {
 }
 
 let cachedSummary: PersistedArchiveSummaryEntry | null = null;
+let summaryConfirmedInSession = false;
 let inFlightSummary: Promise<ArchiveRollupSummary | null> | null = null;
 const archivedActivitiesQueryCache = new Map<string, CachedArchivedActivitiesEntry>();
 const archivedActivitiesInFlight = new Map<
@@ -79,6 +84,7 @@ function writePersistedSummary(entry: PersistedArchiveSummaryEntry): void {
 
 export function clearArchiveClientCache(spreadsheetId?: string): void {
   cachedSummary = null;
+  summaryConfirmedInSession = false;
   archivedActivitiesQueryCache.clear();
   try {
     if (typeof localStorage !== 'undefined') {
@@ -101,7 +107,7 @@ export function clearArchiveClientCache(spreadsheetId?: string): void {
 }
 
 export function getCachedArchiveSummarySync(spreadsheetId?: string): ArchiveRollupSummary | null {
-  const key = (spreadsheetId || '').trim();
+  const key = (spreadsheetId || getStoredSpreadsheetId() || '').trim();
   if (key && cachedSummary && cachedSummary.key === key) {
     return cachedSummary.data;
   }
@@ -139,18 +145,27 @@ export function getCachedArchiveSummarySync(spreadsheetId?: string): ArchiveRoll
 }
 
 export function hasNonFinancialArchivesCached(spreadsheetId?: string): boolean | null {
-  const summary = getCachedArchiveSummarySync(spreadsheetId);
+  const sid = (spreadsheetId || getStoredSpreadsheetId() || '').trim();
+  const summary = getCachedArchiveSummarySync(sid);
   if (!summary) return null;
   if ((Number(summary.nonFinancialBatchCount) || 0) > 0) return true;
   if ((Number(summary.archivedActivityCount) || 0) > 0) return true;
   if (Array.isArray(summary.batches) && summary.batches.some((b) => b.type === 'NON_FINANCIAL')) {
     return true;
   }
-  return false;
+  // Only return definitive `false` when confirmed in the current session or version-verified against server > 0;
+  // avoids stale localStorage entries blocking on-demand archive activity checks.
+  const serverVersion = getKnownServerArchiveMetaVersion(sid);
+  const cachedVersion = cachedSummary?.version || 0;
+  if (summaryConfirmedInSession || (serverVersion > 0 && cachedVersion >= serverVersion)) {
+    return false;
+  }
+  return null;
 }
 
 export function getLatestNonFinancialArchiveCutoffYmd(spreadsheetId?: string): string {
-  const summary = getCachedArchiveSummarySync(spreadsheetId);
+  const sid = (spreadsheetId || getStoredSpreadsheetId() || '').trim();
+  const summary = getCachedArchiveSummarySync(sid);
   if (!summary || !Array.isArray(summary.batches)) return '';
   let latest = '';
   for (const batch of summary.batches) {
@@ -183,11 +198,17 @@ export async function fetchArchiveSummary(
 
   if (!forceRefresh) {
     if (cachedSummary && cachedSummary.key === key && isSummaryEntryFresh(cachedSummary, serverArchiveVersion)) {
+      if (serverArchiveVersion > 0) {
+        summaryConfirmedInSession = true;
+      }
       return cachedSummary.data;
     }
     const persisted = readPersistedSummary(key);
     if (persisted && isSummaryEntryFresh(persisted, serverArchiveVersion)) {
       cachedSummary = persisted;
+      if (serverArchiveVersion > 0) {
+        summaryConfirmedInSession = true;
+      }
       return persisted.data;
     }
     if (inFlightSummary) {
@@ -205,6 +226,7 @@ export async function fetchArchiveSummary(
       const json = await res.json();
       if (json?.success && json.data) {
         const data = json.data as ArchiveRollupSummary;
+        summaryConfirmedInSession = true;
         const latestVersion = Math.max(
           serverArchiveVersion,
           getKnownServerArchiveMetaVersion(spreadsheetId || data.spreadsheetId)
@@ -282,6 +304,7 @@ export async function executeArchive(
   clearArchiveClientCache(targetKey);
   const data = json.data as ArchiveExecuteResult;
   if (data?.summary) {
+    summaryConfirmedInSession = true;
     const bumpedVersion = Date.now();
     const sidForVersion = (spreadsheetId || data.summary.spreadsheetId || '').trim();
     if (sidForVersion) {
@@ -370,7 +393,8 @@ export async function fetchArchivedActivities(params: {
   bypassCache?: boolean;
 }): Promise<{ data: ArchivedActivityRecord[]; totalMatched: number; archiveFileCount: number }> {
   const qs = new URLSearchParams();
-  if (params.spreadsheetId) qs.set('spreadsheetId', params.spreadsheetId);
+  const effectiveSid = (params.spreadsheetId || getStoredSpreadsheetId() || '').trim();
+  if (effectiveSid) qs.set('spreadsheetId', effectiveSid);
   if (params.startDate) qs.set('startDate', params.startDate);
   if (params.endDate) qs.set('endDate', params.endDate);
   if (params.userEmail) qs.set('userEmail', params.userEmail);

@@ -6,13 +6,14 @@
 import React, { useState, useRef, useEffect, useMemo } from 'react';
 import { createPortal } from 'react-dom';
 import { useBackHandler } from '../hooks/useBackHandler';
-import { BudgetRequest, UsageReportItem, ItemStatus, RequestStatus, Role, SiteInfo, UserActivity, UserProfile, ItemReviewHistory, KategoriLaporanRow, formatTimestamp } from '../types';
+import { BudgetRequest, UsageReportItem, ItemStatus, RequestStatus, Role, SiteInfo, UserActivity, ArchivedActivityRecord, UserProfile, ItemReviewHistory, KategoriLaporanRow, formatTimestamp } from '../types';
 import { ItemHistoryModal } from './ItemHistoryModal';
 import { ReviewBbmActivityModal } from './ReviewBbmActivityModal';
 import { KategoriLaporanEditModal, KategoriEditGroupState } from './KategoriLaporanEditModal';
 import { ZoomableImage } from './ZoomableImage';
 import { FormProgressOverlay } from './FormProgressOverlay';
-import { uploadReceiptFile, parseNumericValue, getCachedClosedUsageItems, fetchUsageItemsForUid, SPREADSHEET_ID } from '../lib/googleApi';
+import { uploadReceiptFile, parseNumericValue, getCachedClosedUsageItems, fetchUsageItemsForUid, getStoredSpreadsheetId, SPREADSHEET_ID } from '../lib/googleApi';
+import { fetchArchivedActivities, hasNonFinancialArchivesCached } from '../lib/archiveClient';
 import { sanitizePlatNomor, buildKnownPlatIndex, KnownPlatRecord } from '../lib/platNomorUtils';
 import { PlatNomorSmartInput } from './PlatNomorSmartInput';
 import { BbmVehicleType } from '../lib/bbmReceiptVerificationLogic';
@@ -175,6 +176,20 @@ function getDistanceInMeters(coordStr1: string, coordStr2: string): number | nul
   const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
 
   return R * c; // in meters
+}
+
+function normalizeUsageActivityDateYmd(value?: string): string {
+  const str = String(value || '').trim();
+  if (!str) return '';
+  const ymdMatch = str.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
+  if (ymdMatch) {
+    return `${ymdMatch[1]}-${ymdMatch[2].padStart(2, '0')}-${ymdMatch[3].padStart(2, '0')}`;
+  }
+  const dmyMatch = str.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{4})/);
+  if (dmyMatch) {
+    return `${dmyMatch[3]}-${dmyMatch[2].padStart(2, '0')}-${dmyMatch[1].padStart(2, '0')}`;
+  }
+  return str.slice(0, 10);
 }
 
 interface UsageReportFormProps {
@@ -578,6 +593,8 @@ export const UsageReportForm: React.FC<UsageReportFormProps> = ({
   const [isSubmittingReport, setIsSubmittingReport] = useState(false);
   const [viewingActivityItem, setViewingActivityItem] = useState<{ item: UsageReportItem; date: string } | null>(null);
   const [selectedActivityDate, setSelectedActivityDate] = useState<string>('');
+  const [archivedActivitiesForModal, setArchivedActivitiesForModal] = useState<ArchivedActivityRecord[]>([]);
+  const [isLoadingArchivedActivities, setIsLoadingArchivedActivities] = useState(false);
   const [previewActivityPhoto, setPreviewActivityPhoto] = useState<{ url: string; fileId?: string; title: string } | null>(null);
   const [historyModalItem, setHistoryModalItem] = useState<UsageReportItem | null>(null);
 
@@ -586,6 +603,78 @@ export const UsageReportForm: React.FC<UsageReportFormProps> = ({
       setSelectedActivityDate(viewingActivityItem.date);
     }
   }, [viewingActivityItem]);
+
+  const activeActivityModalDate = useMemo(() => {
+    if (!viewingActivityItem) return '';
+    return normalizeUsageActivityDateYmd(selectedActivityDate || viewingActivityItem.date);
+  }, [viewingActivityItem, selectedActivityDate]);
+
+  const activeMatchedActivitiesForModal = useMemo(() => {
+    if (!viewingActivityItem || !activeActivityModalDate) return [] as UserActivity[];
+    const reqEmailLower = String(request.userEmail || '').trim().toLowerCase();
+    const safeActs = Array.isArray(activities) ? activities : [];
+    return safeActs.filter(
+      (act) =>
+        act &&
+        typeof act.userEmail === 'string' &&
+        act.userEmail.trim().toLowerCase() === reqEmailLower &&
+        normalizeUsageActivityDateYmd(act.tanggal) === activeActivityModalDate
+    );
+  }, [viewingActivityItem, activeActivityModalDate, activities, request.userEmail]);
+
+  // On-demand fallback: read archived Non-Financial Activities only when active DB has 0 matches for that date
+  useEffect(() => {
+    if (!viewingActivityItem || !activeActivityModalDate) {
+      setArchivedActivitiesForModal([]);
+      setIsLoadingArchivedActivities(false);
+      return;
+    }
+
+    if (activeMatchedActivitiesForModal.length > 0) {
+      setArchivedActivitiesForModal([]);
+      setIsLoadingArchivedActivities(false);
+      return;
+    }
+
+    const activeSpreadsheetId = getStoredSpreadsheetId();
+    if (hasNonFinancialArchivesCached(activeSpreadsheetId) === false) {
+      setArchivedActivitiesForModal([]);
+      setIsLoadingArchivedActivities(false);
+      return;
+    }
+
+    let cancelled = false;
+    setIsLoadingArchivedActivities(true);
+    setArchivedActivitiesForModal([]);
+
+    fetchArchivedActivities({
+      spreadsheetId: activeSpreadsheetId,
+      userEmail: request.userEmail,
+      startDate: activeActivityModalDate,
+      endDate: activeActivityModalDate,
+      limit: 100
+    })
+      .then((res) => {
+        if (!cancelled) {
+          setArchivedActivitiesForModal(res.data || []);
+        }
+      })
+      .catch((err) => {
+        console.warn('[UsageReportForm] Failed to load archived activities fallback:', err);
+        if (!cancelled) {
+          setArchivedActivitiesForModal([]);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setIsLoadingArchivedActivities(false);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [viewingActivityItem, activeActivityModalDate, activeMatchedActivitiesForModal.length, request.userEmail]);
 
   // Mobile Back Button handlers for UsageReportForm modals
   useBackHandler(isFormOpen, () => setIsFormOpen(false), 'report_isFormOpen');
@@ -2667,7 +2756,7 @@ export const UsageReportForm: React.FC<UsageReportFormProps> = ({
                 <Calendar className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
                 <input
                   type="date"
-                  value={selectedActivityDate || viewingActivityItem.date}
+                  value={activeActivityModalDate || selectedActivityDate || viewingActivityItem.date}
                   onChange={(e) => setSelectedActivityDate(e.target.value)}
                   className="text-xs font-semibold text-indigo-900 bg-transparent border-none outline-hidden p-0 cursor-pointer focus:ring-0"
                 />
@@ -2677,16 +2766,28 @@ export const UsageReportForm: React.FC<UsageReportFormProps> = ({
             {/* Modal Content - List of Activities */}
             <div className="flex-1 overflow-y-auto py-4 space-y-4 pr-1">
               {(() => {
-                const activeDate = selectedActivityDate || viewingActivityItem.date;
-                const reqEmailLower = String(request.userEmail || '').trim().toLowerCase();
-                const safeActs = Array.isArray(activities) ? activities : [];
-                const matchedActivities = safeActs.filter(
-                  act =>
-                    act &&
-                    typeof act.userEmail === 'string' &&
-                    act.userEmail.trim().toLowerCase() === reqEmailLower &&
-                    act.tanggal === activeDate
-                );
+                const activeDate = activeActivityModalDate || selectedActivityDate || viewingActivityItem.date;
+                const matchedActivities: (UserActivity | ArchivedActivityRecord)[] =
+                  activeMatchedActivitiesForModal.length > 0
+                    ? activeMatchedActivitiesForModal
+                    : archivedActivitiesForModal;
+                const archivedCount = matchedActivities.filter(
+                  (a) => (a as ArchivedActivityRecord).isArchived
+                ).length;
+
+                if (isLoadingArchivedActivities && matchedActivities.length === 0) {
+                  return (
+                    <div className="text-center py-8 text-slate-500 space-y-2">
+                      <Loader2 className="w-7 h-7 mx-auto text-amber-500 animate-spin" />
+                      <p className="text-xs font-semibold text-slate-600">
+                        Memeriksa data aktivitas di arsip...
+                      </p>
+                      <p className="text-[11px] text-slate-400">
+                        Tanggal {activeDate}
+                      </p>
+                    </div>
+                  );
+                }
 
                 if (matchedActivities.length === 0) {
                   return (
@@ -2697,13 +2798,43 @@ export const UsageReportForm: React.FC<UsageReportFormProps> = ({
                   );
                 }
 
-                return matchedActivities.map((act, i) => (
-                  <div key={act.id || i} className="border border-slate-150 rounded-2xl p-4 bg-slate-50/50 space-y-3 shadow-xs">
-                    <div className="flex items-start justify-between gap-2">
-                      <div>
-                        <span className="inline-block bg-indigo-50 text-indigo-700 text-[9px] font-bold px-2 py-0.5 rounded-full mb-1">
-                          SITE: {act.siteId}
+                return (
+                  <>
+                    {archivedCount > 0 && (
+                      <div className="flex items-center gap-2 px-3 py-2 rounded-xl bg-amber-50 border border-amber-200/80 text-amber-900 text-[11px] font-semibold">
+                        <Archive className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                        <span>
+                          Menampilkan {archivedCount} aktivitas dari File Arsip (read-only).
                         </span>
+                      </div>
+                    )}
+                    {matchedActivities.map((act, i) => {
+                      const isArchivedAct = Boolean((act as ArchivedActivityRecord).isArchived);
+                      return (
+                  <div
+                    key={act.id || i}
+                    className={`border rounded-2xl p-4 space-y-3 shadow-xs ${
+                      isArchivedAct
+                        ? 'border-amber-200/90 bg-amber-50/30'
+                        : 'border-slate-150 bg-slate-50/50'
+                    }`}
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="space-y-1">
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span className="inline-block bg-indigo-50 text-indigo-700 text-[9px] font-bold px-2 py-0.5 rounded-full">
+                            SITE: {act.siteId}
+                          </span>
+                          {isArchivedAct && (
+                            <span
+                              className="inline-flex items-center gap-1 bg-amber-100 text-amber-800 border border-amber-300 text-[9px] font-bold px-2 py-0.5 rounded-full"
+                              title={(act as ArchivedActivityRecord).archiveFileName || 'Data dari File Arsip'}
+                            >
+                              <Archive className="w-2.5 h-2.5 text-amber-700 shrink-0" />
+                              Dari Arsip
+                            </span>
+                          )}
+                        </div>
                         <h4 className="text-xs font-bold text-slate-800 leading-snug">{act.siteName}</h4>
                       </div>
 
@@ -2803,7 +2934,10 @@ export const UsageReportForm: React.FC<UsageReportFormProps> = ({
                       </div>
                     )}
                   </div>
-                ));
+                      );
+                    })}
+                  </>
+                );
               })()}
             </div>
 

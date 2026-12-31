@@ -154,7 +154,7 @@ export default defineConfig(({ command, mode }) => {
   if (command === 'build' && mode !== 'development') {
     process.env.NODE_ENV = 'production';
   }
-  const buildVersion = createBuildVersion();
+  const buildVersion = command === 'build' ? createBuildVersion() : 'dev';
 
   return {
     plugins: [
@@ -171,12 +171,45 @@ export default defineConfig(({ command, mode }) => {
         '@': path.resolve(__dirname, '.'),
       },
     },
+    optimizeDeps: {
+      entries: ['index.html', 'src/main.tsx', 'src/App.tsx'],
+      holdUntilCrawlEnd: true,
+      include: [
+        'react',
+        'react/jsx-runtime',
+        'react/jsx-dev-runtime',
+        'react-dom',
+        'react-dom/client',
+        'lucide-react',
+        'firebase/app',
+        'firebase/auth',
+        'firebase/firestore',
+        'leaflet',
+        'jspdf',
+        'jspdf-autotable',
+        'exceljs',
+      ],
+    },
     server: {
       // HMR is disabled in AI Studio via DISABLE_HMR env var.
       // Do not modify—file watching is disabled to prevent flickering during agent edits.
       hmr: process.env.DISABLE_HMR !== 'true',
       // Disable file watching when DISABLE_HMR is true to save CPU during agent edits.
       watch: process.env.DISABLE_HMR === 'true' ? null : {},
+      warmup: {
+        clientFiles: [
+          './index.html',
+          './src/main.tsx',
+          './src/App.tsx',
+          './src/index.css',
+          './src/types.ts',
+          './src/lib/googleApi.ts',
+          './src/lib/firebase.ts',
+          './src/lib/archiveClient.ts',
+          './src/components/Header.tsx',
+          './src/components/DashboardStats.tsx',
+        ],
+      },
     },
     build: {
       reportCompressedSize: false,

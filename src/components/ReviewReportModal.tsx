@@ -12,7 +12,7 @@ import { ReviewBbmActivityModal } from './ReviewBbmActivityModal';
 import { KategoriLaporanEditModal, KategoriEditGroupState } from './KategoriLaporanEditModal';
 import { ZoomableImage } from './ZoomableImage';
 import { FormProgressOverlay } from './FormProgressOverlay';
-import { parseNumericValue, SPREADSHEET_ID } from '../lib/googleApi';
+import { getStoredSpreadsheetId, parseNumericValue, SPREADSHEET_ID } from '../lib/googleApi';
 import { fetchArchivedActivities, hasNonFinancialArchivesCached } from '../lib/archiveClient';
 import { fetchKategoriLaporanRows } from '../lib/kategoriLaporanClient';
 import { buildKnownPlatIndex, sanitizePlatNomor } from '../lib/platNomorUtils';
@@ -309,7 +309,8 @@ export const ReviewReportModal: React.FC<ReviewReportModalProps> = ({
       return;
     }
 
-    if (hasNonFinancialArchivesCached(SPREADSHEET_ID) === false) {
+    const activeSpreadsheetId = getStoredSpreadsheetId();
+    if (hasNonFinancialArchivesCached(activeSpreadsheetId) === false) {
       setArchivedActivitiesForModal([]);
       setIsLoadingArchivedActivities(false);
       return;
@@ -320,7 +321,7 @@ export const ReviewReportModal: React.FC<ReviewReportModalProps> = ({
     setArchivedActivitiesForModal([]);
 
     fetchArchivedActivities({
-      spreadsheetId: SPREADSHEET_ID,
+      spreadsheetId: activeSpreadsheetId,
       userEmail: request.userEmail,
       startDate: activeActivityModalDate,
       endDate: activeActivityModalDate,
@@ -1206,7 +1207,7 @@ export const ReviewReportModal: React.FC<ReviewReportModalProps> = ({
                 <Calendar className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
                 <input
                   type="date"
-                  value={selectedActivityDate || viewingActivityItem.date}
+                  value={activeActivityModalDate || selectedActivityDate || viewingActivityItem.date}
                   onChange={(e) => setSelectedActivityDate(e.target.value)}
                   className="text-xs font-semibold text-indigo-900 bg-transparent border-none outline-hidden p-0 cursor-pointer focus:ring-0"
                 />

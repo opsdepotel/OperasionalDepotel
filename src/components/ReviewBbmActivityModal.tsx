@@ -19,8 +19,8 @@ import { ZoomableImage } from './ZoomableImage';
 import {
   fetchBbmUsageItemsByPlate,
   getAllCachedClosedUsageItems,
-  parseNumericValue,
-  SPREADSHEET_ID
+  getStoredSpreadsheetId,
+  parseNumericValue
 } from '../lib/googleApi';
 import {
   fetchArchivedActivities,
@@ -411,13 +411,14 @@ export const ReviewBbmActivityModal: React.FC<ReviewBbmActivityModalProps> = ({
       return;
     }
 
-    if (hasNonFinancialArchivesCached(SPREADSHEET_ID) === false) {
+    const activeSpreadsheetId = getStoredSpreadsheetId();
+    if (hasNonFinancialArchivesCached(activeSpreadsheetId) === false) {
       setArchivedBbmActivities([]);
       setIsLoadingArchivedActivities(false);
       return;
     }
 
-    const latestCutoffYmd = getLatestNonFinancialArchiveCutoffYmd(SPREADSHEET_ID);
+    const latestCutoffYmd = getLatestNonFinancialArchiveCutoffYmd(activeSpreadsheetId);
     const periodOverlapsArchive = Boolean(latestCutoffYmd && startYmd <= latestCutoffYmd);
     const shouldFetchArchive = activeMatchedActivities.length === 0 || periodOverlapsArchive;
 
@@ -431,7 +432,7 @@ export const ReviewBbmActivityModal: React.FC<ReviewBbmActivityModalProps> = ({
     setIsLoadingArchivedActivities(true);
 
     fetchArchivedActivities({
-      spreadsheetId: SPREADSHEET_ID,
+      spreadsheetId: activeSpreadsheetId,
       platNomor: targetPlat,
       isBackupOnly: targetIsGenset ? true : undefined,
       startDate: startYmd,

@@ -25,7 +25,53 @@
     <script src="https://accounts.google.com/gsi/client" async defer></script>
   </head>
   <body>
-    <div id="root"></div>
+    <div id="root">
+      <div id="dioms-boot-shell" style="min-height:100vh;background:#f8fafc;display:flex;align-items:center;justify-content:center;padding:16px;font-family:system-ui,-apple-system,sans-serif;color:#1e293b;">
+        <div style="width:100%;max-width:360px;background:#ffffff;border:1px solid #e2e8f0;border-radius:20px;padding:24px;text-align:center;box-shadow:0 10px 25px rgba(15,23,42,0.06);">
+          <img src="/DIOMS-1.png" alt="DIOMS" style="height:48px;width:auto;margin:0 auto 14px;object-fit:contain;" />
+          <div style="font-size:14px;font-weight:700;color:#0f172a;margin-bottom:6px;">Operasional Depotel (DIOMS)</div>
+          <div id="dioms-boot-status" style="font-size:12px;color:#64748b;line-height:1.5;">Memuat aplikasi...</div>
+          <div id="dioms-boot-actions" style="display:none;margin-top:16px;">
+            <button type="button" onclick="window.location.reload()" style="background:#2563eb;color:#ffffff;border:none;border-radius:10px;padding:9px 18px;font-size:12px;font-weight:700;cursor:pointer;">Muat Ulang</button>
+          </div>
+        </div>
+      </div>
+    </div>
+    <script>
+      (function () {
+        var bootError = '';
+        function showBootIssue(msg) {
+          if (window.__DIOMS_MOUNTED__) return;
+          var statusEl = document.getElementById('dioms-boot-status');
+          var actionsEl = document.getElementById('dioms-boot-actions');
+          if (statusEl) {
+            statusEl.style.color = '#b91c1c';
+            statusEl.textContent = msg;
+          }
+          if (actionsEl) {
+            actionsEl.style.display = 'block';
+          }
+        }
+        window.addEventListener('error', function (ev) {
+          if (window.__DIOMS_MOUNTED__ || bootError) return;
+          var targetTag = ev && ev.target && ev.target.tagName ? String(ev.target.tagName).toUpperCase() : '';
+          var detail = (ev && ev.message) ? String(ev.message) : '';
+          if (!detail && targetTag !== 'SCRIPT') return;
+          bootError = detail || 'Gagal memuat skrip modul aplikasi.';
+          showBootIssue('Gagal memuat modul: ' + bootError + '. Jika proxy sedang membatasi koneksi, tunggu 1-2 menit lalu klik Muat Ulang.');
+        }, true);
+        window.addEventListener('unhandledrejection', function (ev) {
+          if (window.__DIOMS_MOUNTED__ || bootError) return;
+          var reason = ev && ev.reason ? (ev.reason.message || String(ev.reason)) : '';
+          bootError = reason || 'Gagal menginisialisasi aplikasi.';
+          showBootIssue('Kendala inisialisasi: ' + bootError);
+        });
+        window.setTimeout(function () {
+          if (window.__DIOMS_MOUNTED__ || bootError) return;
+          showBootIssue('Waktu muat modul habis (kemungkinan proxy Preview sedang Rate exceeded). Tunggu 1-2 menit lalu klik Muat Ulang.');
+        }, 12000);
+      })();
+    </script>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

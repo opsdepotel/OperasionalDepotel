@@ -278,6 +278,14 @@ export function parseAnyDateToUtcDayMs(input: unknown): number | null {
   const str = String(input).trim();
   if (!str) return null;
 
+  // Stringified Google Sheets / Excel serial number (from UNFORMATTED_VALUE stringified rows)
+  if (/^\d{5}(?:\.\d+)?$/.test(str)) {
+    const serial = Number(str);
+    if (Number.isFinite(serial) && serial > 25000 && serial < 80000) {
+      return Date.UTC(1899, 11, 30) + Math.floor(serial) * 86_400_000;
+    }
+  }
+
   // YYYY-MM-DD ...
   const ymd = str.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})/);
   if (ymd) {
@@ -3158,12 +3166,19 @@ function mapArchivedActivityRow(
   const rawFake = String(getCell(row, colMap, ['indikasifake'], 11) || '').trim().toUpperCase();
   const rawIsBackup = String(getCell(row, colMap, ['isbackup'], 21) || '').trim().toUpperCase();
   const rawBackupVerified = String(getCell(row, colMap, ['backupverified'], 22) || '').trim().toUpperCase();
+  const rawTanggalCell = getCell(row, colMap, ['tanggal'], 2);
+  const rawCreatedAtCell = getCell(row, colMap, ['createdat'], 3);
+  const parsedTanggalMs = parseAnyDateToUtcDayMs(rawTanggalCell);
+  const normalizedTanggal =
+    parsedTanggalMs !== null
+      ? utcDayMsToYmd(parsedTanggalMs)
+      : String(rawTanggalCell || '').trim();
 
   return {
     id,
     userEmail: String(getCell(row, colMap, ['useremail', 'email'], 1) || '').trim(),
-    tanggal: String(getCell(row, colMap, ['tanggal'], 2) || '').trim(),
-    createdAt: String(getCell(row, colMap, ['createdat'], 3) || '').trim(),
+    tanggal: normalizedTanggal,
+    createdAt: String(rawCreatedAtCell || '').trim(),
     siteId: String(getCell(row, colMap, ['siteid'], 4) || '').trim(),
     siteName: String(getCell(row, colMap, ['sitename'], 5) || '').trim(),
     coordinatesDb: String(getCell(row, colMap, ['coordinatesdb'], 6) || '').trim(),

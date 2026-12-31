@@ -25,6 +25,7 @@ function init() {
       </AppErrorBoundary>
     </StrictMode>
   );
+  (window as any).__DIOMS_MOUNTED__ = true;
 }
 
 if (document.readyState === 'loading') {
