@@ -98,20 +98,12 @@ function buildHistorySnapshot(data: CachedHistoryData): SerializedHistorySnapsho
 }
 
 function persistHistorySnapshotToSharedCache(
-  data: CachedHistoryData,
-  options?: { immediate?: boolean }
+  _data: CachedHistoryData,
+  _options?: { immediate?: boolean }
 ): void {
-  const cacheKey = getHistorySharedCacheKey(data.spreadsheetId);
-  if (options?.immediate) {
-    void setSharedServerCache(cacheKey, buildHistorySnapshot(data), SHARED_HISTORY_CACHE_TTL_MS);
-    return;
-  }
-  scheduleThrottledSharedServerCache(
-    cacheKey,
-    () => (cache && cache.spreadsheetId === data.spreadsheetId ? buildHistorySnapshot(cache) : null),
-    SHARED_HISTORY_CACHE_TTL_MS,
-    10_000
-  );
+  // Vercel Fluid Active CPU optimization: keep history cache strictly in server RAM (L1).
+  // Browsers read ItemReviewHistory directly inside values:batchGet, so persisting multi-MB
+  // gzipped history_snapshot blobs to Firestore on every mutation/refresh is unnecessary CPU burn.
 }
 
 export function invalidateHistoryCache(spreadsheetId?: string): void {
@@ -303,22 +295,7 @@ async function getOrRefreshHistoryCache(spreadsheetId: string, force = false): P
 
   const flightKey = force ? forceKey : normalKey;
   const fetchPromise = (async (): Promise<CachedHistoryData> => {
-    // L2: Check shared Firestore cache on RAM cold-start when not force-refreshing
-    if (!force) {
-      const shared = await getSharedServerCache<SerializedHistorySnapshot>(
-        getHistorySharedCacheKey(spreadsheetId)
-      );
-      if (shared?.data && Array.isArray(shared.data.all)) {
-        const hydrated = hydrateHistoryFromSnapshot(
-          spreadsheetId,
-          shared.data,
-          typeof shared.updatedAt === 'number' ? shared.updatedAt : Date.now()
-        );
-        cache = hydrated;
-        return hydrated;
-      }
-    }
-    // L3: Fetch fresh from Google Sheets and persist to shared Firestore cache
+    // Fetch fresh from Google Sheets into fast server RAM cache (no multi-MB Firestore gunzip)
     return fetchFreshHistoryCache(spreadsheetId);
   })().finally(() => {
     inFlightHistoryFetches.delete(flightKey);
@@ -340,26 +317,7 @@ export async function getWarmCancelledUids(
   spreadsheetId: string,
   maxAgeMs: number
 ): Promise<Set<string> | null> {
-  const ramHit = getFreshCancelledUidsFromRam(spreadsheetId, maxAgeMs);
-  if (ramHit) return ramHit;
-  if (!spreadsheetId) return null;
-
-  const shared = await getSharedServerCache<SerializedHistorySnapshot>(
-    getHistorySharedCacheKey(spreadsheetId)
-  );
-  const now = Date.now();
-  if (
-    shared?.data &&
-    Array.isArray(shared.data.all) &&
-    Array.isArray(shared.data.cancelledUids) &&
-    now - shared.updatedAt < maxAgeMs
-  ) {
-    const hydrated = hydrateHistoryFromSnapshot(spreadsheetId, shared.data, shared.updatedAt);
-    cache = hydrated;
-    return hydrated.cancelledUids;
-  }
-
-  return null;
+  return getFreshCancelledUidsFromRam(spreadsheetId, maxAgeMs);
 }
 
 async function fetchFreshHistoryCache(spreadsheetId: string): Promise<CachedHistoryData> {

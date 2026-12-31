@@ -6,6 +6,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
+  ArchivedActivityRecord,
   BudgetRequest,
   RequestStatus,
   UsageReportItem,
@@ -18,9 +19,16 @@ import { ZoomableImage } from './ZoomableImage';
 import {
   fetchBbmUsageItemsByPlate,
   getAllCachedClosedUsageItems,
-  parseNumericValue
+  parseNumericValue,
+  SPREADSHEET_ID
 } from '../lib/googleApi';
 import {
+  fetchArchivedActivities,
+  getLatestNonFinancialArchiveCutoffYmd,
+  hasNonFinancialArchivesCached
+} from '../lib/archiveClient';
+import {
+  Archive,
   Calendar,
   Car,
   ClipboardList,
@@ -186,6 +194,8 @@ export const ReviewBbmActivityModal: React.FC<ReviewBbmActivityModalProps> = ({
 }) => {
   const [serverBbmItems, setServerBbmItems] = useState<UsageReportItem[]>([]);
   const [isSyncingServer, setIsSyncingServer] = useState(false);
+  const [archivedBbmActivities, setArchivedBbmActivities] = useState<ArchivedActivityRecord[]>([]);
+  const [isLoadingArchivedActivities, setIsLoadingArchivedActivities] = useState(false);
   const [localPhotoPreview, setLocalPhotoPreview] = useState<{
     url: string;
     fileId?: string;
@@ -246,19 +256,16 @@ export const ReviewBbmActivityModal: React.FC<ReviewBbmActivityModalProps> = ({
     return map;
   }, [profiles]);
 
-  const {
-    startYmd,
-    nextPurchase,
-    nextYmd,
-    matchedActivities,
-    totalPurchasesForPlate
-  } = useMemo(() => {
+  const purchaseWindow = useMemo(() => {
     if (!item || !targetPlat) {
       return {
         startYmd: '',
         nextPurchase: null as UsageReportItem | null,
         nextYmd: '',
-        matchedActivities: [] as UserActivity[],
+        curMs: NaN,
+        nextMs: NaN,
+        sameDayWithPrev: false,
+        sameDayWithNext: false,
         totalPurchasesForPlate: 0
       };
     }
@@ -320,56 +327,161 @@ export const ReviewBbmActivityModal: React.FC<ReviewBbmActivityModalProps> = ({
     const sameDayWithPrev = Boolean(prevStartYmd && curStartYmd && prevStartYmd === curStartYmd);
     const sameDayWithNext = Boolean(foundNextYmd && curStartYmd && foundNextYmd === curStartYmd);
 
-    const filtered = (activities || [])
-      .filter((act) => {
-        if (normalizePlat(act.platNomor) !== targetPlat) return false;
-        // Jika IsBBM = TRUE dan IsGenset = TRUE, hanya tampilkan Activity dengan kolom V (IsBackup) = TRUE
-        if (targetIsGenset && act.isBackup !== true) return false;
-        const actYmd = extractYmd(act.tanggal) || extractYmd(act.createdAt || act.timestamp);
-        if (!actYmd || !curStartYmd) return false;
-
-        // Start boundary: from this BBM purchase onwards
-        if (actYmd < curStartYmd) return false;
-        if (actYmd === curStartYmd && sameDayWithPrev && !isNaN(curMs)) {
-          const actMs = parseFlexibleMs(act.createdAt || act.timestamp);
-          if (!isNaN(actMs) && actMs < curMs) return false;
-        }
-
-        // End boundary: strictly before the next BBM purchase for the same plate & IsGenset category
-        if (foundNextYmd) {
-          if (sameDayWithNext) {
-            if (actYmd > foundNextYmd) return false;
-            if (!isNaN(nextMs)) {
-              const actMs = parseFlexibleMs(act.createdAt || act.timestamp);
-              if (!isNaN(actMs) && actMs >= nextMs) return false;
-            }
-          } else {
-            if (actYmd >= foundNextYmd) return false;
-          }
-        }
-
-        return true;
-      })
-      .sort((a, b) => {
-        const ymdA = extractYmd(a.tanggal) || extractYmd(a.createdAt || a.timestamp);
-        const ymdB = extractYmd(b.tanggal) || extractYmd(b.createdAt || b.timestamp);
-        if (ymdA !== ymdB) return ymdA.localeCompare(ymdB);
-
-        const msA = parseFlexibleMs(a.createdAt || a.timestamp);
-        const msB = parseFlexibleMs(b.createdAt || b.timestamp);
-        if (!isNaN(msA) && !isNaN(msB) && msA !== msB) return msA - msB;
-
-        return String(a.id || '').localeCompare(String(b.id || ''));
-      });
-
     return {
       startYmd: curStartYmd,
       nextPurchase: foundNext,
       nextYmd: foundNextYmd,
-      matchedActivities: filtered,
+      curMs,
+      nextMs,
+      sameDayWithPrev,
+      sameDayWithNext,
       totalPurchasesForPlate: sortedPurchases.length
     };
-  }, [item, targetPlat, targetIsGenset, allUsageItems, allRequests, serverBbmItems, activities]);
+  }, [item, targetPlat, targetIsGenset, allUsageItems, allRequests, serverBbmItems]);
+
+  const {
+    startYmd,
+    nextPurchase,
+    nextYmd,
+    curMs,
+    nextMs,
+    sameDayWithPrev,
+    sameDayWithNext,
+    totalPurchasesForPlate
+  } = purchaseWindow;
+
+  const filterAndSortActivities = useMemo(() => {
+    return <T extends UserActivity>(sourceList: T[]): T[] => {
+      if (!targetPlat || !startYmd) return [];
+      return sourceList
+        .filter((act) => {
+          if (normalizePlat(act.platNomor) !== targetPlat) return false;
+          // Jika IsBBM = TRUE dan IsGenset = TRUE, hanya tampilkan Activity dengan kolom V (IsBackup) = TRUE
+          if (targetIsGenset && act.isBackup !== true) return false;
+          const actYmd = extractYmd(act.tanggal) || extractYmd(act.createdAt || act.timestamp);
+          if (!actYmd || !startYmd) return false;
+
+          // Start boundary: from this BBM purchase onwards
+          if (actYmd < startYmd) return false;
+          if (actYmd === startYmd && sameDayWithPrev && !isNaN(curMs)) {
+            const actMs = parseFlexibleMs(act.createdAt || act.timestamp);
+            if (!isNaN(actMs) && actMs < curMs) return false;
+          }
+
+          // End boundary: strictly before the next BBM purchase for the same plate & IsGenset category
+          if (nextYmd) {
+            if (sameDayWithNext) {
+              if (actYmd > nextYmd) return false;
+              if (!isNaN(nextMs)) {
+                const actMs = parseFlexibleMs(act.createdAt || act.timestamp);
+                if (!isNaN(actMs) && actMs >= nextMs) return false;
+              }
+            } else {
+              if (actYmd >= nextYmd) return false;
+            }
+          }
+
+          return true;
+        })
+        .sort((a, b) => {
+          const ymdA = extractYmd(a.tanggal) || extractYmd(a.createdAt || a.timestamp);
+          const ymdB = extractYmd(b.tanggal) || extractYmd(b.createdAt || b.timestamp);
+          if (ymdA !== ymdB) return ymdA.localeCompare(ymdB);
+
+          const msA = parseFlexibleMs(a.createdAt || a.timestamp);
+          const msB = parseFlexibleMs(b.createdAt || b.timestamp);
+          if (!isNaN(msA) && !isNaN(msB) && msA !== msB) return msA - msB;
+
+          return String(a.id || '').localeCompare(String(b.id || ''));
+        });
+    };
+  }, [targetPlat, targetIsGenset, startYmd, nextYmd, curMs, nextMs, sameDayWithPrev, sameDayWithNext]);
+
+  const activeMatchedActivities = useMemo(
+    () => filterAndSortActivities(activities || []),
+    [filterAndSortActivities, activities]
+  );
+
+  // On-demand archive fallback:
+  // Query archived activities ONLY when active DB has 0 matches OR start date overlaps archived Non-Financial cutoff.
+  useEffect(() => {
+    if (!isOpen || !targetPlat || !startYmd) {
+      setArchivedBbmActivities([]);
+      setIsLoadingArchivedActivities(false);
+      return;
+    }
+
+    if (hasNonFinancialArchivesCached(SPREADSHEET_ID) === false) {
+      setArchivedBbmActivities([]);
+      setIsLoadingArchivedActivities(false);
+      return;
+    }
+
+    const latestCutoffYmd = getLatestNonFinancialArchiveCutoffYmd(SPREADSHEET_ID);
+    const periodOverlapsArchive = Boolean(latestCutoffYmd && startYmd <= latestCutoffYmd);
+    const shouldFetchArchive = activeMatchedActivities.length === 0 || periodOverlapsArchive;
+
+    if (!shouldFetchArchive) {
+      setArchivedBbmActivities([]);
+      setIsLoadingArchivedActivities(false);
+      return;
+    }
+
+    let cancelled = false;
+    setIsLoadingArchivedActivities(true);
+
+    fetchArchivedActivities({
+      spreadsheetId: SPREADSHEET_ID,
+      platNomor: targetPlat,
+      isBackupOnly: targetIsGenset ? true : undefined,
+      startDate: startYmd,
+      endDate: nextYmd || undefined,
+      limit: 300
+    })
+      .then((res) => {
+        if (!cancelled) {
+          setArchivedBbmActivities(res.data || []);
+        }
+      })
+      .catch((err) => {
+        console.warn('[ReviewBbmActivityModal] Failed to load archived activities fallback:', err);
+        if (!cancelled) {
+          setArchivedBbmActivities([]);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setIsLoadingArchivedActivities(false);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, targetPlat, targetIsGenset, startYmd, nextYmd, activeMatchedActivities.length]);
+
+  const matchedActivities = useMemo<(UserActivity | ArchivedActivityRecord)[]>(() => {
+    if (archivedBbmActivities.length === 0) {
+      return activeMatchedActivities;
+    }
+    const dedupMap = new Map<string, UserActivity | ArchivedActivityRecord>();
+    for (const act of activities || []) {
+      const key = String(act.id || '').trim().toUpperCase();
+      if (key) dedupMap.set(key, act);
+    }
+    for (const archAct of archivedBbmActivities) {
+      const key = String(archAct.id || '').trim().toUpperCase();
+      if (key && !dedupMap.has(key)) {
+        dedupMap.set(key, archAct);
+      }
+    }
+    return filterAndSortActivities(Array.from(dedupMap.values()));
+  }, [activities, archivedBbmActivities, activeMatchedActivities, filterAndSortActivities]);
+
+  const archivedMatchedCount = useMemo(
+    () => matchedActivities.filter((a) => (a as ArchivedActivityRecord).isArchived).length,
+    [matchedActivities]
+  );
 
   if (!isOpen || !item) return null;
 
@@ -535,11 +647,23 @@ export const ReviewBbmActivityModal: React.FC<ReviewBbmActivityModalProps> = ({
                 </span>
               </div>
 
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-2 flex-wrap">
                 {isSyncingServer && (
                   <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-amber-700 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded-full">
                     <Loader2 className="w-3 h-3 animate-spin" />
                     Memeriksa riwayat BBM...
+                  </span>
+                )}
+                {isLoadingArchivedActivities && (
+                  <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-amber-800 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded-full">
+                    <Loader2 className="w-3 h-3 animate-spin" />
+                    Memeriksa arsip aktivitas...
+                  </span>
+                )}
+                {archivedMatchedCount > 0 && (
+                  <span className="inline-flex items-center gap-1 text-[10px] font-bold text-amber-800 bg-amber-100/90 border border-amber-300 px-2 py-0.5 rounded-full">
+                    <Archive className="w-3 h-3 text-amber-700" />
+                    {archivedMatchedCount} dari Arsip
                   </span>
                 )}
                 <span className="inline-flex items-center gap-1 text-[10px] font-extrabold text-indigo-700 bg-indigo-50 border border-indigo-200 px-2.5 py-0.5 rounded-full">
@@ -559,6 +683,16 @@ export const ReviewBbmActivityModal: React.FC<ReviewBbmActivityModalProps> = ({
                 </p>
                 <p className="text-[11px] text-slate-400">
                   Pemohon perlu melengkapi Plat Nomor Kendaraan agar aktivitas operasional kendaraan dapat ditelusuri.
+                </p>
+              </div>
+            ) : isLoadingArchivedActivities && matchedActivities.length === 0 ? (
+              <div className="text-center py-10 text-slate-500 space-y-2">
+                <Loader2 className="w-8 h-8 mx-auto text-amber-500 animate-spin" />
+                <p className="text-xs font-bold text-slate-600">
+                  Memeriksa aktivitas {targetIsGenset ? 'Backup Power ' : ''}di file arsip...
+                </p>
+                <p className="text-[11px] text-slate-400">
+                  Plat nomor <span className="font-mono text-slate-600">{targetPlat}</span> • Mulai {formatYmdIndo(startYmd)}
                 </p>
               </div>
             ) : matchedActivities.length === 0 ? (
@@ -586,6 +720,7 @@ export const ReviewBbmActivityModal: React.FC<ReviewBbmActivityModalProps> = ({
               </div>
             ) : (
               matchedActivities.map((act, idx) => {
+                const isArchivedAct = Boolean((act as ArchivedActivityRecord).isArchived);
                 const driverProfile = profileMap.get((act.userEmail || '').toLowerCase().trim());
                 const driverName = driverProfile?.nama || act.userEmail || '-';
                 const dist = getDistanceInMeters(act.coordinatesDb, act.coordinatesActual);
@@ -608,7 +743,11 @@ export const ReviewBbmActivityModal: React.FC<ReviewBbmActivityModalProps> = ({
                 return (
                   <div
                     key={act.id || `${act.tanggal}_${idx}`}
-                    className="border border-slate-200/90 rounded-2xl p-4 bg-slate-50/50 space-y-3 shadow-xs hover:border-amber-200 transition-colors"
+                    className={`border rounded-2xl p-4 space-y-3 shadow-xs hover:border-amber-200 transition-colors ${
+                      isArchivedAct
+                        ? 'border-amber-200/90 bg-amber-50/30'
+                        : 'border-slate-200/90 bg-slate-50/50'
+                    }`}
                   >
                     {/* Top Row: Index + Date/Time + Photo Button */}
                     <div className="flex items-start justify-between gap-2">
@@ -621,6 +760,15 @@ export const ReviewBbmActivityModal: React.FC<ReviewBbmActivityModalProps> = ({
                             <Calendar className="w-3 h-3 text-amber-600" />
                             {formatYmdIndo(act.tanggal || act.createdAt)}
                           </span>
+                          {isArchivedAct && (
+                            <span
+                              className="inline-flex items-center gap-1 bg-amber-100 text-amber-800 border border-amber-300 text-[9px] font-bold px-2 py-0.5 rounded-full"
+                              title={(act as ArchivedActivityRecord).archiveFileName || 'Data dari File Arsip'}
+                            >
+                              <Archive className="w-2.5 h-2.5 text-amber-700 shrink-0" />
+                              Dari Arsip
+                            </span>
+                          )}
                           {(act.createdAt || act.timestamp) && (
                             <span className="text-[10px] text-slate-400 font-mono">
                               {formatTimestamp(act.createdAt || act.timestamp)}

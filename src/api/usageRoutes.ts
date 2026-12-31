@@ -123,20 +123,12 @@ function buildUsageSnapshot(data: CachedUsageData): SerializedUsageSnapshot {
 }
 
 function persistUsageSnapshotToSharedCache(
-  data: CachedUsageData,
-  options?: { immediate?: boolean }
+  _data: CachedUsageData,
+  _options?: { immediate?: boolean }
 ): void {
-  const cacheKey = getUsageSharedCacheKey(data.spreadsheetId);
-  if (options?.immediate) {
-    void setSharedServerCache(cacheKey, buildUsageSnapshot(data), CACHE_TTL_MS);
-    return;
-  }
-  scheduleThrottledSharedServerCache(
-    cacheKey,
-    () => (cache && cache.spreadsheetId === data.spreadsheetId ? buildUsageSnapshot(cache) : null),
-    CACHE_TTL_MS,
-    10_000
-  );
+  // Vercel Fluid Active CPU optimization: keep usage cache strictly in fast server RAM (L1).
+  // Browsers read Laporan directly from Google Sheets, so persisting multi-MB gzipped
+  // usage_snapshot blobs to Firestore on every mutation/refresh is unnecessary CPU burn.
 }
 
 function loadLaporanHeadersFromTmp(
@@ -419,26 +411,7 @@ export async function getWarmUsageCacheForDuplicateCheck(
   spreadsheetId: string,
   maxAgeMs: number
 ): Promise<{ items: UsageReportItem[]; mutationVersion: number } | null> {
-  const ramHit = getFreshUsageCacheItems(spreadsheetId, maxAgeMs);
-  if (ramHit) return ramHit;
-  if (!spreadsheetId) return null;
-
-  const shared = await getSharedServerCache<SerializedUsageSnapshot>(
-    getUsageSharedCacheKey(spreadsheetId)
-  );
-  const now = Date.now();
-  if (shared?.data && Array.isArray(shared.data.all) && now - shared.updatedAt < maxAgeMs) {
-    const hydrated = hydrateUsageFromSnapshot(spreadsheetId, shared.data, shared.updatedAt);
-    cache = hydrated;
-    lastUsageSpreadsheetId = spreadsheetId;
-    usageCacheMutationVersion++;
-    return {
-      items: hydrated.all,
-      mutationVersion: usageCacheMutationVersion
-    };
-  }
-
-  return null;
+  return getFreshUsageCacheItems(spreadsheetId, maxAgeMs);
 }
 
 export function invalidateUsageCache(spreadsheetId?: string): void {
@@ -863,19 +836,6 @@ async function getOrRefreshUsageCache(spreadsheetId: string, force = false): Pro
 
   const flightKey = force ? forceKey : normalKey;
   const fetchPromise = (async (): Promise<CachedUsageData> => {
-    if (!force) {
-      const shared = await getSharedServerCache<SerializedUsageSnapshot>(
-        getUsageSharedCacheKey(spreadsheetId)
-      );
-      if (shared?.data && Array.isArray(shared.data.all)) {
-        const ageMs = Date.now() - shared.updatedAt;
-        if (ageMs < CACHE_TTL_MS) {
-          const hydrated = hydrateUsageFromSnapshot(spreadsheetId, shared.data, shared.updatedAt);
-          cache = hydrated;
-          return hydrated;
-        }
-      }
-    }
     return fetchFreshUsageCache(spreadsheetId);
   })().finally(() => {
     inFlightUsageFetches.delete(flightKey);

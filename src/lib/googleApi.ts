@@ -689,10 +689,21 @@ export const DRIVE_FOLDER_ID_KEY = 'op_company_folder_id';
 export const SPREADSHEET_ID = '188ZcPoYJL3nzKMonb5e7VS9rFNe1baN5_d_WHk63O3M';
 export const DRIVE_FOLDER_ID = '1axGyHaV09gwEEbKan5b_0FAu8J4TJT-l';
 
+export function getStoredSpreadsheetId(): string {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      const stored = localStorage.getItem(SPREADSHEET_ID_KEY);
+      if (stored && stored.trim()) return stored.trim();
+    }
+  } catch {}
+  return SPREADSHEET_ID;
+}
+
 export interface MasterCacheVersions {
   site: number;
   users: number;
   sheetTitles: number;
+  archiveMeta?: number;
 }
 
 export interface GlobalAppConfigResponse {
@@ -707,8 +718,8 @@ export interface GlobalAppConfigResponse {
 
 const knownServerMasterVersionsBySheet = new Map<string, MasterCacheVersions>();
 
-function getKnownServerMasterVersions(spreadsheetId: string): MasterCacheVersions {
-  if (!spreadsheetId) return { site: 0, users: 0, sheetTitles: 0 };
+export function getKnownServerMasterVersions(spreadsheetId: string): MasterCacheVersions {
+  if (!spreadsheetId) return { site: 0, users: 0, sheetTitles: 0, archiveMeta: 0 };
   const mem = knownServerMasterVersionsBySheet.get(spreadsheetId);
   if (mem) return mem;
   try {
@@ -720,7 +731,8 @@ function getKnownServerMasterVersions(spreadsheetId: string): MasterCacheVersion
           const entry: MasterCacheVersions = {
             site: Number(parsed.site || 0) || 0,
             users: Number(parsed.users || 0) || 0,
-            sheetTitles: Number(parsed.sheetTitles || 0) || 0
+            sheetTitles: Number(parsed.sheetTitles || 0) || 0,
+            archiveMeta: Number(parsed.archiveMeta || 0) || 0
           };
           knownServerMasterVersionsBySheet.set(spreadsheetId, entry);
           return entry;
@@ -728,16 +740,23 @@ function getKnownServerMasterVersions(spreadsheetId: string): MasterCacheVersion
       }
     }
   } catch {}
-  return { site: 0, users: 0, sheetTitles: 0 };
+  return { site: 0, users: 0, sheetTitles: 0, archiveMeta: 0 };
 }
 
-function saveKnownServerMasterVersions(spreadsheetId: string, versions: MasterCacheVersions): void {
+export function getKnownServerArchiveMetaVersion(spreadsheetId?: string): number {
+  const sid = (spreadsheetId || getStoredSpreadsheetId() || SPREADSHEET_ID || '').trim();
+  if (!sid) return 0;
+  return Number(getKnownServerMasterVersions(sid).archiveMeta || 0) || 0;
+}
+
+export function saveKnownServerMasterVersions(spreadsheetId: string, versions: MasterCacheVersions): void {
   if (!spreadsheetId || !versions) return;
   const prev = getKnownServerMasterVersions(spreadsheetId);
   const next: MasterCacheVersions = {
     site: Math.max(prev.site, Number(versions.site || 0) || 0),
     users: Math.max(prev.users, Number(versions.users || 0) || 0),
-    sheetTitles: Math.max(prev.sheetTitles, Number(versions.sheetTitles || 0) || 0)
+    sheetTitles: Math.max(prev.sheetTitles, Number(versions.sheetTitles || 0) || 0),
+    archiveMeta: Math.max(Number(prev.archiveMeta || 0) || 0, Number(versions.archiveMeta || 0) || 0)
   };
   knownServerMasterVersionsBySheet.set(spreadsheetId, next);
   try {
@@ -1912,68 +1931,84 @@ export async function uploadReceiptFile(
     parents: [targetFolderId]
   };
 
-  try {
-    const formData = new FormData();
-    formData.append('metadata', new Blob([JSON.stringify(metadata)], { type: 'application/json' }));
-    formData.append('file', file);
-
-    const uploadRes = await fetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&supportsAllDrives=true&fields=id,webViewLink', {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${token}` },
-      body: formData
-    });
-
-    if (uploadRes.ok) {
-      const uploadData = await uploadRes.json();
-      const fileId = uploadData.id;
-
-      // Active Drive folder already grants public reader inheritance (anyone: reader).
-      // Only set per-file permission if uploaded without a parent folder (saves 1 Drive API call per upload).
-      if (fileId && !targetFolderId) {
-        try {
-          await fetch(`https://www.googleapis.com/drive/v3/files/${fileId}/permissions?supportsAllDrives=true`, {
-            method: 'POST',
-            headers: {
-              Authorization: `Bearer ${token}`,
-              'Content-Type': 'application/json'
-            },
-            body: JSON.stringify({
-              role: 'reader',
-              type: 'anyone'
-            })
-          });
-        } catch (permErr) {
-          console.warn('Could not set public permission on Drive file:', permErr);
-        }
+  // Priority 4: Always prefer direct Browser -> Google Drive upload (0 ms Vercel Fluid Active CPU).
+  // If caller did not pass a token, proactively grab the cached Service Account token first.
+  let effectiveToken = token && token !== 'mock_demo_token' ? token.trim() : '';
+  if (!effectiveToken) {
+    try {
+      const sa = await fetchServiceAccountToken(false);
+      if (sa?.token && sa.token !== 'mock_demo_token') {
+        effectiveToken = sa.token.trim();
       }
-
-      // Reuse webViewLink already returned by upload response (saves 1 Drive API call per upload)
-      let resolvedViewUrl: string = uploadData.webViewLink || '';
-      if (!resolvedViewUrl && fileId) {
-        try {
-          const metaRes = await fetch(`https://www.googleapis.com/drive/v3/files/${fileId}?supportsAllDrives=true&fields=webViewLink`, {
-            headers: { Authorization: `Bearer ${token}` }
-          });
-          const metaData = await metaRes.json().catch(() => ({}));
-          resolvedViewUrl = metaData.webViewLink || '';
-        } catch {
-          // Fallback to canonical Drive link below
-        }
-      }
-
-      return {
-        fileId,
-        viewUrl: resolvedViewUrl || `https://drive.google.com/file/d/${fileId}/view`
-      };
-    } else {
-      const errText = await uploadRes.text();
-      console.warn('Google Drive user token upload failed, attempting backend Service Account upload:', errText);
+    } catch {
+      // Will fall back to backend upload below if token fetch fails
     }
-  } catch (driveErr: any) {
-    console.warn('Google Drive direct upload failed with user token, attempting backend Service Account upload:', driveErr.message || driveErr);
   }
 
-  // Upload via backend Service Account to Google Drive
+  if (effectiveToken) {
+    try {
+      const formData = new FormData();
+      formData.append('metadata', new Blob([JSON.stringify(metadata)], { type: 'application/json' }));
+      formData.append('file', file);
+
+      const uploadRes = await fetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&supportsAllDrives=true&fields=id,webViewLink', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${effectiveToken}` },
+        body: formData
+      });
+
+      if (uploadRes.ok) {
+        const uploadData = await uploadRes.json();
+        const fileId = uploadData.id;
+
+        // Active Drive folder already grants public reader inheritance (anyone: reader).
+        // Only set per-file permission if uploaded without a parent folder (saves 1 Drive API call per upload).
+        if (fileId && !targetFolderId) {
+          try {
+            await fetch(`https://www.googleapis.com/drive/v3/files/${fileId}/permissions?supportsAllDrives=true`, {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${effectiveToken}`,
+                'Content-Type': 'application/json'
+              },
+              body: JSON.stringify({
+                role: 'reader',
+                type: 'anyone'
+              })
+            });
+          } catch (permErr) {
+            console.warn('Could not set public permission on Drive file:', permErr);
+          }
+        }
+
+        // Reuse webViewLink already returned by upload response (saves 1 Drive API call per upload)
+        let resolvedViewUrl: string = uploadData.webViewLink || '';
+        if (!resolvedViewUrl && fileId) {
+          try {
+            const metaRes = await fetch(`https://www.googleapis.com/drive/v3/files/${fileId}?supportsAllDrives=true&fields=webViewLink`, {
+              headers: { Authorization: `Bearer ${effectiveToken}` }
+            });
+            const metaData = await metaRes.json().catch(() => ({}));
+            resolvedViewUrl = metaData.webViewLink || '';
+          } catch {
+            // Fallback to canonical Drive link below
+          }
+        }
+
+        return {
+          fileId,
+          viewUrl: resolvedViewUrl || `https://drive.google.com/file/d/${fileId}/view`
+        };
+      } else {
+        const errText = await uploadRes.text();
+        console.warn('Google Drive direct upload failed, attempting backend Service Account fallback:', errText);
+      }
+    } catch (driveErr: any) {
+      console.warn('Google Drive direct upload failed, attempting backend Service Account fallback:', driveErr.message || driveErr);
+    }
+  }
+
+  // Fallback: Upload via backend Service Account proxy to Google Drive
   try {
     const base64Data = await fileToBase64(file);
     const saResult = await uploadReceiptViaServiceAccount(targetFolderId, base64Data, file.name);
@@ -2300,55 +2335,52 @@ const CLIENT_ACTIVE_HISTORIES_TTL_MS = 5 * 60 * 1000; // 5 minutes TTL
 let clientAllHistoriesCache: {
   data: ItemReviewHistory[];
   timestamp: number;
+  spreadsheetId?: string;
+} | null = null;
+
+let allHistoriesSeededMeta: {
+  spreadsheetId: string;
+  timestamp: number;
 } | null = null;
 
 let lastHistoryCacheVersionTs = 1;
 let lastUsageCacheVersionTs = 1;
 
-export function notifyServerHistoryCacheInvalidated(): void {
-  lastHistoryCacheVersionTs = Date.now();
-  const sessionToken = getStoredSessionToken();
-  if (!sessionToken || sessionToken === 'mock_demo_token') return;
+async function resolveClientGoogleToken(token?: string): Promise<string> {
+  const clean = (token || '').trim();
+  if (clean && clean !== 'mock_demo_token') return clean;
   try {
-    fetch('/api/history/invalidate', {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${sessionToken}` }
-    }).catch(() => {});
+    const sa = await fetchServiceAccountToken(false);
+    if (sa?.token && sa.token !== 'mock_demo_token') {
+      return sa.token.trim();
+    }
   } catch {}
+  return '';
 }
 
-export function notifyServerHistoryCachePatched(payload: {
+export function notifyServerHistoryCacheInvalidated(): void {
+  // History reads are served directly from Browser -> Google Sheets (0 ms Vercel Fluid Active CPU).
+  // No routine /api/history/invalidate call needed.
+  lastHistoryCacheVersionTs = Date.now();
+  allHistoriesSeededMeta = null;
+}
+
+export function notifyServerHistoryCachePatched(_payload: {
   spreadsheetId?: string;
   action: 'upsert_request' | 'delete_request' | 'append_histories';
   request?: { id: string; status?: string; userEmail?: string };
   requestId?: string;
   histories?: ItemReviewHistory[];
 }): void {
+  // History reads are served directly from Browser -> Google Sheets + browser memory caches.
+  // Skipping routine /api/history/patch eliminates unnecessary Vercel Fluid Active CPU & Firestore gzip rewrites.
   lastHistoryCacheVersionTs = Date.now();
-  const sessionToken = getStoredSessionToken();
-  if (!sessionToken || sessionToken === 'mock_demo_token') return;
-  try {
-    fetch('/api/history/patch', {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${sessionToken}`,
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify(payload)
-    }).catch(() => {});
-  } catch {}
 }
 
 export function notifyServerUsageCacheInvalidated(): void {
+  // Laporan reads are served directly from Browser -> Google Sheets + browser memory caches (0 ms Vercel CPU).
   lastUsageCacheVersionTs = Date.now();
-  const sessionToken = getStoredSessionToken();
-  if (!sessionToken || sessionToken === 'mock_demo_token') return;
-  try {
-    fetch('/api/laporan/invalidate', {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${sessionToken}` }
-    }).catch(() => {});
-  } catch {}
+  allUsageItemsMemoryCache.clear();
 }
 
 type ServerSyncTableKey = 'pengajuan' | 'laporan' | 'users' | 'site' | 'activity' | 'resetDeviceLog';
@@ -2575,7 +2607,7 @@ export async function refreshAdminMasterCache(
 }
 
 export async function notifyServerUsageCachePatched(
-  payload: {
+  _payload: {
     spreadsheetId?: string;
     action: 'upsert' | 'batch_upsert' | 'delete';
     item?: UsageReportItem;
@@ -2584,33 +2616,18 @@ export async function notifyServerUsageCachePatched(
     updatedRange?: string;
     rowNumber?: number;
   },
-  awaitShort = false
+  _awaitShort = false
 ): Promise<void> {
+  // Laporan reads are served directly from Browser -> Google Sheets + browser memory caches.
+  // Skipping routine /api/laporan/patch eliminates unnecessary Vercel Fluid Active CPU & Firestore gzip rewrites.
   lastUsageCacheVersionTs = Date.now();
-  const sessionToken = getStoredSessionToken();
-  if (!sessionToken || sessionToken === 'mock_demo_token') return;
-  try {
-    const reqPromise = fetch('/api/laporan/patch', {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${sessionToken}`,
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify(payload),
-      ...(awaitShort && typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
-        ? { signal: AbortSignal.timeout(1500) }
-        : {})
-    }).then(() => undefined).catch(() => undefined);
-
-    if (awaitShort) {
-      await reqPromise;
-    }
-  } catch {}
 }
 
 export function invalidateClientActiveHistoriesCache(): void {
   clientActiveHistoriesCache = null;
   clientAllHistoriesCache = null;
+  allHistoriesSeededMeta = null;
+  uidReviewHistoriesMemoryCache.clear();
   lastHistoryCacheVersionTs = Date.now();
 }
 
@@ -2714,26 +2731,97 @@ export function patchClientHistoriesOnAppend(logs: ItemReviewHistory[]): void {
 }
 
 /**
+ * Seeds all client-side ItemReviewHistory caches (all, active, and per-UID map) from rows
+ * fetched directly via Google Sheets batchGet (0 ms Vercel Fluid Active CPU, +0 Google API requests).
+ */
+export function seedClientHistoryCachesFromRows(
+  spreadsheetId: string,
+  allHistories: ItemReviewHistory[],
+  requests?: BudgetRequest[]
+): ItemReviewHistory[] {
+  const sid = (spreadsheetId || getStoredSpreadsheetId() || SPREADSHEET_ID).trim();
+  const now = Date.now();
+  const list = Array.isArray(allHistories) ? allHistories : [];
+
+  const closedUidSet = new Set<string>();
+  if (Array.isArray(requests)) {
+    for (const r of requests) {
+      if (r && r.status === RequestStatus.CLOSED && r.id) {
+        closedUidSet.add(r.id.trim().toUpperCase());
+      }
+    }
+  }
+
+  const active: ItemReviewHistory[] = [];
+  const byUid = new Map<string, ItemReviewHistory[]>();
+
+  for (const record of list) {
+    const rUid = String(record?.requestUid || '').trim().toUpperCase();
+    const iUid = String(record?.itemUid || '').trim().toUpperCase();
+    if (rUid) {
+      const bucket = byUid.get(rUid);
+      if (bucket) bucket.push(record);
+      else byUid.set(rUid, [record]);
+    }
+    if (iUid && iUid !== rUid) {
+      const bucket = byUid.get(iUid);
+      if (bucket) bucket.push(record);
+      else byUid.set(iUid, [record]);
+    }
+    if (!rUid || !closedUidSet.has(rUid)) {
+      active.push(record);
+    }
+  }
+
+  clientAllHistoriesCache = { data: list, timestamp: now, spreadsheetId: sid };
+  clientActiveHistoriesCache = { data: active, timestamp: now, spreadsheetId: sid };
+  allHistoriesSeededMeta = { spreadsheetId: sid, timestamp: now };
+
+  uidReviewHistoriesMemoryCache.clear();
+  for (const [uidKey, records] of byUid.entries()) {
+    uidReviewHistoriesMemoryCache.set(uidKey, { data: records, timestamp: now });
+  }
+
+  return active;
+}
+
+/**
  * Fetches full ItemReviewHistory records (active + closed) on-demand for Admin SLA Analytics.
- * Reads directly from the warm server /api/history?all=true cache and caches client-side for 5 minutes.
+ * Serves from browser memory cache first (seeded by sync), then queries Google Sheets directly
+ * (0 ms Vercel Fluid Active CPU), falling back to /api/history?all=true only if no Google token exists.
  */
 export async function fetchAllItemReviewHistories(
-  forceRefresh = false
+  forceRefresh = false,
+  spreadsheetId?: string
 ): Promise<ItemReviewHistory[]> {
+  const sid = (spreadsheetId || getStoredSpreadsheetId() || SPREADSHEET_ID).trim();
   const now = Date.now();
   if (
     !forceRefresh &&
     clientAllHistoriesCache &&
+    (!clientAllHistoriesCache.spreadsheetId || clientAllHistoriesCache.spreadsheetId === sid) &&
     now - clientAllHistoriesCache.timestamp < CLIENT_ACTIVE_HISTORIES_TTL_MS
   ) {
     return clientAllHistoriesCache.data;
   }
 
+  // Prefer direct Browser -> Google Sheets read (0 ms Vercel CPU)
+  const googleToken = await resolveClientGoogleToken();
+  if (googleToken && sid) {
+    try {
+      const directData = await fetchItemReviewHistories(googleToken, sid);
+      seedClientHistoryCachesFromRows(sid, directData);
+      return directData;
+    } catch (directErr) {
+      console.warn('[fetchAllItemReviewHistories] Direct Sheets read failed, falling back to /api/history:', directErr);
+    }
+  }
+
   const sessionToken = getStoredSessionToken();
-  if (!sessionToken) return [];
+  if (!sessionToken || sessionToken === 'mock_demo_token') return [];
 
   try {
-    const url = `/api/history?all=true&_v=${lastHistoryCacheVersionTs}${forceRefresh ? '&forceRefresh=true' : ''}`;
+    const url = `/api/history?all=true&spreadsheetId=${encodeURIComponent(sid)}&_v=${lastHistoryCacheVersionTs}${forceRefresh ? '&forceRefresh=true' : ''}`;
     const res = await fetch(url, {
       ...(forceRefresh ? { cache: 'no-store' as RequestCache } : {}),
       headers: {
@@ -2745,10 +2833,7 @@ export async function fetchAllItemReviewHistories(
       const json = await res.json();
       if (json.success && Array.isArray(json.data)) {
         const records = json.data as ItemReviewHistory[];
-        clientAllHistoriesCache = {
-          data: records,
-          timestamp: Date.now()
-        };
+        seedClientHistoryCachesFromRows(sid, records);
         return records;
       }
     }
@@ -2756,7 +2841,7 @@ export async function fetchAllItemReviewHistories(
     console.warn('[fetchAllItemReviewHistories] /api/history?all=true failed:', err);
   }
 
-  return [];
+  return clientAllHistoriesCache?.data || [];
 }
 
 /**
@@ -2767,6 +2852,7 @@ const UID_HISTORY_TTL_MS = 5 * 60 * 1000; // 5 minutes TTL
 
 export function invalidateUidReviewHistoryCache(uid?: string): void {
   lastHistoryCacheVersionTs = Date.now();
+  allHistoriesSeededMeta = null;
   if (uid) {
     uidReviewHistoriesMemoryCache.delete(uid.toUpperCase().trim());
   } else {
@@ -2775,9 +2861,8 @@ export function invalidateUidReviewHistoryCache(uid?: string): void {
 }
 
 /**
- * Fetches active item review histories via the high-performance on-demand backend endpoint /api/history.
- * Loads only records for active (non-closed) requests (~740 records instead of 12,382).
- * Uses a smart 5-minute in-memory cache to eliminate repetitive serverless executions.
+ * Fetches active item review histories directly from browser memory cache (seeded by batchGet sync)
+ * or direct Google Sheets read (0 ms Vercel Fluid Active CPU), with /api/history fallback only if needed.
  */
 export async function fetchActiveItemReviewHistories(
   token: string,
@@ -2788,21 +2873,33 @@ export async function fetchActiveItemReviewHistories(
     return getMockData<ItemReviewHistory[]>('mock_db_item_review_history', []);
   }
 
+  const sid = (spreadsheetId || getStoredSpreadsheetId() || SPREADSHEET_ID).trim();
   const now = Date.now();
   if (
     !forceRefresh &&
     clientActiveHistoriesCache &&
-    clientActiveHistoriesCache.spreadsheetId === spreadsheetId &&
+    clientActiveHistoriesCache.spreadsheetId === sid &&
     now - clientActiveHistoriesCache.timestamp < CLIENT_ACTIVE_HISTORIES_TTL_MS
   ) {
     return clientActiveHistoriesCache.data;
+  }
+
+  // Prefer direct Browser -> Google Sheets read (0 ms Vercel CPU)
+  const effectiveToken = await resolveClientGoogleToken(token);
+  if (effectiveToken && sid) {
+    try {
+      const directData = await fetchItemReviewHistories(effectiveToken, sid);
+      return seedClientHistoryCachesFromRows(sid, directData);
+    } catch (directErr) {
+      console.warn('[fetchActiveItemReviewHistories] Direct Sheets read failed, falling back to /api/history:', directErr);
+    }
   }
 
   const sessionToken = getStoredSessionToken();
   const authToken = sessionToken || token;
 
   try {
-    const url = `/api/history?activeOnly=true&spreadsheetId=${encodeURIComponent(spreadsheetId)}&_v=${lastHistoryCacheVersionTs}${forceRefresh ? '&forceRefresh=true' : ''}`;
+    const url = `/api/history?activeOnly=true&spreadsheetId=${encodeURIComponent(sid)}&_v=${lastHistoryCacheVersionTs}${forceRefresh ? '&forceRefresh=true' : ''}`;
     const res = await fetch(url, {
       ...(forceRefresh ? { cache: 'no-store' as RequestCache } : {}),
       headers: {
@@ -2817,30 +2914,22 @@ export async function fetchActiveItemReviewHistories(
         clientActiveHistoriesCache = {
           data: records,
           timestamp: Date.now(),
-          spreadsheetId
+          spreadsheetId: sid
         };
         return records;
       }
     }
   } catch (err) {
-    console.warn('[fetchActiveItemReviewHistories] /api/history request failed, falling back to direct sheets:', err);
+    console.warn('[fetchActiveItemReviewHistories] /api/history fallback failed:', err);
   }
 
-  // Fallback to direct sheet fetch
-  const directData = await fetchItemReviewHistories(token, spreadsheetId);
-  if (directData && directData.length > 0) {
-    clientActiveHistoriesCache = {
-      data: directData,
-      timestamp: Date.now(),
-      spreadsheetId
-    };
-  }
-  return directData;
+  return clientActiveHistoriesCache?.data || [];
 }
 
 /**
- * Fetches review history on-demand for a specific UID (active or closed) from /api/history?uid=...
- * Uses a 5-minute memory cache to prevent repetitive round-trips when inspecting the same UID.
+ * Fetches review history on-demand for a specific UID (active or closed).
+ * Serves instantaneously from browser memory cache (seeded by batchGet sync = 0 ms Vercel CPU, 0 API requests),
+ * and refreshes directly from Google Sheets if cold or forceRefresh is requested.
  */
 export async function fetchHistoryForUid(
   token: string,
@@ -2850,6 +2939,7 @@ export async function fetchHistoryForUid(
 ): Promise<ItemReviewHistory[]> {
   if (!uid) return [];
   const cleanUid = uid.toUpperCase().trim();
+  const sid = (spreadsheetId || getStoredSpreadsheetId() || SPREADSHEET_ID).trim();
 
   if (token === 'mock_demo_token') {
     const all = getMockData<ItemReviewHistory[]>('mock_db_item_review_history', []);
@@ -2862,13 +2952,33 @@ export async function fetchHistoryForUid(
     if (cached && now - cached.timestamp < UID_HISTORY_TTL_MS) {
       return cached.data;
     }
+    // If full ItemReviewHistory table was freshly synced for this sheet, absence in map means 0 rows for this UID
+    if (
+      allHistoriesSeededMeta &&
+      allHistoriesSeededMeta.spreadsheetId === sid &&
+      now - allHistoriesSeededMeta.timestamp < UID_HISTORY_TTL_MS
+    ) {
+      return [];
+    }
+  }
+
+  // Prefer direct Browser -> Google Sheets read (0 ms Vercel CPU)
+  const effectiveToken = await resolveClientGoogleToken(token);
+  if (effectiveToken && sid) {
+    try {
+      const directAll = await fetchItemReviewHistories(effectiveToken, sid);
+      seedClientHistoryCachesFromRows(sid, directAll);
+      return uidReviewHistoriesMemoryCache.get(cleanUid)?.data || [];
+    } catch (directErr) {
+      console.warn(`[fetchHistoryForUid] Direct Sheets read failed for ${cleanUid}, falling back to /api/history:`, directErr);
+    }
   }
 
   const sessionToken = getStoredSessionToken();
   const authToken = sessionToken || token;
 
   try {
-    const url = `/api/history?uid=${encodeURIComponent(cleanUid)}&spreadsheetId=${encodeURIComponent(spreadsheetId)}&_v=${lastHistoryCacheVersionTs}${forceRefresh ? '&forceRefresh=true' : ''}`;
+    const url = `/api/history?uid=${encodeURIComponent(cleanUid)}&spreadsheetId=${encodeURIComponent(sid)}&_v=${lastHistoryCacheVersionTs}${forceRefresh ? '&forceRefresh=true' : ''}`;
     const res = await fetch(url, {
       ...(forceRefresh ? { cache: 'no-store' as RequestCache } : {}),
       headers: {
@@ -2888,16 +2998,22 @@ export async function fetchHistoryForUid(
       }
     }
   } catch (err) {
-    console.warn(`[fetchHistoryForUid] /api/history?uid=${cleanUid} failed:`, err);
+    console.warn(`[fetchHistoryForUid] /api/history?uid=${cleanUid} fallback failed:`, err);
   }
 
   return [];
 }
 
 /**
- * In-memory client cache for full closed usage items
+ * In-memory client caches for Laporan (UsageReportItem) — seeded directly from batchGet sync
+ * so UID lookups, BBM plate lookups, and BBM/Non-BBM lists cost 0 ms Vercel CPU & 0 extra API calls.
  */
 const closedUsageItemsMemoryCache = new Map<string, UsageReportItem[]>();
+const ALL_USAGE_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes TTL
+const allUsageItemsMemoryCache = new Map<
+  string,
+  { data: UsageReportItem[]; byUid: Map<string, UsageReportItem[]>; timestamp: number }
+>();
 
 export function getCachedClosedUsageItems(uid: string): UsageReportItem[] | undefined {
   if (!uid) return undefined;
@@ -2914,76 +3030,13 @@ export function getAllCachedClosedUsageItems(): UsageReportItem[] {
   return result;
 }
 
-export async function fetchBbmUsageItemsByPlate(
-  platNomor: string,
-  isGenset?: boolean,
-  spreadsheetId: string = SPREADSHEET_ID
-): Promise<UsageReportItem[]> {
-  const cleanPlat = String(platNomor || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
-  if (!cleanPlat) return [];
-
-  const sessionToken = getStoredSessionToken();
-  if (!sessionToken || sessionToken === 'mock_demo_token') {
-    return [];
-  }
-
-  try {
-    const isGensetQuery = typeof isGenset === 'boolean' ? `&isGenset=${isGenset ? 'true' : 'false'}` : '';
-    const res = await fetch(
-      `/api/laporan?plat=${encodeURIComponent(cleanPlat)}${isGensetQuery}&spreadsheetId=${encodeURIComponent(spreadsheetId)}&_v=${lastUsageCacheVersionTs}`,
-      {
-        headers: { Authorization: `Bearer ${sessionToken}` }
-      }
-    );
-    if (res.ok) {
-      const json = await res.json();
-      if (json.success && Array.isArray(json.data)) {
-        return json.data as UsageReportItem[];
-      }
-    }
-  } catch (err) {
-    console.warn(`[fetchBbmUsageItemsByPlate] /api/laporan?plat=${cleanPlat} failed:`, err);
-  }
-
-  return [];
-}
-
-export async function fetchAllNonGensetBbmUsageItems(
-  spreadsheetId: string = SPREADSHEET_ID,
-  forceRefresh: boolean = false
-): Promise<UsageReportItem[]> {
-  const sessionToken = getStoredSessionToken();
-  if (!sessionToken || sessionToken === 'mock_demo_token') {
-    return [];
-  }
-
-  try {
-    const refreshParam = forceRefresh ? '&forceRefresh=true' : '';
-    const res = await fetch(
-      `/api/laporan?allBbm=true&excludeGenset=true&spreadsheetId=${encodeURIComponent(spreadsheetId)}&_v=${lastUsageCacheVersionTs}${refreshParam}`,
-      {
-        headers: {
-          Authorization: `Bearer ${sessionToken}`,
-          ...(forceRefresh ? { 'Cache-Control': 'no-cache' } : {})
-        }
-      }
-    );
-    if (res.ok) {
-      const json = await res.json();
-      if (json.success && Array.isArray(json.data)) {
-        return json.data as UsageReportItem[];
-      }
-    }
-  } catch (err) {
-    console.warn('[fetchAllNonGensetBbmUsageItems] /api/laporan?allBbm=true failed:', err);
-  }
-
-  return [];
-}
-
-const ALL_BBM_CACHE_TTL_MS = 45 * 1000;
+const ALL_BBM_CACHE_TTL_MS = 5 * 60 * 1000;
 const allBbmUsageMemoryCache = new Map<string, { data: UsageReportItem[]; timestamp: number }>();
 const allBbmUsageInFlight = new Map<string, Promise<UsageReportItem[]>>();
+
+const allNonBbmUsageMemoryCache = new Map<string, { data: UsageReportItem[]; timestamp: number }>();
+const allNonBbmUsageInFlight = new Map<string, Promise<UsageReportItem[]>>();
+const ALL_NON_BBM_CACHE_TTL_MS = 5 * 60 * 1000;
 
 export function seedAllBbmUsageCacheFromItems(
   spreadsheetId: string = SPREADSHEET_ID,
@@ -3003,6 +3056,81 @@ export function seedAllBbmUsageCacheFromItems(
   });
 }
 
+export function seedAllNonBbmUsageCacheFromItems(
+  spreadsheetId: string = SPREADSHEET_ID,
+  rawUsageItems: UsageReportItem[]
+): void {
+  if (!Array.isArray(rawUsageItems)) return;
+  const key = (spreadsheetId || SPREADSHEET_ID).trim();
+  const dedupedNonBbm = new Map<string, UsageReportItem>();
+  for (const item of rawUsageItems) {
+    if (item?.isBBM !== true && item.id && item.id.trim()) {
+      dedupedNonBbm.set(item.id.trim().toUpperCase(), item);
+    }
+  }
+  allNonBbmUsageMemoryCache.set(key, {
+    data: Array.from(dedupedNonBbm.values()),
+    timestamp: Date.now()
+  });
+}
+
+export function seedAllUsageSnapshotCacheFromItems(
+  spreadsheetId: string = SPREADSHEET_ID,
+  rawUsageItems: UsageReportItem[]
+): void {
+  if (!Array.isArray(rawUsageItems)) return;
+  const key = (spreadsheetId || SPREADSHEET_ID).trim();
+  const byUid = new Map<string, UsageReportItem[]>();
+  const validItems: UsageReportItem[] = [];
+  for (const item of rawUsageItems) {
+    if (!item || !item.id || !item.id.trim() || !item.requestId || !item.requestId.trim()) continue;
+    validItems.push(item);
+    const uidUpper = item.requestId.trim().toUpperCase();
+    const bucket = byUid.get(uidUpper);
+    if (bucket) bucket.push(item);
+    else byUid.set(uidUpper, [item]);
+  }
+  allUsageItemsMemoryCache.set(key, {
+    data: validItems,
+    byUid,
+    timestamp: Date.now()
+  });
+  seedAllBbmUsageCacheFromItems(key, validItems);
+  seedAllNonBbmUsageCacheFromItems(key, validItems);
+}
+
+async function fetchUsageItemsDirectAndSeed(
+  spreadsheetId: string,
+  token?: string
+): Promise<UsageReportItem[] | null> {
+  const sid = (spreadsheetId || getStoredSpreadsheetId() || SPREADSHEET_ID).trim();
+  const effectiveToken = await resolveClientGoogleToken(token);
+  if (!effectiveToken || !sid) return null;
+
+  return runDedupedInFlightRead(`DirectLaporan:${sid}`, async () => {
+    const url = `https://sheets.googleapis.com/v4/spreadsheets/${sid}/values/Laporan`;
+    const res = await fetch(url, {
+      cache: 'no-store',
+      headers: { Authorization: `Bearer ${effectiveToken}` }
+    });
+    if (res.status === 401) {
+      throw new Error('[HTTP 401] Request had invalid authentication credentials.');
+    }
+    if (!res.ok) {
+      throw new Error(`Direct Sheets Laporan read failed [HTTP ${res.status}]`);
+    }
+    const data = await res.json();
+    const rows: any[][] = data.values || [];
+    seedLaporanHeadersFromSyncRow(sid, rows[0]);
+    seedSheetRowIndexFromTable(sid, 'Laporan', rows, 'ItemUID', ['id', 'item_uid']);
+    const items = parseSheetRows<UsageReportItem>(LAPORAN_HEADERS, rows, mapToUsageItem).filter(
+      item => Boolean(item.id && item.id.trim() !== '' && item.requestId && item.requestId.trim() !== '')
+    );
+    seedAllUsageSnapshotCacheFromItems(sid, items);
+    return items;
+  });
+}
+
 export function getCachedAllBbmUsageItems(
   spreadsheetId: string = SPREADSHEET_ID
 ): UsageReportItem[] | null {
@@ -3015,16 +3143,135 @@ export function getCachedAllBbmUsageItems(
   return entry.data;
 }
 
+export async function fetchBbmUsageItemsByPlate(
+  platNomor: string,
+  isGenset?: boolean,
+  spreadsheetId: string = SPREADSHEET_ID
+): Promise<UsageReportItem[]> {
+  const cleanPlat = String(platNomor || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+  if (!cleanPlat) return [];
+
+  const sessionToken = getStoredSessionToken();
+  if (sessionToken === 'mock_demo_token') {
+    return [];
+  }
+
+  const cacheKey = (spreadsheetId || getStoredSpreadsheetId() || SPREADSHEET_ID).trim();
+  const filterByPlate = (items: UsageReportItem[]) =>
+    items.filter(item => {
+      if (!item.isBBM) return false;
+      const itemPlat = String(item.platNomorKendaraan || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+      if (itemPlat !== cleanPlat) return false;
+      if (typeof isGenset === 'boolean') {
+        return Boolean(item.isGenset) === isGenset;
+      }
+      return true;
+    });
+
+  // 1. Instant browser memory cache hit (0 ms Vercel CPU, 0 Google API requests)
+  const cachedBbm = getCachedAllBbmUsageItems(cacheKey);
+  if (cachedBbm) {
+    return filterByPlate(cachedBbm);
+  }
+
+  // 2. Direct Browser -> Google Sheets read (0 ms Vercel CPU)
+  try {
+    const directAll = await fetchUsageItemsDirectAndSeed(cacheKey);
+    if (directAll) {
+      return filterByPlate(directAll);
+    }
+  } catch (err) {
+    console.warn(`[fetchBbmUsageItemsByPlate] Direct Sheets read failed for ${cleanPlat}, falling back to /api/laporan:`, err);
+  }
+
+  // 3. Fallback to backend /api/laporan only if direct token is unavailable
+  if (!sessionToken) return [];
+  try {
+    const isGensetQuery = typeof isGenset === 'boolean' ? `&isGenset=${isGenset ? 'true' : 'false'}` : '';
+    const res = await fetch(
+      `/api/laporan?plat=${encodeURIComponent(cleanPlat)}${isGensetQuery}&spreadsheetId=${encodeURIComponent(cacheKey)}&_v=${lastUsageCacheVersionTs}`,
+      {
+        headers: { Authorization: `Bearer ${sessionToken}` }
+      }
+    );
+    if (res.ok) {
+      const json = await res.json();
+      if (json.success && Array.isArray(json.data)) {
+        return json.data as UsageReportItem[];
+      }
+    }
+  } catch (err) {
+    console.warn(`[fetchBbmUsageItemsByPlate] /api/laporan?plat=${cleanPlat} fallback failed:`, err);
+  }
+
+  return [];
+}
+
+export async function fetchAllNonGensetBbmUsageItems(
+  spreadsheetId: string = SPREADSHEET_ID,
+  forceRefresh: boolean = false
+): Promise<UsageReportItem[]> {
+  const sessionToken = getStoredSessionToken();
+  if (sessionToken === 'mock_demo_token') {
+    return [];
+  }
+
+  const cacheKey = (spreadsheetId || getStoredSpreadsheetId() || SPREADSHEET_ID).trim();
+
+  // 1. Instant browser memory cache hit (0 ms Vercel CPU, 0 Google API requests)
+  if (!forceRefresh) {
+    const cachedBbm = getCachedAllBbmUsageItems(cacheKey);
+    if (cachedBbm) {
+      return cachedBbm.filter(item => item.isBBM === true && item.isGenset !== true);
+    }
+  }
+
+  // 2. Direct Browser -> Google Sheets read (0 ms Vercel CPU)
+  try {
+    const directAll = await fetchUsageItemsDirectAndSeed(cacheKey);
+    if (directAll) {
+      return directAll.filter(item => item.isBBM === true && item.isGenset !== true);
+    }
+  } catch (err) {
+    console.warn('[fetchAllNonGensetBbmUsageItems] Direct Sheets read failed, falling back to /api/laporan:', err);
+  }
+
+  // 3. Fallback to backend /api/laporan only if direct token is unavailable
+  if (!sessionToken) return [];
+  try {
+    const refreshParam = forceRefresh ? '&forceRefresh=true' : '';
+    const res = await fetch(
+      `/api/laporan?allBbm=true&excludeGenset=true&spreadsheetId=${encodeURIComponent(cacheKey)}&_v=${lastUsageCacheVersionTs}${refreshParam}`,
+      {
+        headers: {
+          Authorization: `Bearer ${sessionToken}`,
+          ...(forceRefresh ? { 'Cache-Control': 'no-cache' } : {})
+        }
+      }
+    );
+    if (res.ok) {
+      const json = await res.json();
+      if (json.success && Array.isArray(json.data)) {
+        return json.data as UsageReportItem[];
+      }
+    }
+  } catch (err) {
+    console.warn('[fetchAllNonGensetBbmUsageItems] /api/laporan?allBbm=true fallback failed:', err);
+  }
+
+  return [];
+}
+
 export async function fetchAllBbmUsageItems(
   spreadsheetId: string = SPREADSHEET_ID,
   forceRefresh: boolean = false
 ): Promise<UsageReportItem[]> {
   const sessionToken = getStoredSessionToken();
-  if (!sessionToken || sessionToken === 'mock_demo_token') {
+  if (sessionToken === 'mock_demo_token') {
     return [];
   }
 
-  const cacheKey = (spreadsheetId || SPREADSHEET_ID).trim();
+  const cacheKey = (spreadsheetId || getStoredSpreadsheetId() || SPREADSHEET_ID).trim();
   if (!forceRefresh) {
     const cached = getCachedAllBbmUsageItems(cacheKey);
     if (cached) {
@@ -3041,6 +3288,23 @@ export async function fetchAllBbmUsageItems(
   }
 
   const requestPromise = (async (): Promise<UsageReportItem[]> => {
+    // 1. Prefer direct Browser -> Google Sheets read (0 ms Vercel Fluid Active CPU)
+    try {
+      const directAll = await fetchUsageItemsDirectAndSeed(cacheKey);
+      if (directAll) {
+        return allBbmUsageMemoryCache.get(cacheKey)?.data || directAll.filter(i => i.isBBM === true);
+      }
+    } catch (directErr) {
+      console.warn('[fetchAllBbmUsageItems] Direct Sheets read failed, falling back to /api/laporan:', directErr);
+      if (forceRefresh && !sessionToken) {
+        throw directErr;
+      }
+    }
+
+    // 2. Fallback to backend /api/laporan only if direct token is unavailable or failed
+    if (!sessionToken) {
+      return allBbmUsageMemoryCache.get(cacheKey)?.data || [];
+    }
     try {
       const refreshParam = forceRefresh ? `&forceRefresh=true&_t=${Date.now()}` : `&_v=${lastUsageCacheVersionTs}`;
       const res = await fetch(
@@ -3072,7 +3336,7 @@ export async function fetchAllBbmUsageItems(
         throw new Error(`Gagal menyinkronkan tabel Laporan (${errDetail}).`);
       }
     } catch (err) {
-      console.warn('[fetchAllBbmUsageItems] /api/laporan?allBbm=true failed:', err);
+      console.warn('[fetchAllBbmUsageItems] /api/laporan?allBbm=true fallback failed:', err);
       if (forceRefresh) {
         throw err;
       }
@@ -3095,8 +3359,10 @@ export function invalidateClosedUsageItemsCache(uid?: string): void {
   lastUsageCacheVersionTs = Date.now();
   if (uid) {
     closedUsageItemsMemoryCache.delete(uid.toUpperCase().trim());
+    allUsageItemsMemoryCache.clear();
   } else {
     closedUsageItemsMemoryCache.clear();
+    allUsageItemsMemoryCache.clear();
     allBbmUsageMemoryCache.clear();
     allNonBbmUsageMemoryCache.clear();
   }
@@ -3109,17 +3375,19 @@ export function updateCachedBbmUsageItemInPlace(
   const cleanId = (itemId || '').trim().toUpperCase();
   if (!cleanId) return;
 
+  const patchItem = (item: UsageReportItem): UsageReportItem => ({
+    ...item,
+    ...(updates.bbmVerified !== undefined ? { bbmVerified: updates.bbmVerified } : {}),
+    ...(updates.noTransaksiBBM !== undefined && updates.noTransaksiBBM !== ''
+      ? { noTransaksiBBM: updates.noTransaksiBBM }
+      : {})
+  });
+
   for (const [, entry] of allBbmUsageMemoryCache.entries()) {
     if (!Array.isArray(entry.data)) continue;
     for (let i = 0; i < entry.data.length; i++) {
       if ((entry.data[i].id || '').trim().toUpperCase() === cleanId) {
-        entry.data[i] = {
-          ...entry.data[i],
-          ...(updates.bbmVerified !== undefined ? { bbmVerified: updates.bbmVerified } : {}),
-          ...(updates.noTransaksiBBM !== undefined && updates.noTransaksiBBM !== ''
-            ? { noTransaksiBBM: updates.noTransaksiBBM }
-            : {})
-        };
+        entry.data[i] = patchItem(entry.data[i]);
       }
     }
   }
@@ -3128,32 +3396,37 @@ export function updateCachedBbmUsageItemInPlace(
     if (!Array.isArray(items)) continue;
     for (let i = 0; i < items.length; i++) {
       if ((items[i].id || '').trim().toUpperCase() === cleanId) {
-        items[i] = {
-          ...items[i],
-          ...(updates.bbmVerified !== undefined ? { bbmVerified: updates.bbmVerified } : {}),
-          ...(updates.noTransaksiBBM !== undefined && updates.noTransaksiBBM !== ''
-            ? { noTransaksiBBM: updates.noTransaksiBBM }
-            : {})
-        };
+        items[i] = patchItem(items[i]);
+      }
+    }
+  }
+
+  for (const [, snapshot] of allUsageItemsMemoryCache.entries()) {
+    for (let i = 0; i < snapshot.data.length; i++) {
+      if ((snapshot.data[i].id || '').trim().toUpperCase() === cleanId) {
+        snapshot.data[i] = patchItem(snapshot.data[i]);
+      }
+    }
+    for (const [, uidList] of snapshot.byUid.entries()) {
+      for (let i = 0; i < uidList.length; i++) {
+        if ((uidList[i].id || '').trim().toUpperCase() === cleanId) {
+          uidList[i] = patchItem(uidList[i]);
+        }
       }
     }
   }
 }
-
-const allNonBbmUsageMemoryCache = new Map<string, { data: UsageReportItem[]; timestamp: number }>();
-const allNonBbmUsageInFlight = new Map<string, Promise<UsageReportItem[]>>();
-const ALL_NON_BBM_CACHE_TTL_MS = 45 * 1000;
 
 export async function fetchAllNonBbmUsageItems(
   spreadsheetId: string = SPREADSHEET_ID,
   forceRefresh: boolean = false
 ): Promise<UsageReportItem[]> {
   const sessionToken = getStoredSessionToken();
-  if (!sessionToken || sessionToken === 'mock_demo_token') {
+  if (sessionToken === 'mock_demo_token') {
     return [];
   }
 
-  const cacheKey = (spreadsheetId || SPREADSHEET_ID).trim();
+  const cacheKey = (spreadsheetId || getStoredSpreadsheetId() || SPREADSHEET_ID).trim();
   if (!forceRefresh) {
     const entry = allNonBbmUsageMemoryCache.get(cacheKey);
     if (entry && Date.now() - entry.timestamp < ALL_NON_BBM_CACHE_TTL_MS) {
@@ -3170,6 +3443,20 @@ export async function fetchAllNonBbmUsageItems(
   }
 
   const requestPromise = (async (): Promise<UsageReportItem[]> => {
+    // 1. Prefer direct Browser -> Google Sheets read (0 ms Vercel Fluid Active CPU)
+    try {
+      const directAll = await fetchUsageItemsDirectAndSeed(cacheKey);
+      if (directAll) {
+        return allNonBbmUsageMemoryCache.get(cacheKey)?.data || directAll.filter(i => i.isBBM !== true);
+      }
+    } catch (directErr) {
+      console.warn('[fetchAllNonBbmUsageItems] Direct Sheets read failed, falling back to /api/laporan:', directErr);
+    }
+
+    // 2. Fallback to backend /api/laporan only if direct token is unavailable
+    if (!sessionToken) {
+      return allNonBbmUsageMemoryCache.get(cacheKey)?.data || [];
+    }
     try {
       const refreshParam = forceRefresh ? `&forceRefresh=true&_t=${Date.now()}` : `&_v=${lastUsageCacheVersionTs}`;
       const res = await fetch(
@@ -3191,7 +3478,7 @@ export async function fetchAllNonBbmUsageItems(
         }
       }
     } catch (err) {
-      console.warn('[fetchAllNonBbmUsageItems] /api/laporan?allNonBbm=true failed:', err);
+      console.warn('[fetchAllNonBbmUsageItems] /api/laporan?allNonBbm=true fallback failed:', err);
     }
 
     return allNonBbmUsageMemoryCache.get(cacheKey)?.data || [];
@@ -3249,6 +3536,19 @@ export function patchClientUsageCachesOnUpsert(
       closedUsageItemsMemoryCache.set(cleanReqId, next);
     }
 
+    for (const [k, snapshot] of allUsageItemsMemoryCache.entries()) {
+      const idx = snapshot.data.findIndex(i => String(i.id || '').trim().toUpperCase() === cleanId);
+      const mergedItem = idx !== -1 ? mergeCachedUsageItem(snapshot.data[idx], item, preserveAiWhenEmpty) : item;
+      const nextData = idx !== -1 ? snapshot.data.map((x, j) => (j === idx ? mergedItem : x)) : [...snapshot.data, mergedItem];
+      if (cleanReqId) {
+        const uidList = snapshot.byUid.get(cleanReqId) || [];
+        const uidIdx = uidList.findIndex(i => String(i.id || '').trim().toUpperCase() === cleanId);
+        const nextUidList = uidIdx !== -1 ? uidList.map((x, j) => (j === uidIdx ? mergedItem : x)) : [...uidList, mergedItem];
+        snapshot.byUid.set(cleanReqId, nextUidList);
+      }
+      allUsageItemsMemoryCache.set(k, { data: nextData, byUid: snapshot.byUid, timestamp: now });
+    }
+
     for (const [k, entry] of allBbmUsageMemoryCache.entries()) {
       if (!Array.isArray(entry.data)) continue;
       const idx = entry.data.findIndex(i => String(i.id || '').trim().toUpperCase() === cleanId);
@@ -3297,6 +3597,19 @@ export function patchClientUsageCachesOnDelete(itemId: string): void {
     }
   }
 
+  for (const [k, snapshot] of allUsageItemsMemoryCache.entries()) {
+    const nextData = snapshot.data.filter(i => String(i.id || '').trim().toUpperCase() !== cleanId);
+    if (nextData.length !== snapshot.data.length) {
+      for (const [uidKey, uidList] of snapshot.byUid.entries()) {
+        const nextUidList = uidList.filter(i => String(i.id || '').trim().toUpperCase() !== cleanId);
+        if (nextUidList.length !== uidList.length) {
+          snapshot.byUid.set(uidKey, nextUidList);
+        }
+      }
+      allUsageItemsMemoryCache.set(k, { data: nextData, byUid: snapshot.byUid, timestamp: now });
+    }
+  }
+
   for (const [k, entry] of allBbmUsageMemoryCache.entries()) {
     if (!Array.isArray(entry.data)) continue;
     const next = entry.data.filter(i => String(i.id || '').trim().toUpperCase() !== cleanId);
@@ -3328,18 +3641,20 @@ export function updateCachedNonBbmUsageItemInPlace(
   const resolvedVerified =
     updates.bbmVerified !== undefined ? updates.bbmVerified : updates.nonBbmVerified;
 
+  const patchItem = (item: UsageReportItem): UsageReportItem => ({
+    ...item,
+    ...(resolvedVerified !== undefined
+      ? { bbmVerified: resolvedVerified, nonBbmVerified: resolvedVerified }
+      : {}),
+    ...(updates.nonBbmDetail !== undefined ? { nonBbmDetail: updates.nonBbmDetail } : {}),
+    ...(updates.noTransaksiBBM !== undefined ? { noTransaksiBBM: updates.noTransaksiBBM } : {}),
+  });
+
   for (const [, entry] of allNonBbmUsageMemoryCache.entries()) {
     if (!Array.isArray(entry.data)) continue;
     for (let i = 0; i < entry.data.length; i++) {
       if ((entry.data[i].id || '').trim().toUpperCase() === cleanId) {
-        entry.data[i] = {
-          ...entry.data[i],
-          ...(resolvedVerified !== undefined
-            ? { bbmVerified: resolvedVerified, nonBbmVerified: resolvedVerified }
-            : {}),
-          ...(updates.nonBbmDetail !== undefined ? { nonBbmDetail: updates.nonBbmDetail } : {}),
-          ...(updates.noTransaksiBBM !== undefined ? { noTransaksiBBM: updates.noTransaksiBBM } : {}),
-        };
+        entry.data[i] = patchItem(entry.data[i]);
       }
     }
   }
@@ -3348,14 +3663,22 @@ export function updateCachedNonBbmUsageItemInPlace(
     if (!Array.isArray(items)) continue;
     for (let i = 0; i < items.length; i++) {
       if ((items[i].id || '').trim().toUpperCase() === cleanId) {
-        items[i] = {
-          ...items[i],
-          ...(resolvedVerified !== undefined
-            ? { bbmVerified: resolvedVerified, nonBbmVerified: resolvedVerified }
-            : {}),
-          ...(updates.nonBbmDetail !== undefined ? { nonBbmDetail: updates.nonBbmDetail } : {}),
-          ...(updates.noTransaksiBBM !== undefined ? { noTransaksiBBM: updates.noTransaksiBBM } : {}),
-        };
+        items[i] = patchItem(items[i]);
+      }
+    }
+  }
+
+  for (const [, snapshot] of allUsageItemsMemoryCache.entries()) {
+    for (let i = 0; i < snapshot.data.length; i++) {
+      if ((snapshot.data[i].id || '').trim().toUpperCase() === cleanId) {
+        snapshot.data[i] = patchItem(snapshot.data[i]);
+      }
+    }
+    for (const [, uidList] of snapshot.byUid.entries()) {
+      for (let i = 0; i < uidList.length; i++) {
+        if ((uidList[i].id || '').trim().toUpperCase() === cleanId) {
+          uidList[i] = patchItem(uidList[i]);
+        }
       }
     }
   }
@@ -3363,8 +3686,8 @@ export function updateCachedNonBbmUsageItemInPlace(
 
 /**
  * High-performance on-demand loader for a specific UID's usage report items (Laporan).
- * Checks in-memory cache first (0ms), then queries the fast server endpoint /api/laporan?uid=...,
- * and falls back to Google Sheets direct query if needed.
+ * Checks browser memory caches first (0ms, 0 Vercel CPU, 0 Google API requests),
+ * then queries Google Sheets directly (0 ms Vercel CPU), with /api/laporan fallback only if needed.
  */
 export async function fetchUsageItemsForUid(
   token: string,
@@ -3374,13 +3697,18 @@ export async function fetchUsageItemsForUid(
 ): Promise<UsageReportItem[]> {
   if (!uid) return [];
   const cleanUid = uid.trim().toUpperCase();
+  const sid = (spreadsheetId || getStoredSpreadsheetId() || SPREADSHEET_ID).trim();
   const forceFresh = Boolean(options?.forceFresh);
 
-  // 1. Check in-memory cache first (instant if already cached), unless forceFresh is requested
+  // 1. Check in-memory caches first (instant if already cached), unless forceFresh is requested
   if (!forceFresh) {
-    const cached = closedUsageItemsMemoryCache.get(cleanUid);
-    if (cached && cached.length > 0) {
-      return cached;
+    const cachedClosed = closedUsageItemsMemoryCache.get(cleanUid);
+    if (cachedClosed && cachedClosed.length > 0) {
+      return cachedClosed;
+    }
+    const snapshot = allUsageItemsMemoryCache.get(sid);
+    if (snapshot && Date.now() - snapshot.timestamp < ALL_USAGE_CACHE_TTL_MS) {
+      return snapshot.byUid.get(cleanUid) || [];
     }
   }
 
@@ -3391,17 +3719,32 @@ export async function fetchUsageItemsForUid(
     return filtered;
   }
 
+  // 2. Prefer direct Browser -> Google Sheets read (0 ms Vercel Fluid Active CPU)
+  try {
+    const directAll = await fetchUsageItemsDirectAndSeed(sid, token);
+    if (directAll) {
+      const items = allUsageItemsMemoryCache.get(sid)?.byUid.get(cleanUid) || [];
+      if (items.length > 0) {
+        closedUsageItemsMemoryCache.set(cleanUid, items);
+      }
+      return items;
+    }
+  } catch (sheetErr) {
+    console.warn(`[fetchUsageItemsForUid] Direct Sheets read failed for ${cleanUid}, falling back to /api/laporan:`, sheetErr);
+  }
+
+  // 3. Fallback: Backend /api/laporan endpoint only if direct token is unavailable
   const sessionToken = getStoredSessionToken();
   const authToken = sessionToken || token;
+  if (!authToken) return [];
 
-  // 2. Fetch from backend /api/laporan endpoint
   try {
     const refreshParam = forceFresh ? '&forceRefresh=true' : '';
     const headers: Record<string, string> = { Authorization: `Bearer ${authToken}` };
     if (forceFresh) {
       headers['Cache-Control'] = 'no-cache';
     }
-    const res = await fetch(`/api/laporan?uid=${encodeURIComponent(cleanUid)}&spreadsheetId=${encodeURIComponent(spreadsheetId)}&_v=${lastUsageCacheVersionTs}${refreshParam}`, {
+    const res = await fetch(`/api/laporan?uid=${encodeURIComponent(cleanUid)}&spreadsheetId=${encodeURIComponent(sid)}&_v=${lastUsageCacheVersionTs}${refreshParam}`, {
       ...(forceFresh ? { cache: 'no-store' as RequestCache } : {}),
       headers
     });
@@ -3414,28 +3757,7 @@ export async function fetchUsageItemsForUid(
       }
     }
   } catch (err) {
-    console.warn(`[fetchUsageItemsForUid] /api/laporan?uid=${cleanUid} failed:`, err);
-  }
-
-  // 3. Fallback: Query Google Sheets directly
-  try {
-    const url = `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/Laporan`;
-    const res = await fetch(url, {
-      headers: { Authorization: `Bearer ${token}` }
-    });
-    if (res.ok) {
-      const data = await res.json();
-      const rows: any[][] = data.values || [];
-      const items = parseSheetRows<UsageReportItem>(LAPORAN_HEADERS, rows, mapToUsageItem).filter(
-        i => (i.requestId || '').toUpperCase() === cleanUid
-      );
-      if (items.length > 0) {
-        closedUsageItemsMemoryCache.set(cleanUid, items);
-      }
-      return items;
-    }
-  } catch (sheetErr) {
-    console.warn(`[fetchUsageItemsForUid] Direct Sheets fallback failed:`, sheetErr);
+    console.warn(`[fetchUsageItemsForUid] /api/laporan?uid=${cleanUid} fallback failed:`, err);
   }
 
   return [];
@@ -3635,9 +3957,10 @@ export async function fetchAllDatabaseTables(
   }
 
   // Direct browser -> Google Sheets values:batchGet (0 ms Vercel Fluid Active CPU!)
+  // Includes ItemReviewHistory inside the SAME batchGet (+0 Google API requests, 0 ms Vercel CPU).
   // Permanent master tables (SiteID, Users, SheetTitles) are cached in localStorage and synced via
   // lightweight server version stamps from /api/config (refreshed automatically when Admin clicks Refresh Cache Master).
-  type BatchTableKey = 'pengajuan' | 'laporan' | 'users' | 'site' | 'activity' | 'resetDeviceLog';
+  type BatchTableKey = 'pengajuan' | 'laporan' | 'itemReviewHistory' | 'users' | 'site' | 'activity' | 'resetDeviceLog';
   const buildBatchEntries = (
     titles: string[] | null,
     skipFlags: { skipSite: boolean; skipUsers: boolean }
@@ -3650,7 +3973,8 @@ export async function fetchAllDatabaseTables(
 
     const specs: Array<{ key: BatchTableKey; candidates: string[]; defaultTitle?: string }> = [
       { key: 'pengajuan', candidates: ['pengajuan'], defaultTitle: 'Pengajuan' },
-      { key: 'laporan', candidates: ['laporan'], defaultTitle: 'Laporan' }
+      { key: 'laporan', candidates: ['laporan'], defaultTitle: 'Laporan' },
+      { key: 'itemReviewHistory', candidates: ['itemreviewhistory', 'approvalhistory'], defaultTitle: 'ItemReviewHistory' }
     ];
     if (!skipFlags.skipUsers) {
       specs.push({ key: 'users', candidates: ['users'], defaultTitle: 'Users' });
@@ -3685,12 +4009,8 @@ export async function fetchAllDatabaseTables(
     if (resolvedOpts.invalidateServerCache) {
       clearSheetRowIndexCache(spreadsheetId);
       notifyServerUsageCacheInvalidated();
+      invalidateClientActiveHistoriesCache();
     }
-    const activeHistoriesPromise = fetchActiveItemReviewHistories(
-      token,
-      spreadsheetId,
-      resolvedOpts.forceHistoryRefresh
-    ).catch(() => []);
 
     const serverMasterVersions = getKnownServerMasterVersions(spreadsheetId);
     const cachedVersionedSites = resolvedOpts.includeSite ? getCachedVersionedSites(spreadsheetId) : null;
@@ -3738,8 +4058,6 @@ export async function fetchAllDatabaseTables(
       }
     }
 
-    const activeHistories = await activeHistoriesPromise;
-
     if (res && res.status === 401) {
       throw new Error('[HTTP 401] Request had invalid authentication credentials.');
     }
@@ -3755,6 +4073,7 @@ export async function fetchAllDatabaseTables(
       const rowsByKey: Record<BatchTableKey, any[][]> = {
         pengajuan: [],
         laporan: [],
+        itemReviewHistory: [],
         users: [],
         site: [],
         activity: [],
@@ -3785,7 +4104,14 @@ export async function fetchAllDatabaseTables(
       const rawUsageItems = parseSheetRows<UsageReportItem>(LAPORAN_HEADERS, rowsByKey.laporan, mapToUsageItem).filter(
         item => Boolean(item.id && item.id.trim() !== '' && item.requestId && item.requestId.trim() !== '')
       );
-      seedAllBbmUsageCacheFromItems(spreadsheetId, rawUsageItems);
+      seedAllUsageSnapshotCacheFromItems(spreadsheetId, rawUsageItems);
+
+      const allParsedHistories = parseSheetRows<ItemReviewHistory>(
+        ITEM_REVIEW_HISTORY_HEADERS,
+        rowsByKey.itemReviewHistory,
+        mapToItemReviewHistory
+      );
+      const activeHistories = seedClientHistoryCachesFromRows(spreadsheetId, allParsedHistories, requests);
 
       let profiles: UserProfile[] = [];
       if (skipFlags.skipUsers && cachedVersionedUsers && cachedVersionedUsers.profiles.length > 0) {
@@ -3850,17 +4176,18 @@ export async function fetchAllDatabaseTables(
   }
 
   // Graceful Fallback: Individual calls in parallel (still honoring Smart Partial Sync options)
-  const [allReqs, allItems, allProfs, allSites, allActs, allResetLogs, allHistories] = await Promise.all([
+  const [allReqs, allItems, allProfs, allSites, allActs, allResetLogs, rawAllHistories] = await Promise.all([
     fetchBudgetRequests(token, spreadsheetId),
     fetchUsageItems(token, spreadsheetId),
     fetchProfiles(token, spreadsheetId),
     resolvedOpts.includeSite ? fetchSites(token, spreadsheetId) : Promise.resolve<SiteInfo[]>([]),
     resolvedOpts.includeActivity ? fetchUserActivities(token, spreadsheetId) : Promise.resolve<UserActivity[]>([]),
     resolvedOpts.includeResetDeviceLog ? fetchResetDeviceLogs(token, spreadsheetId) : Promise.resolve<ResetDeviceLog[]>([]),
-    fetchActiveItemReviewHistories(token, spreadsheetId, resolvedOpts.forceHistoryRefresh)
+    fetchItemReviewHistories(token, spreadsheetId).catch(() => [] as ItemReviewHistory[])
   ]);
 
-  seedAllBbmUsageCacheFromItems(spreadsheetId, allItems);
+  seedAllUsageSnapshotCacheFromItems(spreadsheetId, allItems);
+  const activeHistories = seedClientHistoryCachesFromRows(spreadsheetId, rawAllHistories, allReqs);
   const summarizedUsageItems = splitAndSummarizeUsageItems(allReqs, allItems);
 
   return {
@@ -3870,7 +4197,7 @@ export async function fetchAllDatabaseTables(
     sites: allSites,
     activities: allActs,
     resetDeviceLogs: allResetLogs,
-    itemReviewHistories: allHistories,
+    itemReviewHistories: activeHistories,
     fetchedTables
   };
   });

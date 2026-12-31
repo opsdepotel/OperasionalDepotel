@@ -9,46 +9,79 @@ import fs from 'fs';
 import path from 'path';
 import { createLightDriveClient } from '../lib/googleRestClient.js';
 import { googleAuthRouter } from './googleRoutes.js';
-import { pushRouter } from './pushRoutes.js';
-import {
-  historyRouter,
-  getFreshCancelledUidsFromRam,
-  getWarmCancelledUids,
-} from './historyRoutes.js';
-import {
-  usageRouter,
-  invalidateUsageCache,
-  updateUsageCacheItemInPlace,
-  seedLaporanRowAndHeaderCacheFromRows,
-  seedLaporanRowNumbersFromColA,
-  setLaporanRowNumberInCache,
-  clearLaporanRowNumberCache,
-  getCachedLaporanRowNumber,
-  resolveCachedLaporanHeaderIndices,
-  setCachedLaporanHeaderIndices,
-  isSafeLaporanAiHeaderIndices,
-  MIN_VALID_LAPORAN_AI_COL_IDX,
-  getUsageCacheMutationVersion,
-  getFreshUsageCacheItems,
-  getWarmUsageCacheForDuplicateCheck,
-} from './usageRoutes.js';
 import type { UsageReportItem } from '../types.js';
 import { activityRouter } from './activityRoutes.js';
 import { authRouter, invalidateUsersSheetCache } from './authRoutes.js';
-import { kategoriLaporanRouter } from './kategoriLaporanRoutes.js';
-import { archiveRouter } from './archiveRoutes.js';
-import { orphanCleanupRouter } from './orphanCleanupRoutes.js';
 import {
   syncRouter,
   invalidateServerSyncCache,
   getMasterCacheVersions
 } from './syncRoutes.js';
-import {
-  getFewShotKategoriPromptBlock,
-  syncKategoriLaporanForUsageItem
-} from './kategoriLaporanService.js';
 import { EXPENSE_CATEGORY_CODES } from '../lib/expenseCategoryRules.js';
 import { ItemStatus } from '../types.js';
+
+// Priority 2 (Vercel Fluid Active CPU & Cold Start RAM optimization):
+// Lazy-load heavy routers & services on first invocation so lightweight routes
+// (/api/config, /api/google/token, /api/auth/*, /api/activities) never parse or
+// retain ~12,000+ lines of archive, orphan-cleanup, kategori, push, history, or usage code in RAM.
+type UsageRoutesModule = typeof import('./usageRoutes.js');
+type HistoryRoutesModule = typeof import('./historyRoutes.js');
+type KategoriLaporanServiceModule = typeof import('./kategoriLaporanService.js');
+
+let cachedUsageRoutesMod: Promise<UsageRoutesModule> | null = null;
+function loadUsageRoutes(): Promise<UsageRoutesModule> {
+  if (!cachedUsageRoutesMod) {
+    cachedUsageRoutesMod = import('./usageRoutes.js').catch((err) => {
+      cachedUsageRoutesMod = null;
+      throw err;
+    });
+  }
+  return cachedUsageRoutesMod;
+}
+
+let cachedHistoryRoutesMod: Promise<HistoryRoutesModule> | null = null;
+function loadHistoryRoutes(): Promise<HistoryRoutesModule> {
+  if (!cachedHistoryRoutesMod) {
+    cachedHistoryRoutesMod = import('./historyRoutes.js').catch((err) => {
+      cachedHistoryRoutesMod = null;
+      throw err;
+    });
+  }
+  return cachedHistoryRoutesMod;
+}
+
+let cachedKategoriServiceMod: Promise<KategoriLaporanServiceModule> | null = null;
+function loadKategoriLaporanService(): Promise<KategoriLaporanServiceModule> {
+  if (!cachedKategoriServiceMod) {
+    cachedKategoriServiceMod = import('./kategoriLaporanService.js').catch((err) => {
+      cachedKategoriServiceMod = null;
+      throw err;
+    });
+  }
+  return cachedKategoriServiceMod;
+}
+
+function createLazyRouter(loader: () => Promise<express.Router>): express.RequestHandler {
+  let resolvedRouter: express.Router | null = null;
+  let pendingLoad: Promise<express.Router> | null = null;
+  return (req, res, next) => {
+    if (resolvedRouter) {
+      return resolvedRouter(req, res, next);
+    }
+    if (!pendingLoad) {
+      pendingLoad = loader()
+        .then((router) => {
+          resolvedRouter = router;
+          return router;
+        })
+        .catch((err) => {
+          pendingLoad = null;
+          throw err;
+        });
+    }
+    pendingLoad.then((router) => router(req, res, next)).catch(next);
+  };
+}
 import { requireFirebaseAuth } from './authMiddleware.js';
 import { getServiceAccountAuth, getServerAccessToken } from '../lib/serverGoogleAuth.js';
 import {
@@ -614,7 +647,8 @@ const handleGetConfig = async (req: express.Request, res: express.Response) => {
       masterCacheVersions: {
         site: meta.site,
         users: meta.users,
-        sheetTitles: meta.sheetTitles
+        sheetTitles: meta.sheetTitles,
+        archiveMeta: meta.archiveMeta
       }
     });
   } catch (error: any) {
@@ -674,34 +708,50 @@ expressApp.use('/auth', authRouter);
 expressApp.use('/api/google', googleAuthRouter);
 expressApp.use('/google', googleAuthRouter);
 
+// Heavy / infrequent routers are lazy-loaded on first hit to minimize cold-start CPU & RAM
+const lazyHistoryRouter = createLazyRouter(() => loadHistoryRoutes().then((m) => m.historyRouter));
+const lazyUsageRouter = createLazyRouter(() => loadUsageRoutes().then((m) => m.usageRouter));
+const lazyKategoriLaporanRouter = createLazyRouter(() =>
+  import('./kategoriLaporanRoutes.js').then((m) => m.kategoriLaporanRouter)
+);
+const lazyPushRouter = createLazyRouter(() =>
+  import('./pushRoutes.js').then((m) => m.pushRouter)
+);
+const lazyArchiveRouter = createLazyRouter(() =>
+  import('./archiveRoutes.js').then((m) => m.archiveRouter)
+);
+const lazyOrphanCleanupRouter = createLazyRouter(() =>
+  import('./orphanCleanupRoutes.js').then((m) => m.orphanCleanupRouter)
+);
+
 // On-Demand ItemReviewHistory API Endpoints
-expressApp.use('/api/history', historyRouter);
-expressApp.use('/history', historyRouter);
-expressApp.use('/api/google/history', historyRouter);
+expressApp.use('/api/history', lazyHistoryRouter);
+expressApp.use('/history', lazyHistoryRouter);
+expressApp.use('/api/google/history', lazyHistoryRouter);
 
 // On-Demand Usage Report Items API Endpoints (/api/laporan)
-expressApp.use('/api/laporan', usageRouter);
-expressApp.use('/laporan', usageRouter);
+expressApp.use('/api/laporan', lazyUsageRouter);
+expressApp.use('/laporan', lazyUsageRouter);
 
 // Dedicated KategoriLaporan Google Sheet Endpoints (/api/kategori-laporan)
-expressApp.use('/api/kategori-laporan', kategoriLaporanRouter);
-expressApp.use('/kategori-laporan', kategoriLaporanRouter);
+expressApp.use('/api/kategori-laporan', lazyKategoriLaporanRouter);
+expressApp.use('/kategori-laporan', lazyKategoriLaporanRouter);
 
 // Atomic Activity Submission API Endpoints (/api/activities)
 expressApp.use('/api/activities', activityRouter);
 expressApp.use('/activities', activityRouter);
 
 // Web Push Notifications Endpoints (VAPID)
-expressApp.use('/api/push', pushRouter);
-expressApp.use('/push', pushRouter);
+expressApp.use('/api/push', lazyPushRouter);
+expressApp.use('/push', lazyPushRouter);
 
 // Database Archiving & View-Only Archive Reader Endpoints (/api/archive)
-expressApp.use('/api/archive', archiveRouter);
-expressApp.use('/archive', archiveRouter);
+expressApp.use('/api/archive', lazyArchiveRouter);
+expressApp.use('/archive', lazyArchiveRouter);
 
 // Administrator Orphan Data Cleanup & Empty Row Compaction Endpoints (/api/admin/orphan-cleanup)
-expressApp.use('/api/admin/orphan-cleanup', orphanCleanupRouter);
-expressApp.use('/admin/orphan-cleanup', orphanCleanupRouter);
+expressApp.use('/api/admin/orphan-cleanup', lazyOrphanCleanupRouter);
+expressApp.use('/admin/orphan-cleanup', lazyOrphanCleanupRouter);
 
 // Shared Server-Side Database Sync Cache Endpoints (/api/sync/tables, /api/sync/invalidate)
 expressApp.use('/api/sync', syncRouter);
@@ -1522,8 +1572,9 @@ async function loadDuplicateCheckSnapshot(
   targetSpreadsheetId: string,
   googleAccessToken?: string
 ): Promise<{ laporanRows: any[][]; cancelledUids: Set<string> } | null> {
+  const [usageMod, historyMod] = await Promise.all([loadUsageRoutes(), loadHistoryRoutes()]);
   const now = Date.now();
-  const currentMutationVersion = getUsageCacheMutationVersion();
+  const currentMutationVersion = usageMod.getUsageCacheMutationVersion();
 
   if (
     duplicateCheckMemoryCache &&
@@ -1537,12 +1588,12 @@ async function loadDuplicateCheckSnapshot(
       };
     }
 
-    // Usage cache was updated in-place via /api/laporan/patch: rebuild from fresh RAM without re-reading Sheets
-    const freshUsage = getFreshUsageCacheItems(targetSpreadsheetId, DUPLICATE_CHECK_CACHE_TTL_MS);
+    // Usage cache was updated in-place: rebuild from fresh RAM without re-reading Sheets
+    const freshUsage = usageMod.getFreshUsageCacheItems(targetSpreadsheetId, DUPLICATE_CHECK_CACHE_TTL_MS);
     if (freshUsage) {
       const rebuiltRows = buildCompactLaporanRowsFromUsageItems(freshUsage.items);
       const ramCancelled =
-        getFreshCancelledUidsFromRam(targetSpreadsheetId, 3 * 60 * 1000) ||
+        historyMod.getFreshCancelledUidsFromRam(targetSpreadsheetId, 3 * 60 * 1000) ||
         duplicateCheckMemoryCache.cancelledUids;
       duplicateCheckMemoryCache = {
         spreadsheetId: targetSpreadsheetId,
@@ -1567,7 +1618,7 @@ async function loadDuplicateCheckSnapshot(
 
   const fetchPromise = (async () => {
     try {
-      const freshUsage = await getWarmUsageCacheForDuplicateCheck(
+      const freshUsage = await usageMod.getWarmUsageCacheForDuplicateCheck(
         targetSpreadsheetId,
         DUPLICATE_CHECK_CACHE_TTL_MS
       );
@@ -1577,9 +1628,9 @@ async function loadDuplicateCheckSnapshot(
       let cancelledUids: Set<string> | null = null;
 
       if (freshUsage) {
-        // Reuse fresh Laporan data from RAM/Firestore and check warm history cancelledUids before hitting Sheets
+        // Reuse fresh Laporan data from RAM and check warm history cancelledUids before hitting Sheets
         laporanRows = buildCompactLaporanRowsFromUsageItems(freshUsage.items);
-        cancelledUids = await getWarmCancelledUids(targetSpreadsheetId, 3 * 60 * 1000);
+        cancelledUids = await historyMod.getWarmCancelledUids(targetSpreadsheetId, 3 * 60 * 1000);
         if (!cancelledUids) {
           const activeToken = await resolveActiveSheetsToken(googleAccessToken);
           if (!activeToken) return null;
@@ -1645,7 +1696,7 @@ async function loadDuplicateCheckSnapshot(
         headerIndicesReliable: rowIndicesReliable,
       };
       if (rowIndicesReliable) {
-        seedLaporanRowAndHeaderCacheFromRows(targetSpreadsheetId, laporanRows);
+        usageMod.seedLaporanRowAndHeaderCacheFromRows(targetSpreadsheetId, laporanRows);
       }
 
       return { laporanRows, cancelledUids };
@@ -1974,6 +2025,7 @@ async function updateLaporanBbmVerifiedOnServer(params: {
   if (!activeToken) return false;
 
   try {
+    const usageMod = await loadUsageRoutes();
     const targetIdUpper = cleanItemId.toUpperCase();
     let rowNumber = -1;
     let rawHeaders: string[] = [];
@@ -1981,15 +2033,15 @@ async function updateLaporanBbmVerifiedOnServer(params: {
     let noTransColIdx = -1;
 
     // 1. Check shared header indices cache first (RAM -> /tmp -> Firestore across cold starts)
-    const sharedHdr = await resolveCachedLaporanHeaderIndices(targetSpreadsheetId);
-    if (sharedHdr && isSafeLaporanAiHeaderIndices(sharedHdr.bbmColIdx, sharedHdr.noTransColIdx)) {
+    const sharedHdr = await usageMod.resolveCachedLaporanHeaderIndices(targetSpreadsheetId);
+    if (sharedHdr && usageMod.isSafeLaporanAiHeaderIndices(sharedHdr.bbmColIdx, sharedHdr.noTransColIdx)) {
       bbmColIdx = sharedHdr.bbmColIdx;
       noTransColIdx = sharedHdr.noTransColIdx;
     }
 
-    // 1b. Check warm shared Laporan row-number cache (seeded from /api/laporan, /api/laporan/patch, and duplicate checks)
+    // 1b. Check warm shared Laporan row-number cache
     let rowFromCache = false;
-    const sharedCachedRow = getCachedLaporanRowNumber(targetSpreadsheetId, targetIdUpper);
+    const sharedCachedRow = usageMod.getCachedLaporanRowNumber(targetSpreadsheetId, targetIdUpper);
     if (sharedCachedRow >= 2) {
       rowNumber = sharedCachedRow;
       rowFromCache = true;
@@ -2016,10 +2068,10 @@ async function updateLaporanBbmVerifiedOnServer(params: {
           const norm = h.toLowerCase().replace(/[^a-z0-9]/g, '');
           return norm === 'notransaksibbm' || norm === 'notransaksi' || norm === 'nomortransaksibbm';
         });
-        if (isSafeLaporanAiHeaderIndices(foundBbm, foundNoTrans)) {
+        if (usageMod.isSafeLaporanAiHeaderIndices(foundBbm, foundNoTrans)) {
           bbmColIdx = foundBbm;
           noTransColIdx = foundNoTrans;
-          setCachedLaporanHeaderIndices(targetSpreadsheetId, bbmColIdx, noTransColIdx);
+          usageMod.setCachedLaporanHeaderIndices(targetSpreadsheetId, bbmColIdx, noTransColIdx);
         }
       }
 
@@ -2063,10 +2115,10 @@ async function updateLaporanBbmVerifiedOnServer(params: {
             );
             rowNumber = -1;
             rowFromCache = false;
-            clearLaporanRowNumberCache(targetSpreadsheetId);
+            usageMod.clearLaporanRowNumberCache(targetSpreadsheetId);
           } else {
             // Confirmed live row position — cache it for subsequent operations on this container
-            setLaporanRowNumberInCache(targetSpreadsheetId, cleanItemId, rowNumber);
+            usageMod.setLaporanRowNumberInCache(targetSpreadsheetId, cleanItemId, rowNumber);
           }
         } else {
           rowNumber = -1;
@@ -2088,7 +2140,7 @@ async function updateLaporanBbmVerifiedOnServer(params: {
         if (!colARes.ok) return false;
         const colAJson = await colARes.json();
         const colAValues: any[][] = Array.isArray(colAJson?.values) ? colAJson.values : [];
-        seedLaporanRowNumbersFromColA(targetSpreadsheetId, colAValues);
+        usageMod.seedLaporanRowNumbersFromColA(targetSpreadsheetId, colAValues);
         for (let i = 1; i < colAValues.length; i++) {
           const cellVal = String(colAValues[i]?.[0] || '').trim().toUpperCase();
           if (cellVal === targetIdUpper) {
@@ -2113,7 +2165,7 @@ async function updateLaporanBbmVerifiedOnServer(params: {
           ? readRanges[0].values[0].map((h: any) => String(h || '').trim())
           : [];
         const colAValues: any[][] = Array.isArray(readRanges[1]?.values) ? readRanges[1].values : [];
-        seedLaporanRowNumbersFromColA(targetSpreadsheetId, colAValues);
+        usageMod.seedLaporanRowNumbersFromColA(targetSpreadsheetId, colAValues);
 
         if (rowNumber === -1) {
           for (let i = 1; i < colAValues.length; i++) {
@@ -2139,7 +2191,7 @@ async function updateLaporanBbmVerifiedOnServer(params: {
         if (retryColARes.ok) {
           const retryJson = await retryColARes.json();
           const retryRows: any[][] = Array.isArray(retryJson?.values) ? retryJson.values : [];
-          seedLaporanRowNumbersFromColA(targetSpreadsheetId, retryRows);
+          usageMod.seedLaporanRowNumbersFromColA(targetSpreadsheetId, retryRows);
           for (let i = 1; i < retryRows.length; i++) {
             const cellVal = String(retryRows[i]?.[0] || '').trim().toUpperCase();
             if (cellVal === targetIdUpper) {
@@ -2165,7 +2217,7 @@ async function updateLaporanBbmVerifiedOnServer(params: {
     }
 
     if (bbmColIdx === -1) {
-      bbmColIdx = Math.max(rawHeaders.length > 0 ? rawHeaders.length : 16, MIN_VALID_LAPORAN_AI_COL_IDX); // default col Q (16)
+      bbmColIdx = Math.max(rawHeaders.length > 0 ? rawHeaders.length : 16, usageMod.MIN_VALID_LAPORAN_AI_COL_IDX); // default col Q (16)
       rawHeaders[bbmColIdx] = 'BBMVerified';
       await expandLaporanGridColumnsIfNeededOnServer(activeToken, targetSpreadsheetId, bbmColIdx + 1);
       const headerColLetter = columnIndexToLetter(bbmColIdx);
@@ -2190,7 +2242,7 @@ async function updateLaporanBbmVerifiedOnServer(params: {
     }
 
     if (noTransColIdx === -1) {
-      noTransColIdx = Math.max(rawHeaders.length, bbmColIdx + 1, MIN_VALID_LAPORAN_AI_COL_IDX + 1); // default col R (17)
+      noTransColIdx = Math.max(rawHeaders.length, bbmColIdx + 1, usageMod.MIN_VALID_LAPORAN_AI_COL_IDX + 1); // default col R (17)
       rawHeaders[noTransColIdx] = 'NoTransaksiBBM';
       await expandLaporanGridColumnsIfNeededOnServer(activeToken, targetSpreadsheetId, noTransColIdx + 1);
       const noTransHeaderLetter = columnIndexToLetter(noTransColIdx);
@@ -2228,14 +2280,14 @@ async function updateLaporanBbmVerifiedOnServer(params: {
     }
 
     // Final hard guard: NEVER write AI verification columns into core Laporan columns A..M (indices 0..12)
-    if (!isSafeLaporanAiHeaderIndices(bbmColIdx, noTransColIdx)) {
+    if (!usageMod.isSafeLaporanAiHeaderIndices(bbmColIdx, noTransColIdx)) {
       console.error(
         `[verify-bbm-receipt] Aborted write for ${cleanItemId}: unsafe column indices bbmColIdx=${bbmColIdx}, noTransColIdx=${noTransColIdx}.`
       );
       return false;
     }
 
-    setCachedLaporanHeaderIndices(targetSpreadsheetId, bbmColIdx, noTransColIdx);
+    usageMod.setCachedLaporanHeaderIndices(targetSpreadsheetId, bbmColIdx, noTransColIdx);
 
     const colLetter = columnIndexToLetter(bbmColIdx);
     const batchData: { range: string; values: string[][] }[] = [
@@ -2293,7 +2345,7 @@ async function updateLaporanBbmVerifiedOnServer(params: {
 
     if (updateRes.ok) {
       // Update server memory caches in-place so we don't force a full Laporan sheet re-fetch on next read
-      updateUsageCacheItemInPlace(cleanItemId, {
+      usageMod.updateUsageCacheItemInPlace(cleanItemId, {
         spreadsheetId: targetSpreadsheetId,
         bbmVerified: cleanBbmVerified,
         ...(shouldClearNoTransaksi
@@ -2870,7 +2922,8 @@ async function updateLaporanNonBbmVerifiedOnServer(params: {
       params.spreadsheetId !== 'mock_sheet_id'
         ? params.spreadsheetId.trim()
         : '') || readServerConfig().spreadsheetId;
-    updateUsageCacheItemInPlace(cleanItemId, {
+    const usageMod = await loadUsageRoutes();
+    usageMod.updateUsageCacheItemInPlace(cleanItemId, {
       spreadsheetId: resolvedSpreadsheetId,
       bbmVerified: cleanVerified,
       nonBbmVerified: cleanVerified,
@@ -2922,7 +2975,8 @@ const handleVerifyNonBbmReceipt = async (req: express.Request, res: express.Resp
     const trySyncKategoriFallback = async () => {
       if (!shouldSyncKategori || !cleanItemId || !cleanRequestId) return false;
       try {
-        const resSync = await syncKategoriLaporanForUsageItem(
+        const kategoriMod = await loadKategoriLaporanService();
+        const resSync = await kategoriMod.syncKategoriLaporanForUsageItem(
           cleanTargetSpreadsheetId,
           {
             id: cleanItemId,
@@ -3016,7 +3070,8 @@ const handleVerifyNonBbmReceipt = async (req: express.Request, res: express.Resp
     const promptContextLine = cleanKeteranganInput
       ? `\nKonteks keterangan dari pelapor (gunakan sebagai petunjuk kategori jika kuitansi tulis tangan/kurang jelas, tetap utamakan isi fisik nota): "${cleanKeteranganInput.slice(0, 300)}"\n`
       : '';
-    const fewShotKategoriBlock = await getFewShotKategoriPromptBlock(
+    const kategoriMod = await loadKategoriLaporanService();
+    const fewShotKategoriBlock = await kategoriMod.getFewShotKategoriPromptBlock(
       cleanTargetSpreadsheetId,
       cleanKeteranganInput,
       8
@@ -3322,7 +3377,8 @@ Pedoman wajib agar pembacaan 100% akurat:
     let kategoriSynced = false;
     if (shouldSyncKategori && cleanItemId && cleanRequestId) {
       try {
-        const katSyncRes = await syncKategoriLaporanForUsageItem(
+        const kategoriMod = await loadKategoriLaporanService();
+        const katSyncRes = await kategoriMod.syncKategoriLaporanForUsageItem(
           cleanTargetSpreadsheetId,
           {
             id: cleanItemId,

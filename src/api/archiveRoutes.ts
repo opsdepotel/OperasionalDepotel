@@ -318,6 +318,11 @@ archiveRouter.get('/activities', requireFirebaseAuth, async (req, res) => {
       endDate: typeof req.query.endDate === 'string' ? req.query.endDate : undefined,
       userEmail: typeof req.query.userEmail === 'string' ? req.query.userEmail : undefined,
       divisi: typeof req.query.divisi === 'string' ? req.query.divisi : undefined,
+      platNomor: typeof req.query.platNomor === 'string' ? req.query.platNomor : undefined,
+      isBackupOnly:
+        req.query.isBackupOnly === 'true' || req.query.isBackupOnly === '1'
+          ? true
+          : undefined,
       query: typeof req.query.query === 'string' ? req.query.query : undefined,
       limit: req.query.limit ? Number(req.query.limit) : 500
     });

@@ -2733,15 +2733,18 @@ export async function executeArchiveOperation(
       );
 
       const curMeta = await getMasterCacheVersions(sid).catch(() => null);
-      if (
+      const needsTitleBump = Boolean(
         curMeta &&
-        Array.isArray(curMeta.titles) &&
-        curMeta.titles.length > 0 &&
-        !curMeta.titles.some(t => t.trim().toLowerCase() === ARCHIVE_META_SHEET.toLowerCase())
-      ) {
-        void bumpMasterCacheVersion(sid, ['sheetTitles'], {
+          Array.isArray(curMeta.titles) &&
+          curMeta.titles.length > 0 &&
+          !curMeta.titles.some(t => t.trim().toLowerCase() === ARCHIVE_META_SHEET.toLowerCase())
+      );
+      if (needsTitleBump && curMeta) {
+        void bumpMasterCacheVersion(sid, ['sheetTitles', 'archiveMeta'], {
           titles: [...curMeta.titles, ARCHIVE_META_SHEET]
         });
+      } else {
+        void bumpMasterCacheVersion(sid, ['archiveMeta']);
       }
       invalidateArchiveCaches(sid);
       invalidateServerSyncCache(sid, ['activity', 'resetDeviceLog'], { includeTitles: true });
@@ -2958,15 +2961,18 @@ export async function executeArchiveOperation(
     invalidateHistoryCache(sid);
     invalidateKategoriRowsCache(sid);
     const curMeta = await getMasterCacheVersions(sid).catch(() => null);
-    if (
+    const needsTitleBump = Boolean(
       curMeta &&
-      Array.isArray(curMeta.titles) &&
-      curMeta.titles.length > 0 &&
-      !curMeta.titles.some(t => t.trim().toLowerCase() === ARCHIVE_META_SHEET.toLowerCase())
-    ) {
-      void bumpMasterCacheVersion(sid, ['sheetTitles'], {
+        Array.isArray(curMeta.titles) &&
+        curMeta.titles.length > 0 &&
+        !curMeta.titles.some(t => t.trim().toLowerCase() === ARCHIVE_META_SHEET.toLowerCase())
+    );
+    if (needsTitleBump && curMeta) {
+      void bumpMasterCacheVersion(sid, ['sheetTitles', 'archiveMeta'], {
         titles: [...curMeta.titles, ARCHIVE_META_SHEET]
       });
+    } else {
+      void bumpMasterCacheVersion(sid, ['archiveMeta']);
     }
     invalidateArchiveCaches(sid);
     invalidateServerSyncCache(sid, undefined, { includeTitles: true });
@@ -3472,6 +3478,8 @@ export async function searchArchivedActivities(params: {
   endDate?: string;
   userEmail?: string;
   divisi?: string;
+  platNomor?: string;
+  isBackupOnly?: boolean;
   query?: string;
   limit?: number;
 }): Promise<{ data: ArchivedActivityRecord[]; totalMatched: number; archiveFileCount: number }> {
@@ -3498,6 +3506,8 @@ export async function searchArchivedActivities(params: {
   const endMs = params.endDate ? parseAnyDateToUtcDayMs(params.endDate) : null;
   const userEmailFilter = String(params.userEmail || '').trim().toLowerCase();
   const divisiFilter = String(params.divisi || '').trim().toLowerCase();
+  const platFilter = normalizePlatForArchive(params.platNomor);
+  const requireBackupOnly = params.isBackupOnly === true;
   const qLower = String(params.query || '').trim().toLowerCase();
   const maxLimit = Math.max(1, Math.min(2000, Math.floor(params.limit || 500)));
 
@@ -3514,6 +3524,7 @@ export async function searchArchivedActivities(params: {
       if (params.actorRole === Role.USER && ownerLower !== actorLower) continue;
       if (
         params.actorRole === Role.MANAGER &&
+        !platFilter &&
         allowedEmailsForManager &&
         !allowedEmailsForManager.has(ownerLower)
       ) {
@@ -3525,6 +3536,9 @@ export async function searchArchivedActivities(params: {
         const uDiv = (divisiByEmail.get(ownerLower) || '').toLowerCase();
         if (uDiv !== divisiFilter) continue;
       }
+
+      if (platFilter && normalizePlatForArchive(act.platNomor) !== platFilter) continue;
+      if (requireBackupOnly && act.isBackup !== true) continue;
 
       if (startMs !== null || endMs !== null) {
         const dt = parseAnyDateToUtcDayMs(act.tanggal) ?? parseAnyDateToUtcDayMs(act.createdAt);

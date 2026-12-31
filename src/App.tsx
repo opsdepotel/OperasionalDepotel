@@ -505,6 +505,10 @@ export default function App() {
         if (isMounted && cfg.spreadsheetId) {
           setSpreadsheetId((prev) => (prev !== cfg.spreadsheetId ? cfg.spreadsheetId : prev));
           setDriveFolderId((prev) => (prev !== cfg.driveFolderId ? cfg.driveFolderId : prev));
+          const nextArchiveVer = Number(cfg.masterCacheVersions?.archiveMeta || 0) || 0;
+          if (nextArchiveVer > 0) {
+            setServerArchiveMetaVersion((prev) => (nextArchiveVer > prev ? nextArchiveVer : prev));
+          }
         }
       } catch (err) {
         console.warn('Gagal sinkronisasi server database config:', err);
@@ -799,9 +803,10 @@ export default function App() {
     usageItems: UsageReportItem[];
     histories: ItemReviewHistory[];
   } | null>(null);
+  const [serverArchiveMetaVersion, setServerArchiveMetaVersion] = useState<number>(0);
   const [isLoadingArchivedDetailUid, setIsLoadingArchivedDetailUid] = useState<string | null>(null);
 
-  // Load Archive Roll-up Summary once authenticated or spreadsheetId changes
+  // Load Archive Roll-up Summary once authenticated, spreadsheetId changes, or server archiveMeta version bumps
   useEffect(() => {
     if (!userProfile?.email) {
       setArchiveSummary(null);
@@ -816,7 +821,7 @@ export default function App() {
     return () => {
       active = false;
     };
-  }, [userProfile?.email, spreadsheetId]);
+  }, [userProfile?.email, spreadsheetId, serverArchiveMetaVersion]);
 
   const handleOpenArchivedRequestDetail = useCallback(async (archReq: ArchivedBudgetRequestRecord) => {
     if (!archReq?.id) return;

@@ -8,7 +8,6 @@ import {
   invalidateServerRoleCache,
   seedServerRoleCacheFromUsersRows
 } from './authMiddleware.js';
-import { seedLaporanRowAndHeaderCacheFromRows } from './usageRoutes.js';
 import { invalidateUsersSheetCache, seedUsersSheetCacheFromRows } from './authRoutes.js';
 import {
   deleteSharedServerCache,
@@ -26,12 +25,13 @@ export type SyncTableKey =
   | 'activity'
   | 'resetDeviceLog';
 
-export type MasterCacheTarget = 'site' | 'users' | 'sheetTitles';
+export type MasterCacheTarget = 'site' | 'users' | 'sheetTitles' | 'archiveMeta';
 
 export interface MasterVersionsMetadata {
   site: number;
   users: number;
   sheetTitles: number;
+  archiveMeta: number;
   siteCount: number;
   usersCount: number;
   titlesCount: number;
@@ -64,6 +64,7 @@ function createEmptyMasterVersions(): MasterVersionsMetadata {
     site: 0,
     users: 0,
     sheetTitles: 0,
+    archiveMeta: 0,
     siteCount: 0,
     usersCount: 0,
     titlesCount: 0,
@@ -142,6 +143,7 @@ export async function getMasterCacheVersions(spreadsheetId?: string): Promise<Ma
         site: Number(data?.site || 0) || 0,
         users: Number(data?.users || 0) || 0,
         sheetTitles: Number(data?.sheetTitles || 0) || 0,
+        archiveMeta: Number(data?.archiveMeta || 0) || 0,
         siteCount: Number(data?.siteCount || 0) || 0,
         usersCount: Number(data?.usersCount || 0) || 0,
         titlesCount: Number(data?.titlesCount || 0) || 0,
@@ -205,6 +207,9 @@ export async function bumpMasterCacheVersion(
       next.titles = metadataUpdates.titles;
       next.titlesCount = metadataUpdates.titles.length;
     }
+  }
+  if (targets.includes('archiveMeta')) {
+    next.archiveMeta = now;
   }
 
   masterVersionsBySpreadsheet.set(sid, next);
@@ -582,7 +587,8 @@ syncRouter.post(
         masterCacheVersions: {
           site: updatedMeta.site,
           users: updatedMeta.users,
-          sheetTitles: updatedMeta.sheetTitles
+          sheetTitles: updatedMeta.sheetTitles,
+          archiveMeta: updatedMeta.archiveMeta
         },
         message: `Versi cache master (${targets.join(', ')}) berhasil diperbarui. Seluruh browser pengguna otomatis menyegarkan data langsung dari Google Sheets.`
       });
@@ -596,6 +602,3 @@ syncRouter.post(
     }
   }
 );
-
-// Keep export referenced cleanly if imported elsewhere
-export { seedLaporanRowAndHeaderCacheFromRows };

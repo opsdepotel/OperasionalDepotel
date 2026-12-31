@@ -1,4 +1,5 @@
 import { apiFetch } from './apiClient';
+import { getKnownServerArchiveMetaVersion, saveKnownServerMasterVersions } from './googleApi';
 import type {
   ArchiveCategoryType,
   ArchiveExecuteResult,
@@ -11,12 +12,166 @@ import type {
   UsageReportItem
 } from '../types';
 
-const SUMMARY_CLIENT_TTL_MS = 2 * 60 * 1000;
-let cachedSummary: { key: string; data: ArchiveRollupSummary; ts: number } | null = null;
-let inFlightSummary: Promise<ArchiveRollupSummary | null> | null = null;
+// Priority 3: Versioned localStorage cache for ArchiveRollupSummary.
+// Keyed by server `archiveMeta` version stamp served via Edge-cached `/api/config` (0 ms Vercel Fluid CPU).
+// Opening the app no longer hits `/api/archive/summary` until an Admin executes a new archive batch!
+const ARCHIVE_SUMMARY_STORAGE_PREFIX = 'op_archive_summary_v2_';
+const SUMMARY_FALLBACK_TTL_MS = 24 * 60 * 60 * 1000; // 24h safety refresh when server archiveMeta version is 0
 
-export function clearArchiveClientCache(): void {
+interface PersistedArchiveSummaryEntry {
+  key: string;
+  version: number;
+  ts: number;
+  data: ArchiveRollupSummary;
+}
+
+const ARCHIVED_ACTIVITIES_CACHE_TTL_MS = 5 * 60 * 1000;
+
+interface CachedArchivedActivitiesEntry {
+  ts: number;
+  result: { data: ArchivedActivityRecord[]; totalMatched: number; archiveFileCount: number };
+}
+
+let cachedSummary: PersistedArchiveSummaryEntry | null = null;
+let inFlightSummary: Promise<ArchiveRollupSummary | null> | null = null;
+const archivedActivitiesQueryCache = new Map<string, CachedArchivedActivitiesEntry>();
+const archivedActivitiesInFlight = new Map<
+  string,
+  Promise<{ data: ArchivedActivityRecord[]; totalMatched: number; archiveFileCount: number }>
+>();
+
+function getStorageKey(key: string): string {
+  return `${ARCHIVE_SUMMARY_STORAGE_PREFIX}${key}`;
+}
+
+function readPersistedSummary(key: string): PersistedArchiveSummaryEntry | null {
+  try {
+    if (typeof localStorage === 'undefined') return null;
+    const raw = localStorage.getItem(getStorageKey(key));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (
+      parsed &&
+      typeof parsed === 'object' &&
+      parsed.data &&
+      typeof parsed.data === 'object' &&
+      typeof parsed.ts === 'number'
+    ) {
+      return {
+        key,
+        version: Number(parsed.version || 0) || 0,
+        ts: parsed.ts,
+        data: parsed.data as ArchiveRollupSummary
+      };
+    }
+  } catch {}
+  return null;
+}
+
+function writePersistedSummary(entry: PersistedArchiveSummaryEntry): void {
+  cachedSummary = entry;
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(getStorageKey(entry.key), JSON.stringify(entry));
+    }
+  } catch {}
+}
+
+export function clearArchiveClientCache(spreadsheetId?: string): void {
   cachedSummary = null;
+  archivedActivitiesQueryCache.clear();
+  try {
+    if (typeof localStorage !== 'undefined') {
+      if (spreadsheetId) {
+        localStorage.removeItem(getStorageKey(spreadsheetId.trim()));
+      } else {
+        const keysToRemove: string[] = [];
+        for (let i = 0; i < localStorage.length; i++) {
+          const k = localStorage.key(i);
+          if (k && k.startsWith(ARCHIVE_SUMMARY_STORAGE_PREFIX)) {
+            keysToRemove.push(k);
+          }
+        }
+        for (const k of keysToRemove) {
+          localStorage.removeItem(k);
+        }
+      }
+    }
+  } catch {}
+}
+
+export function getCachedArchiveSummarySync(spreadsheetId?: string): ArchiveRollupSummary | null {
+  const key = (spreadsheetId || '').trim();
+  if (key && cachedSummary && cachedSummary.key === key) {
+    return cachedSummary.data;
+  }
+  if (!key && cachedSummary) {
+    return cachedSummary.data;
+  }
+  if (key) {
+    const persisted = readPersistedSummary(key);
+    if (persisted) {
+      cachedSummary = persisted;
+      return persisted.data;
+    }
+  }
+  const defaultPersisted = readPersistedSummary('default');
+  if (defaultPersisted) {
+    if (!cachedSummary) cachedSummary = defaultPersisted;
+    return defaultPersisted.data;
+  }
+  try {
+    if (typeof localStorage !== 'undefined') {
+      for (let i = 0; i < localStorage.length; i++) {
+        const k = localStorage.key(i);
+        if (k && k.startsWith(ARCHIVE_SUMMARY_STORAGE_PREFIX)) {
+          const suffix = k.slice(ARCHIVE_SUMMARY_STORAGE_PREFIX.length);
+          const found = readPersistedSummary(suffix);
+          if (found) {
+            if (!cachedSummary) cachedSummary = found;
+            return found.data;
+          }
+        }
+      }
+    }
+  } catch {}
+  return null;
+}
+
+export function hasNonFinancialArchivesCached(spreadsheetId?: string): boolean | null {
+  const summary = getCachedArchiveSummarySync(spreadsheetId);
+  if (!summary) return null;
+  if ((Number(summary.nonFinancialBatchCount) || 0) > 0) return true;
+  if ((Number(summary.archivedActivityCount) || 0) > 0) return true;
+  if (Array.isArray(summary.batches) && summary.batches.some((b) => b.type === 'NON_FINANCIAL')) {
+    return true;
+  }
+  return false;
+}
+
+export function getLatestNonFinancialArchiveCutoffYmd(spreadsheetId?: string): string {
+  const summary = getCachedArchiveSummarySync(spreadsheetId);
+  if (!summary || !Array.isArray(summary.batches)) return '';
+  let latest = '';
+  for (const batch of summary.batches) {
+    if (batch.type !== 'NON_FINANCIAL') continue;
+    const raw = String(batch.cutoffDate || '').trim();
+    const match = raw.match(/^(\d{4}-\d{2}-\d{2})/);
+    const ymd = match ? match[1] : '';
+    if (ymd && ymd > latest) {
+      latest = ymd;
+    }
+  }
+  return latest;
+}
+
+function isSummaryEntryFresh(entry: PersistedArchiveSummaryEntry | null, serverVersion: number): boolean {
+  if (!entry) return false;
+  if (serverVersion > 0) {
+    return entry.version >= serverVersion;
+  }
+  // When no archiveMeta version stamp exists yet on server, reuse localStorage cache for up to 24 hours
+  return Date.now() - entry.ts < SUMMARY_FALLBACK_TTL_MS;
 }
 
 export async function fetchArchiveSummary(
@@ -24,11 +179,20 @@ export async function fetchArchiveSummary(
   forceRefresh = false
 ): Promise<ArchiveRollupSummary | null> {
   const key = (spreadsheetId || 'default').trim();
-  if (!forceRefresh && cachedSummary && cachedSummary.key === key && Date.now() - cachedSummary.ts < SUMMARY_CLIENT_TTL_MS) {
-    return cachedSummary.data;
-  }
-  if (!forceRefresh && inFlightSummary) {
-    return inFlightSummary;
+  const serverArchiveVersion = getKnownServerArchiveMetaVersion(spreadsheetId);
+
+  if (!forceRefresh) {
+    if (cachedSummary && cachedSummary.key === key && isSummaryEntryFresh(cachedSummary, serverArchiveVersion)) {
+      return cachedSummary.data;
+    }
+    const persisted = readPersistedSummary(key);
+    if (persisted && isSummaryEntryFresh(persisted, serverArchiveVersion)) {
+      cachedSummary = persisted;
+      return persisted.data;
+    }
+    if (inFlightSummary) {
+      return inFlightSummary;
+    }
   }
 
   const run = (async () => {
@@ -40,8 +204,18 @@ export async function fetchArchiveSummary(
       if (!res.ok) return null;
       const json = await res.json();
       if (json?.success && json.data) {
-        cachedSummary = { key, data: json.data as ArchiveRollupSummary, ts: Date.now() };
-        return json.data as ArchiveRollupSummary;
+        const data = json.data as ArchiveRollupSummary;
+        const latestVersion = Math.max(
+          serverArchiveVersion,
+          getKnownServerArchiveMetaVersion(spreadsheetId || data.spreadsheetId)
+        );
+        writePersistedSummary({
+          key,
+          version: latestVersion,
+          ts: Date.now(),
+          data
+        });
+        return data;
       }
       return null;
     } catch {
@@ -104,14 +278,26 @@ export async function executeArchive(
   if (!res.ok || !json?.success) {
     throw new Error(json?.error || `Gagal mengeksekusi pengarsipan (HTTP ${res.status}).`);
   }
-  clearArchiveClientCache();
+  const targetKey = (spreadsheetId || json.data?.summary?.spreadsheetId || 'default').trim();
+  clearArchiveClientCache(targetKey);
   const data = json.data as ArchiveExecuteResult;
   if (data?.summary) {
-    cachedSummary = {
-      key: (spreadsheetId || data.summary.spreadsheetId || 'default').trim(),
-      data: data.summary,
-      ts: Date.now()
-    };
+    const bumpedVersion = Date.now();
+    const sidForVersion = (spreadsheetId || data.summary.spreadsheetId || '').trim();
+    if (sidForVersion) {
+      saveKnownServerMasterVersions(sidForVersion, {
+        site: 0,
+        users: 0,
+        sheetTitles: 0,
+        archiveMeta: bumpedVersion
+      });
+    }
+    writePersistedSummary({
+      key: targetKey,
+      version: bumpedVersion,
+      ts: bumpedVersion,
+      data: data.summary
+    });
   }
   return data;
 }
@@ -177,8 +363,11 @@ export async function fetchArchivedActivities(params: {
   endDate?: string;
   userEmail?: string;
   divisi?: string;
+  platNomor?: string;
+  isBackupOnly?: boolean;
   query?: string;
   limit?: number;
+  bypassCache?: boolean;
 }): Promise<{ data: ArchivedActivityRecord[]; totalMatched: number; archiveFileCount: number }> {
   const qs = new URLSearchParams();
   if (params.spreadsheetId) qs.set('spreadsheetId', params.spreadsheetId);
@@ -186,17 +375,46 @@ export async function fetchArchivedActivities(params: {
   if (params.endDate) qs.set('endDate', params.endDate);
   if (params.userEmail) qs.set('userEmail', params.userEmail);
   if (params.divisi) qs.set('divisi', params.divisi);
+  if (params.platNomor) qs.set('platNomor', params.platNomor);
+  if (params.isBackupOnly) qs.set('isBackupOnly', 'true');
   if (params.query) qs.set('query', params.query);
   if (params.limit) qs.set('limit', String(params.limit));
 
-  const res = await apiFetch(`/api/archive/activities${qs.toString() ? `?${qs.toString()}` : ''}`);
-  const json = await res.json().catch(() => ({}));
-  if (!res.ok || !json?.success) {
-    throw new Error(json?.error || `Gagal memuat arsip kegiatan harian (HTTP ${res.status}).`);
+  const queryKey = qs.toString();
+  if (!params.bypassCache) {
+    const cached = archivedActivitiesQueryCache.get(queryKey);
+    if (cached && Date.now() - cached.ts < ARCHIVED_ACTIVITIES_CACHE_TTL_MS) {
+      return cached.result;
+    }
+    const existingFlight = archivedActivitiesInFlight.get(queryKey);
+    if (existingFlight) {
+      return existingFlight;
+    }
   }
-  return {
-    data: Array.isArray(json.data) ? json.data : [],
-    totalMatched: Number(json.totalMatched) || 0,
-    archiveFileCount: Number(json.archiveFileCount) || 0
-  };
+
+  const run = (async () => {
+    const res = await apiFetch(`/api/archive/activities${queryKey ? `?${queryKey}` : ''}`);
+    const json = await res.json().catch(() => ({}));
+    if (!res.ok || !json?.success) {
+      throw new Error(json?.error || `Gagal memuat arsip kegiatan harian (HTTP ${res.status}).`);
+    }
+    const result = {
+      data: Array.isArray(json.data) ? json.data : [],
+      totalMatched: Number(json.totalMatched) || 0,
+      archiveFileCount: Number(json.archiveFileCount) || 0
+    };
+    archivedActivitiesQueryCache.set(queryKey, { ts: Date.now(), result });
+    return result;
+  })();
+
+  if (!params.bypassCache) {
+    archivedActivitiesInFlight.set(queryKey, run);
+  }
+  try {
+    return await run;
+  } finally {
+    if (archivedActivitiesInFlight.get(queryKey) === run) {
+      archivedActivitiesInFlight.delete(queryKey);
+    }
+  }
 }

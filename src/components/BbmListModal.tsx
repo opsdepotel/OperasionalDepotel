@@ -3,12 +3,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { createPortal } from 'react-dom';
 import { useBackHandler } from '../hooks/useBackHandler';
-import { BudgetRequest, UsageReportItem, UserProfile, UserActivity, Role, RequestStatus } from '../types';
+import { BudgetRequest, UsageReportItem, UserProfile, UserActivity, ArchivedActivityRecord, Role, RequestStatus } from '../types';
 import { parseNumericValue, generateUniqueUID, getCachedClosedUsageItems, fetchUsageItemsForUid, SPREADSHEET_ID } from '../lib/googleApi';
-import { Fuel, Calendar, Search, MapPin, FileText, X, Image as ImageIcon, CheckCircle2, ChevronRight, Filter, RefreshCw, Activity, Camera, Clock, User, ExternalLink, AlertOctagon, Sparkles, ShieldCheck, AlertTriangle, Send, Coins, Lock, AlertCircle, UploadCloud, Loader2 } from 'lucide-react';
+import { fetchArchivedActivities, hasNonFinancialArchivesCached } from '../lib/archiveClient';
+import { Fuel, Calendar, Search, MapPin, FileText, X, Image as ImageIcon, CheckCircle2, ChevronRight, Filter, RefreshCw, Activity, Camera, Clock, User, ExternalLink, AlertOctagon, Sparkles, ShieldCheck, AlertTriangle, Send, Coins, Lock, AlertCircle, UploadCloud, Loader2, Archive } from 'lucide-react';
 import { AiScreenRecaptureModal, AiRecaptureResult } from './AiScreenRecaptureModal';
 import { requestAiScreenRecapture, isTransientFailedAiResult } from '../lib/aiRecapture';
 import { ZoomableImage } from './ZoomableImage';
@@ -469,14 +470,87 @@ export const BbmListModal: React.FC<BbmListModalProps> = ({
     return dateStr;
   };
 
-  // User activities matching target user and date
-  const userActivitiesForDate = (activities || []).filter(act => {
+  const [archivedUserActivities, setArchivedUserActivities] = useState<ArchivedActivityRecord[]>([]);
+  const [isLoadingArchivedUserActivities, setIsLoadingArchivedUserActivities] = useState(false);
+
+  // User activities matching target user and date (active database first)
+  const activeUserActivitiesForDate = (activities || []).filter(act => {
     if (!selectedUserActivityModal) return false;
     const matchesUser = act.userEmail.toLowerCase() === selectedUserActivityModal.userEmail.toLowerCase();
     const actDate = getNormalizedYmd(act.tanggal);
     const targetDate = getNormalizedYmd(selectedUserActivityModal.tanggal);
     return matchesUser && actDate === targetDate;
   });
+
+  const selectedActivityModalEmail = selectedUserActivityModal?.userEmail || '';
+  const selectedActivityModalDate = getNormalizedYmd(selectedUserActivityModal?.tanggal);
+
+  // On-demand fallback: read archived activities only if active DB has 0 rows for target user + date
+  useEffect(() => {
+    if (!selectedUserActivityModal || !selectedActivityModalEmail || !selectedActivityModalDate) {
+      setArchivedUserActivities([]);
+      setIsLoadingArchivedUserActivities(false);
+      return;
+    }
+
+    if (activeUserActivitiesForDate.length > 0) {
+      setArchivedUserActivities([]);
+      setIsLoadingArchivedUserActivities(false);
+      return;
+    }
+
+    if (hasNonFinancialArchivesCached(SPREADSHEET_ID) === false) {
+      setArchivedUserActivities([]);
+      setIsLoadingArchivedUserActivities(false);
+      return;
+    }
+
+    let cancelled = false;
+    setIsLoadingArchivedUserActivities(true);
+    setArchivedUserActivities([]);
+
+    fetchArchivedActivities({
+      spreadsheetId: SPREADSHEET_ID,
+      userEmail: selectedActivityModalEmail,
+      startDate: selectedActivityModalDate,
+      endDate: selectedActivityModalDate,
+      limit: 100
+    })
+      .then((res) => {
+        if (!cancelled) {
+          setArchivedUserActivities(res.data || []);
+        }
+      })
+      .catch((err) => {
+        console.warn('[BbmListModal] Failed to load archived activities fallback:', err);
+        if (!cancelled) {
+          setArchivedUserActivities([]);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setIsLoadingArchivedUserActivities(false);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    selectedUserActivityModal,
+    selectedActivityModalEmail,
+    selectedActivityModalDate,
+    activeUserActivitiesForDate.length
+  ]);
+
+  const userActivitiesForDate: (UserActivity | ArchivedActivityRecord)[] =
+    activeUserActivitiesForDate.length > 0
+      ? activeUserActivitiesForDate
+      : archivedUserActivities;
+
+  const archivedUserActivitiesCount = userActivitiesForDate.filter(
+    (a) => (a as ArchivedActivityRecord).isArchived
+  ).length;
 
   // Format Currency
   const formatIDR = (num: any) => {
@@ -1191,19 +1265,35 @@ export const BbmListModal: React.FC<BbmListModalProps> = ({
             </div>
 
             {/* Date Info Bar */}
-            <div className="bg-indigo-50/80 border-b border-indigo-100/60 px-5 py-3 flex items-center justify-between">
+            <div className="bg-indigo-50/80 border-b border-indigo-100/60 px-5 py-3 flex items-center justify-between gap-2 flex-wrap">
               <div className="flex items-center gap-2 text-xs font-bold text-indigo-950">
                 <Calendar className="w-4 h-4 text-indigo-600 shrink-0" />
                 <span>Tanggal Transaksi: {formatDateDisplay(selectedUserActivityModal.tanggal)}</span>
               </div>
-              <span className="text-[10px] font-bold px-2.5 py-0.5 bg-indigo-200/60 text-indigo-800 rounded-full font-mono">
-                {userActivitiesForDate.length} Kegiatan
-              </span>
+              <div className="flex items-center gap-1.5">
+                {archivedUserActivitiesCount > 0 && (
+                  <span className="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 bg-amber-100 text-amber-800 border border-amber-300 rounded-full">
+                    <Archive className="w-3 h-3 text-amber-700" />
+                    Dari Arsip
+                  </span>
+                )}
+                <span className="text-[10px] font-bold px-2.5 py-0.5 bg-indigo-200/60 text-indigo-800 rounded-full font-mono">
+                  {userActivitiesForDate.length} Kegiatan
+                </span>
+              </div>
             </div>
 
             {/* Activity List */}
             <div className="p-4 sm:p-5 overflow-y-auto space-y-3.5 flex-1 bg-slate-50/50">
-              {userActivitiesForDate.length === 0 ? (
+              {isLoadingArchivedUserActivities && userActivitiesForDate.length === 0 ? (
+                <div className="bg-white border border-slate-200 rounded-2xl p-8 text-center space-y-2 my-2">
+                  <Loader2 className="w-7 h-7 text-amber-500 animate-spin mx-auto" />
+                  <p className="text-xs font-bold text-slate-700">Memeriksa arsip aktivitas...</p>
+                  <p className="text-[11px] text-slate-500 max-w-sm mx-auto">
+                    Mencari riwayat kegiatan <strong>{selectedUserActivityModal.userName}</strong> pada {formatDateDisplay(selectedUserActivityModal.tanggal)}.
+                  </p>
+                </div>
+              ) : userActivitiesForDate.length === 0 ? (
                 <div className="bg-white border border-slate-200 rounded-2xl p-8 text-center space-y-2 my-2">
                   <Activity className="w-8 h-8 text-slate-300 mx-auto" />
                   <p className="text-xs font-bold text-slate-700">Tidak Ada Data Aktivitas</p>
@@ -1213,6 +1303,7 @@ export const BbmListModal: React.FC<BbmListModalProps> = ({
                 </div>
               ) : (
                 userActivitiesForDate.map((act) => {
+                  const isArchivedAct = Boolean((act as ArchivedActivityRecord).isArchived);
                   const displayPhoto = act.buktiFileId?.trim()
                     ? `https://drive.google.com/thumbnail?sz=w1000&id=${act.buktiFileId.trim()}`
                     : act.buktiUrl;
@@ -1229,11 +1320,29 @@ export const BbmListModal: React.FC<BbmListModalProps> = ({
                   const isDistanceFar = distMeters !== null && distMeters > 500;
 
                   return (
-                    <div key={act.id} className="bg-white border border-slate-200 rounded-2xl p-4 shadow-2xs space-y-2.5">
-                      <div className="flex items-center justify-between">
-                        <span className="text-[10px] font-bold text-indigo-700 bg-indigo-50 px-2 py-0.5 rounded-md uppercase tracking-wider border border-indigo-100">
-                          SITE: {act.siteId}
-                        </span>
+                    <div
+                      key={act.id}
+                      className={`rounded-2xl p-4 shadow-2xs space-y-2.5 border ${
+                        isArchivedAct
+                          ? 'bg-amber-50/30 border-amber-200/90'
+                          : 'bg-white border-slate-200'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2 flex-wrap">
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span className="text-[10px] font-bold text-indigo-700 bg-indigo-50 px-2 py-0.5 rounded-md uppercase tracking-wider border border-indigo-100">
+                            SITE: {act.siteId}
+                          </span>
+                          {isArchivedAct && (
+                            <span
+                              className="inline-flex items-center gap-1 text-[10px] font-bold text-amber-800 bg-amber-100 border border-amber-300 px-2 py-0.5 rounded-md"
+                              title={(act as ArchivedActivityRecord).archiveFileName || 'Data dari File Arsip'}
+                            >
+                              <Archive className="w-2.5 h-2.5 text-amber-700 shrink-0" />
+                              Dari Arsip
+                            </span>
+                          )}
+                        </div>
                         <span className="text-[10px] font-mono text-slate-400 font-semibold">
                           {act.createdAt || ''}
                         </span>
@@ -1276,8 +1385,8 @@ export const BbmListModal: React.FC<BbmListModalProps> = ({
                               </button>
                             ) : null}
 
-                            {/* Administrator AI Screen Recapture Check Button */}
-                            {role === Role.ADMINISTRATOR && act.buktiUrl && (() => {
+                            {/* Administrator AI Screen Recapture Check Button (disabled for read-only archived rows) */}
+                            {role === Role.ADMINISTRATOR && act.buktiUrl && !isArchivedAct && (() => {
                               const aiRes = getAiRecaptureResult(act);
                               const isDbSaved = !!(act.aiRecaptureVerdict || aiRes?.checkedAt);
 
