@@ -231,6 +231,22 @@ export function formatTimestamp(tsInput?: string | Date | null): string {
 }
 
 export type ArchiveCategoryType = 'NON_FINANCIAL' | 'FINANCIAL';
+export type ArchiveScheduleMode = 'BIMONTHLY' | 'ANNUAL';
+
+export interface ArchiveTargetFilePreview {
+  year: string;
+  fileName: string;
+  existingArchiveSpreadsheetId?: string;
+  totalRows: number;
+  rowCounts: {
+    pengajuan?: number;
+    laporan?: number;
+    itemReviewHistory?: number;
+    kategoriLaporan?: number;
+    activity?: number;
+    resetDeviceLog?: number;
+  };
+}
 
 export interface ArchiveBatchMeta {
   archiveId: string;
@@ -280,18 +296,23 @@ export interface ArchiveRollupSummary {
 
 export interface ArchiveCarryForwardPreviewItem {
   userEmail: string;
+  previousCarryForward?: number;
   archivedTransferred: number;
   archivedApprovedUsage: number;
   deltaBalance: number;
+  consolidatedBalance?: number;
 }
 
 export interface ArchivePreviewResult {
   type: ArchiveCategoryType;
+  mode?: ArchiveScheduleMode;
+  targetYear?: number;
   spreadsheetId: string;
   minAgeDays: number;
   cutoffDate: string;
   targetFileName: string;
   existingArchiveSpreadsheetId?: string;
+  targetFiles?: ArchiveTargetFilePreview[];
   totalRowsToArchive: number;
   rowCounts: {
     pengajuan?: number;
@@ -309,6 +330,9 @@ export interface ArchivePreviewResult {
     activity?: number;
     resetDeviceLog?: number;
   };
+  // Non-financial active UID protection metrics
+  protectedActivityCount?: number;
+  protectedActiveUidCount?: number;
   // Financial-specific preview fields
   archivedClosedCount?: number;
   archivedCancelledCount?: number;
@@ -317,7 +341,11 @@ export interface ArchivePreviewResult {
   archivedTotalTransferred?: number;
   archivedTotalClosed?: number;
   carryForwardItems?: ArchiveCarryForwardPreviewItem[];
-  carryForwardTotal?: number;
+  carryForwardTotal?: number; // Net delta for this batch (keeps ArchiveMeta Opsi B roll-up exact)
+  existingCarryForwardRowCount?: number;
+  existingCarryForwardTotal?: number;
+  consolidatedCarryForwardCount?: number;
+  consolidatedCarryForwardTotal?: number;
   zeroDiffVerified?: boolean;
   maxUserBalanceDiff?: number;
   globalSelisihBefore?: number;
@@ -329,6 +357,7 @@ export interface ArchivePreviewResult {
 export interface ArchiveExecuteResult {
   success: boolean;
   batch: ArchiveBatchMeta;
+  batches?: ArchiveBatchMeta[];
   summary: ArchiveRollupSummary;
   warnings?: string[];
 }

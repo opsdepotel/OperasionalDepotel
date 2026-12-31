@@ -1223,14 +1223,28 @@ async function executeAtomicDeleteDimension(
   token: string,
   spreadsheetId: string,
   loaded: LoadedTabData,
-  descendingRanges: RowDeleteRange[]
+  descendingRanges: RowDeleteRange[],
+  survivingDataRowsCount: number
 ): Promise<number> {
   if (!loaded.meta || descendingRanges.length === 0) return 0;
+
+  const totalDeletedRows = descendingRanges.reduce(
+    (sum, r) => sum + Math.max(0, r.endIndex - r.startIndex),
+    0
+  );
+  const postDeleteRowCount = Math.max(1, loaded.meta.rowCount - totalDeletedRows);
+  const occupiedRowsAfterDelete = 1 + Math.max(0, survivingDataRowsCount);
+  const emptyRowsBelowAfterDelete = postDeleteRowCount - occupiedRowsAfterDelete;
+  const trailingRowsToAppend =
+    emptyRowsBelowAfterDelete < 50
+      ? Math.max(100, 200 - Math.max(0, emptyRowsBelowAfterDelete))
+      : 0;
 
   let writeCalls = 0;
   for (let i = 0; i < descendingRanges.length; i += DELETE_DIMENSION_MAX_RANGES_PER_BATCH) {
     const slice = descendingRanges.slice(i, i + DELETE_DIMENSION_MAX_RANGES_PER_BATCH);
-    const requests = slice.map((r) => ({
+    const isLastBatch = i + DELETE_DIMENSION_MAX_RANGES_PER_BATCH >= descendingRanges.length;
+    const requests: any[] = slice.map((r) => ({
       deleteDimension: {
         range: {
           sheetId: loaded.meta!.sheetId,
@@ -1240,6 +1254,16 @@ async function executeAtomicDeleteDimension(
         }
       }
     }));
+
+    if (isLastBatch && trailingRowsToAppend > 0) {
+      requests.push({
+        appendDimension: {
+          sheetId: loaded.meta!.sheetId,
+          dimension: 'ROWS',
+          length: trailingRowsToAppend
+        }
+      });
+    }
 
     if (writeCalls > 0) {
       await sleep(INTER_WRITE_DELAY_MS);
@@ -1436,7 +1460,13 @@ async function applyTabCleanupPlanSafely(
 
   // Primary Strategy: Atomic bottom-up deleteDimension (1 write request per <=250 contiguous ranges)
   if (loaded.meta && descendingRanges.length <= DELETE_DIMENSION_STRATEGY_MAX_RANGES) {
-    const writes = await executeAtomicDeleteDimension(token, spreadsheetId, loaded, descendingRanges);
+    const writes = await executeAtomicDeleteDimension(
+      token,
+      spreadsheetId,
+      loaded,
+      descendingRanges,
+      plan.survivingEntries.length
+    );
     return { writeRequestsUsed: writes, strategy: 'DELETE_DIMENSION' };
   }
 

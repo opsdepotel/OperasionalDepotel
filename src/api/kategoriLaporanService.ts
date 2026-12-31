@@ -1169,10 +1169,120 @@ async function expandKategoriSheetGridRows(
   }
 }
 
+const MIN_KATEGORI_TRAILING_EMPTY_ROWS = 50;
+const TARGET_KATEGORI_TRAILING_EMPTY_ROWS = 200;
+const KATEGORI_GRID_CACHE_TTL_MS = 10 * 60 * 1000;
+const kategoriGridRowCountCache = new Map<string, { rowCount: number; checkedAt: number }>();
+const inFlightKategoriBufferChecks = new Map<string, Promise<void>>();
+
+function parseEndRow1BasedFromUpdatedRangeKategori(updatedRange?: string): number {
+  if (typeof updatedRange !== 'string' || !updatedRange) return 0;
+  const rangePart = updatedRange.includes('!') ? updatedRange.split('!').pop() || '' : updatedRange;
+  const parts = rangePart.split(':');
+  const endPart = parts[parts.length - 1] || '';
+  const match = endPart.match(/[A-Z]+(\d+)/i);
+  if (!match || !match[1]) return 0;
+  const rowNum = parseInt(match[1], 10);
+  return Number.isFinite(rowNum) && rowNum >= 1 ? rowNum : 0;
+}
+
+async function ensureKategoriTrailingEmptyRows(
+  token: string,
+  spreadsheetId: string,
+  lastWrittenRow1Based: number,
+  rowsJustInserted = 0
+): Promise<void> {
+  if (!token || !spreadsheetId || !Number.isFinite(lastWrittenRow1Based) || lastWrittenRow1Based < 1) {
+    return;
+  }
+  const now = Date.now();
+  const cached = kategoriGridRowCountCache.get(spreadsheetId);
+  if (cached && now - cached.checkedAt < KATEGORI_GRID_CACHE_TTL_MS) {
+    const estimatedRowCount = Math.max(cached.rowCount + Math.max(0, rowsJustInserted), lastWrittenRow1Based);
+    cached.rowCount = estimatedRowCount;
+    if (estimatedRowCount - lastWrittenRow1Based >= MIN_KATEGORI_TRAILING_EMPTY_ROWS) {
+      return;
+    }
+  }
+
+  const existingFlight = inFlightKategoriBufferChecks.get(spreadsheetId);
+  if (existingFlight) {
+    return existingFlight;
+  }
+
+  const checkPromise = (async () => {
+    try {
+      const metaRes = await fetch(
+        `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}?fields=${encodeURIComponent(
+          'sheets(properties(sheetId,title,gridProperties(rowCount)))'
+        )}`,
+        {
+          headers: { Authorization: `Bearer ${token}` },
+          signal: AbortSignal.timeout(10000)
+        }
+      );
+      if (!metaRes.ok) return;
+      const meta: any = await metaRes.json().catch(() => null);
+      const sheets: any[] = Array.isArray(meta?.sheets) ? meta.sheets : [];
+      const matched = sheets.find(
+        s => String(s?.properties?.title || '').trim().toLowerCase() === KATEGORI_LAPORAN_SHEET.toLowerCase()
+      );
+      if (!matched || typeof matched.properties?.sheetId !== 'number') return;
+
+      const currentRowCount = Math.max(0, Number(matched.properties?.gridProperties?.rowCount || 0));
+      const emptyRowsBelow = currentRowCount - lastWrittenRow1Based;
+      if (emptyRowsBelow >= MIN_KATEGORI_TRAILING_EMPTY_ROWS) {
+        kategoriGridRowCountCache.set(spreadsheetId, { rowCount: currentRowCount, checkedAt: Date.now() });
+        return;
+      }
+
+      const rowsToAdd = Math.max(100, TARGET_KATEGORI_TRAILING_EMPTY_ROWS - Math.max(0, emptyRowsBelow));
+      const batchRes = await fetch(
+        `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}:batchUpdate`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify({
+            requests: [
+              {
+                appendDimension: {
+                  sheetId: matched.properties.sheetId,
+                  dimension: 'ROWS',
+                  length: rowsToAdd
+                }
+              }
+            ]
+          }),
+          signal: AbortSignal.timeout(10000)
+        }
+      );
+      if (batchRes.ok) {
+        kategoriGridRowCountCache.set(spreadsheetId, {
+          rowCount: currentRowCount + rowsToAdd,
+          checkedAt: Date.now()
+        });
+      }
+    } catch {
+      // Non-fatal: data is already written
+    }
+  })().finally(() => {
+    if (inFlightKategoriBufferChecks.get(spreadsheetId) === checkPromise) {
+      inFlightKategoriBufferChecks.delete(spreadsheetId);
+    }
+  });
+
+  inFlightKategoriBufferChecks.set(spreadsheetId, checkPromise);
+  await checkPromise;
+}
+
 /**
  * Appends rows strictly AFTER the last non-empty row (anchorRow) using insertDataOption=INSERT_ROWS
  * so new rows always land cleanly at the bottom without splitting at cleared gaps or overwriting data.
- * Automatically expands sheet row capacity (+500 rows) on HTTP 400 grid limit errors.
+ * Automatically expands sheet row capacity (+500 rows) on HTTP 400 grid limit errors,
+ * and maintains a cached 200-row empty buffer below the last data row.
  */
 async function appendKategoriRowsSafe(
   token: string,
@@ -1211,13 +1321,26 @@ async function appendKategoriRowsSafe(
       const expanded = await expandKategoriSheetGridRows(
         token,
         spreadsheetId,
-        Math.max(500, newRows.length + 100),
+        Math.max(500, newRows.length + TARGET_KATEGORI_TRAILING_EMPTY_ROWS),
         KATEGORI_LAPORAN_HEADERS.length
       );
       if (expanded) {
+        kategoriGridRowCountCache.delete(spreadsheetId);
         appendRes = await doAppend();
       }
     }
+  }
+
+  if (appendRes.ok && newRows.length > 0) {
+    let writtenEndRow = safeAnchor + newRows.length;
+    try {
+      const clonedJson: any = await appendRes.clone().json().catch(() => null);
+      const parsedEndRow = parseEndRow1BasedFromUpdatedRangeKategori(clonedJson?.updates?.updatedRange);
+      if (parsedEndRow >= 1) {
+        writtenEndRow = parsedEndRow;
+      }
+    } catch {}
+    void ensureKategoriTrailingEmptyRows(token, spreadsheetId, writtenEndRow, newRows.length);
   }
   return appendRes;
 }

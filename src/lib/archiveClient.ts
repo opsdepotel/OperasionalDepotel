@@ -4,6 +4,7 @@ import type {
   ArchiveExecuteResult,
   ArchivePreviewResult,
   ArchiveRollupSummary,
+  ArchiveScheduleMode,
   ArchivedActivityRecord,
   ArchivedBudgetRequestRecord,
   ItemReviewHistory,
@@ -61,12 +62,19 @@ export async function fetchArchiveSummary(
 export async function previewArchive(
   type: ArchiveCategoryType,
   spreadsheetId?: string,
-  minAgeDays = 60
+  minAgeDays = 60,
+  options?: { mode?: ArchiveScheduleMode; targetYear?: number }
 ): Promise<ArchivePreviewResult> {
   const res = await apiFetch('/api/archive/preview', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ type, spreadsheetId, minAgeDays })
+    body: JSON.stringify({
+      type,
+      spreadsheetId,
+      minAgeDays,
+      mode: options?.mode || 'BIMONTHLY',
+      targetYear: options?.targetYear
+    })
   });
   const json = await res.json().catch(() => ({}));
   if (!res.ok || !json?.success) {
@@ -78,12 +86,19 @@ export async function previewArchive(
 export async function executeArchive(
   type: ArchiveCategoryType,
   spreadsheetId?: string,
-  minAgeDays = 60
+  minAgeDays = 60,
+  options?: { mode?: ArchiveScheduleMode; targetYear?: number }
 ): Promise<ArchiveExecuteResult> {
   const res = await apiFetch('/api/archive/execute', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ type, spreadsheetId, minAgeDays })
+    body: JSON.stringify({
+      type,
+      spreadsheetId,
+      minAgeDays,
+      mode: options?.mode || 'BIMONTHLY',
+      targetYear: options?.targetYear
+    })
   });
   const json = await res.json().catch(() => ({}));
   if (!res.ok || !json?.success) {

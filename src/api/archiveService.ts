@@ -39,6 +39,8 @@ import {
   ArchiveExecuteResult,
   ArchivePreviewResult,
   ArchiveRollupSummary,
+  ArchiveScheduleMode,
+  ArchiveTargetFilePreview,
   ArchivedActivityRecord,
   ArchivedBudgetRequestRecord,
   BudgetRequest,
@@ -109,8 +111,9 @@ const ARCHIVE_META_RAM_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours RAM TTL (ArchiveM
 const ARCHIVE_META_SHARED_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours Firestore TTL (invalidated immediately on executeArchiveOperation)
 const ARCHIVE_READ_RAM_TTL_MS = 10 * 60 * 1000;
 const USERS_SUBORDINATE_TTL_MS = 5 * 60 * 1000;
-const CHUNK_MAX_ROWS = 400;
-const CHUNK_MAX_BYTES = 220 * 1024;
+const CHUNK_MAX_ROWS = 2_500;
+const CHUNK_MAX_BYTES = 1_500 * 1024; // ~1.5 MB per Sheets write request (reduces write quota usage by ~6-7x)
+const CHUNK_PACING_DELAY_MS = 250;
 const TRANSIENT_STATUS_CODES = new Set([429, 500, 502, 503, 504]);
 
 const archiveSummaryRamCache = new Map<string, { summary: ArchiveRollupSummary; cachedAt: number }>();
@@ -309,6 +312,79 @@ function getAgeDays(dateMs: number | null, todayMidnightUtcMs: number): number {
   return Math.floor((todayMidnightUtcMs - dateMs) / 86_400_000);
 }
 
+function utcDayMsToYmd(ms: number): string {
+  const d = new Date(ms);
+  const y = d.getUTCFullYear();
+  const m = String(d.getUTCMonth() + 1).padStart(2, '0');
+  const day = String(d.getUTCDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+function utcDayMsToYear(ms: number): string {
+  return String(new Date(ms).getUTCFullYear());
+}
+
+function normalizePlatForArchive(raw: unknown): string {
+  return String(raw || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+}
+
+function isTruthySheetFlag(raw: unknown): boolean {
+  const v = String(raw ?? '').trim().toUpperCase();
+  return v === 'TRUE' || v === '1' || v === 'YES' || v === 'YA';
+}
+
+interface ArchiveOperationOptions {
+  mode?: ArchiveScheduleMode;
+  targetYear?: number;
+}
+
+interface ResolvedArchiveOptions {
+  mode: ArchiveScheduleMode;
+  minAgeDays: number;
+  targetYear?: number;
+  cutoffDate: string;
+  todayMidnightUtcMs: number;
+  currentYearStr: string;
+}
+
+function resolveArchiveOptions(
+  minAgeDays: number,
+  options?: ArchiveOperationOptions
+): ResolvedArchiveOptions {
+  const nowParts = getJakartaNowParts();
+  const mode: ArchiveScheduleMode = options?.mode === 'ANNUAL' ? 'ANNUAL' : 'BIMONTHLY';
+
+  if (mode === 'ANNUAL') {
+    const fallbackYear = parseInt(nowParts.year, 10) || new Date().getUTCFullYear();
+    const safeYear =
+      typeof options?.targetYear === 'number' &&
+      Number.isInteger(options.targetYear) &&
+      options.targetYear >= 2020 &&
+      options.targetYear <= 2100
+        ? options.targetYear
+        : fallbackYear;
+    return {
+      mode: 'ANNUAL',
+      minAgeDays: 0,
+      targetYear: safeYear,
+      cutoffDate: `${safeYear}-12-31`,
+      todayMidnightUtcMs: nowParts.todayMidnightUtcMs,
+      currentYearStr: nowParts.year
+    };
+  }
+
+  const safeDays = Math.max(1, Math.min(3650, Math.floor(minAgeDays || 60)));
+  const { cutoffDate, todayMidnightUtcMs } = computeCutoffYmd(safeDays);
+  return {
+    mode: 'BIMONTHLY',
+    minAgeDays: safeDays,
+    targetYear: undefined,
+    cutoffDate,
+    todayMidnightUtcMs,
+    currentYearStr: nowParts.year
+  };
+}
+
 // Locked BBM Duren Sawit exclusion helpers (identical to AGENTS.md & DashboardStats.tsx)
 function isBbmDurenSawitRequest(req: { id?: string; siteId?: string; keterangan?: string }): boolean {
   const uid = String(req.id || '').trim().toUpperCase();
@@ -356,10 +432,30 @@ async function fetchWithRetry(
       ...init,
       signal: AbortSignal.timeout(timeoutMs)
     });
-    if (!TRANSIENT_STATUS_CODES.has(res.status) || attempt >= maxRetries) {
+    const effectiveMaxRetries = res.status === 429 ? Math.max(maxRetries, 4) : maxRetries;
+    if (!TRANSIENT_STATUS_CODES.has(res.status) || attempt >= effectiveMaxRetries) {
       return res;
     }
-    const delayMs = attempt === 0 ? 600 : 1500;
+
+    let delayMs: number;
+    if (res.status === 429) {
+      const retryAfterRaw = res.headers.get('retry-after');
+      const retryAfterSec = retryAfterRaw ? Number(retryAfterRaw) : NaN;
+      if (Number.isFinite(retryAfterSec) && retryAfterSec > 0 && retryAfterSec <= 45) {
+        delayMs = Math.ceil(retryAfterSec * 1000) + 300;
+      } else {
+        const schedule = [3_000, 6_000, 12_000, 20_000];
+        const base = schedule[Math.min(attempt, schedule.length - 1)];
+        delayMs = base + Math.floor(Math.random() * 600);
+      }
+      console.warn(
+        `[ArchiveService] Google API HTTP 429 rate-limited; waiting ${delayMs}ms before retry ${attempt + 1}/${effectiveMaxRetries}`
+      );
+    } else {
+      const schedule = [800, 2_000, 4_000, 7_000];
+      delayMs = schedule[Math.min(attempt, schedule.length - 1)];
+    }
+
     attempt++;
     await new Promise(resolve => setTimeout(resolve, delayMs));
   }
@@ -560,7 +656,7 @@ async function appendRowsChunked(
 ): Promise<void> {
   if (rows.length === 0) return;
 
-  // Partition into bounded chunks (<= 400 rows and <= 220 KB per request)
+  // Partition into large bounded chunks (<= 2,500 rows and <= 1.5 MB per request) to stay well within Sheets write quota
   const chunks: any[][][] = [];
   let current: any[][] = [];
   let bytes = 64;
@@ -579,7 +675,8 @@ async function appendRowsChunked(
 
   const maxCols = rows.reduce((m, r) => Math.max(m, Array.isArray(r) ? r.length : 0), 1);
 
-  for (const chunk of chunks) {
+  for (let cIdx = 0; cIdx < chunks.length; cIdx++) {
+    const chunk = chunks[cIdx];
     const url = `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodeURIComponent(
       `${tabTitle}!A1`
     )}:append?valueInputOption=RAW&insertDataOption=INSERT_ROWS`;
@@ -598,7 +695,8 @@ async function appendRowsChunked(
             values: chunk
           })
         },
-        25_000
+        45_000,
+        4
       );
 
     let res = await doPost();
@@ -613,7 +711,71 @@ async function appendRowsChunked(
       const errText = await res.text().catch(() => '');
       throw new Error(`Gagal menulis data ke tab arsip "${tabTitle}" [${res.status}]: ${errText.slice(0, 240)}`);
     }
+
+    if (cIdx === chunks.length - 1) {
+      // Non-fatal trailing buffer check on the last chunk so archive tabs keep >= 200 empty rows below data
+      try {
+        const appendJson: any = await res.clone().json().catch(() => null);
+        const updatedRange = String(appendJson?.updates?.updatedRange || '');
+        const endPart = updatedRange.includes('!') ? updatedRange.split('!').pop()?.split(':').pop() || '' : '';
+        const endMatch = endPart.match(/[A-Z]+(\d+)/i);
+        const endRow = endMatch ? parseInt(endMatch[1], 10) : 0;
+        if (Number.isFinite(endRow) && endRow >= 1) {
+          await ensureGridCapacity(token, spreadsheetId, tabTitle, endRow + 200, maxCols).catch(() => {});
+        }
+      } catch {}
+    }
+
+    if (cIdx < chunks.length - 1) {
+      await new Promise(resolve => setTimeout(resolve, CHUNK_PACING_DELAY_MS));
+    }
   }
+}
+
+async function getExistingIdsInArchiveTabs(
+  token: string,
+  archiveSpreadsheetId: string,
+  tabTitles: string[]
+): Promise<Map<string, Set<string>>> {
+  const out = new Map<string, Set<string>>();
+  const uniqueTabs = Array.from(new Set(tabTitles.filter(Boolean)));
+  if (uniqueTabs.length === 0) return out;
+
+  const qs = uniqueTabs.map(t => `ranges=${encodeURIComponent(`${t}!A:A`)}`).join('&');
+  const res = await fetchWithRetry(
+    `https://sheets.googleapis.com/v4/spreadsheets/${archiveSpreadsheetId}/values:batchGet?${qs}`,
+    {
+      cache: 'no-store',
+      headers: { Authorization: `Bearer ${token}` }
+    },
+    20_000,
+    1
+  );
+  if (!res.ok) return out;
+  const json: any = await res.json().catch(() => null);
+  const valueRanges: any[] = Array.isArray(json?.valueRanges) ? json.valueRanges : [];
+  uniqueTabs.forEach((tab, idx) => {
+    const colA: any[][] = Array.isArray(valueRanges[idx]?.values) ? valueRanges[idx].values : [];
+    const set = new Set<string>();
+    for (let i = 1; i < colA.length; i++) {
+      const id = String(colA[i]?.[0] || '').trim().toUpperCase();
+      if (id) set.add(id);
+    }
+    out.set(tab, set);
+  });
+  return out;
+}
+
+function filterOutAlreadyArchivedRows(
+  rows: any[][],
+  existingIds?: Set<string>
+): any[][] {
+  if (!existingIds || existingIds.size === 0) return rows;
+  return rows.filter(row => {
+    const id = String(row?.[0] || '').trim().toUpperCase();
+    if (!id) return true;
+    return !existingIds.has(id);
+  });
 }
 
 async function verifyWrittenRowsInArchive(
@@ -685,7 +847,7 @@ async function compactActiveTabSafely(
   );
   const lastColLetter = colIndexToLetter(Math.max(width - 1, 0));
 
-  await ensureGridCapacity(token, spreadsheetId, tabTitle, allOutputRows.length + 20, width);
+  await ensureGridCapacity(token, spreadsheetId, tabTitle, allOutputRows.length + 200, width);
 
   // Write in bounded chunks starting at row 1
   let startRow = 1;
@@ -727,13 +889,17 @@ async function compactActiveTabSafely(
           values: chunk
         })
       },
-      25_000
+      45_000,
+      4
     );
     if (!putRes.ok) {
       const errText = await putRes.text().catch(() => '');
       throw new Error(`Gagal memadatkan tab "${tabTitle}" (${range}) [${putRes.status}]: ${errText.slice(0, 220)}`);
     }
     startRow = endRow + 1;
+    if (idx < allOutputRows.length) {
+      await new Promise(resolve => setTimeout(resolve, CHUNK_PACING_DELAY_MS));
+    }
   }
 
   // Clear trailing old rows (strictly row >= 2)
@@ -751,7 +917,9 @@ async function compactActiveTabSafely(
           'Content-Type': 'application/json'
         },
         body: JSON.stringify({})
-      }
+      },
+      30_000,
+      4
     );
     if (!clearRes.ok) {
       const errText = await clearRes.text().catch(() => '');
@@ -819,7 +987,7 @@ async function createOrReuseArchiveSpreadsheet(
     }
   }
 
-  // 2. Create a fresh Google Spreadsheet inside Folder Utama (same parent folder as Master Spreadsheet, or driveFolderId).
+  // 2. Discover parent Folder Utama candidates (same parent folder as Master Spreadsheet, or driveFolderId).
   //    Archive spreadsheets stay in Folder Utama and are mirrored into the Backup Folder by Backup Database.
   const serverCfg = readServerConfig();
   const masterParents = await resolveMasterParentFolderIds(token, masterSpreadsheetId);
@@ -830,6 +998,39 @@ async function createOrReuseArchiveSpreadsheet(
   const folderCandidates = Array.from(
     new Set([...masterParents, mainDriveFolderId].filter(Boolean))
   );
+
+  // 2b. Check Google Drive Folder Utama for an existing archive file with the exact same targetFileName
+  //     (prevents creating duplicate Drive files if a previous run was interrupted before writing ArchiveMeta).
+  const escapedName = targetFileName.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+  for (const parentFolderId of folderCandidates) {
+    try {
+      const q = `name = '${escapedName}' and mimeType = 'application/vnd.google-apps.spreadsheet' and trashed = false and '${parentFolderId}' in parents`;
+      const searchUrl = `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(
+        q
+      )}&orderBy=modifiedTime%20desc&pageSize=3&fields=files(id,name,webViewLink)&supportsAllDrives=true&includeItemsFromAllDrives=true`;
+      const searchRes = await fetchWithRetry(
+        searchUrl,
+        { cache: 'no-store', headers: { Authorization: `Bearer ${token}` } },
+        15_000,
+        2
+      );
+      if (searchRes.ok) {
+        const searchJson: any = await searchRes.json().catch(() => null);
+        const found = Array.isArray(searchJson?.files) ? searchJson.files[0] : null;
+        const foundId = String(found?.id || '').trim();
+        if (foundId) {
+          return {
+            spreadsheetId: foundId,
+            fileName: String(found?.name || targetFileName),
+            webUrl: String(found?.webViewLink || `https://docs.google.com/spreadsheets/d/${foundId}/edit`),
+            reused: true
+          };
+        }
+      }
+    } catch {
+      // Fall through to creation if Drive lookup transiently fails
+    }
+  }
 
   let createdId = '';
   let lastErr = '';
@@ -931,11 +1132,17 @@ function parseArchiveMetaRows(rows: any[][]): ArchiveBatchMeta[] {
     const rawZeroDiff = String(getCell(row, colMap, ['zerodiffverified'], 17) || '').trim().toUpperCase();
     const rawStatus = String(getCell(row, colMap, ['status'], 18) || 'COMPLETED').trim().toUpperCase();
 
+    const rawMinAgeCell = getCell(row, colMap, ['minagedays'], 3);
+    const parsedMinAgeDays =
+      rawMinAgeCell === '' || rawMinAgeCell === null || rawMinAgeCell === undefined
+        ? 60
+        : Math.max(0, Math.round(parseNumeric(rawMinAgeCell)));
+
     batches.push({
       archiveId,
       type,
       cutoffDate: String(getCell(row, colMap, ['cutoffdate'], 2) || '').trim(),
-      minAgeDays: Math.max(1, Math.round(parseNumeric(getCell(row, colMap, ['minagedays'], 3)) || 60)),
+      minAgeDays: parsedMinAgeDays,
       executedAt: String(getCell(row, colMap, ['executedat'], 4) || '').trim(),
       executedBy: String(getCell(row, colMap, ['executedby'], 5) || '').trim(),
       archiveSpreadsheetId: String(getCell(row, colMap, ['archivespreadsheetid'], 6) || '').trim(),
@@ -1166,147 +1373,369 @@ export async function getArchiveSummary(
 }
 
 // ---------------------------------------------------------------------------
-// NON-FINANCIAL ARCHIVE (Activity, ResetDeviceLog > 60d)
+// NON-FINANCIAL ARCHIVE (Bi-Monthly >60d OR Annual Target Year + Active UID Activity Protection)
 // ---------------------------------------------------------------------------
 
+interface NonFinancialYearBucket {
+  year: string;
+  fileName: string;
+  existingArchiveSpreadsheetId?: string;
+  activityRows: any[][];
+  activityExpectedIds: string[];
+  resetDeviceLogRows: any[][];
+  resetDeviceLogExpectedIds: string[];
+}
+
 interface NonFinancialPlan {
+  mode: ArchiveScheduleMode;
+  targetYear?: number;
+  minAgeDays: number;
   cutoffDate: string;
   targetFileName: string;
   existingArchiveSpreadsheetId?: string;
+  yearBuckets: NonFinancialYearBucket[];
+  protectedActivityCount: number;
+  protectedActiveUidCount: number;
   tabs: {
-    activity: { exists: boolean; header: any[]; oldLen: number; toArchive: any[][]; toKeep: any[][]; expectedIds: string[] };
-    resetDeviceLog: { exists: boolean; header: any[]; oldLen: number; toArchive: any[][]; toKeep: any[][]; expectedIds: string[] };
+    activity: { exists: boolean; header: any[]; oldLen: number; toArchiveCount: number; toKeep: any[][] };
+    resetDeviceLog: { exists: boolean; header: any[]; oldLen: number; toArchiveCount: number; toKeep: any[][] };
   };
   preview: ArchivePreviewResult;
+}
+
+function buildActiveUidActivityProtection(
+  pengRaw: any[][] | undefined,
+  lapRaw: any[][] | undefined
+): {
+  activeUidCount: number;
+  protectedUserDateKeys: Set<string>;
+  protectedPlatMinDateMs: Map<string, number>;
+  protectedBackupPlatMinDateMs: Map<string, number>;
+} {
+  const activeUidOwnerByUpper = new Map<string, string>();
+  const protectedUserDateKeys = new Set<string>();
+  const protectedPlatMinDateMs = new Map<string, number>();
+  const protectedBackupPlatMinDateMs = new Map<string, number>();
+
+  if (Array.isArray(pengRaw) && pengRaw.length > 1) {
+    const pengHeader = Array.isArray(pengRaw[0]) && pengRaw[0].length > 0 ? pengRaw[0] : PENGAJUAN_DEFAULT_HEADERS;
+    const pengColMap = buildHeaderIndexMap(pengHeader);
+
+    for (let i = 1; i < pengRaw.length; i++) {
+      const row = pengRaw[i];
+      if (!Array.isArray(row) || row.every(c => String(c ?? '').trim() === '')) continue;
+
+      const id = String(getCell(row, pengColMap, ['uid', 'id'], 0) || '').trim();
+      if (!id || isSyntheticCarryForwardId(id)) continue;
+
+      const status = String(getCell(row, pengColMap, ['status'], 7) || '').trim().toUpperCase();
+      if (status === RequestStatus.CLOSED || status === RequestStatus.CANCELLED) continue;
+
+      const idUpper = id.toUpperCase();
+      const userEmail = String(getCell(row, pengColMap, ['useremail', 'email'], 1) || '').trim().toLowerCase();
+      activeUidOwnerByUpper.set(idUpper, userEmail);
+
+      // Protect Activity on header TanggalPemakaian for active UIDs (in case user has not entered usage items yet)
+      if (userEmail) {
+        const headerDateMs = parseAnyDateToUtcDayMs(getCell(row, pengColMap, ['tanggalpemakaian'], 3));
+        if (headerDateMs !== null) {
+          protectedUserDateKeys.add(`${userEmail}|${utcDayMsToYmd(headerDateMs)}`);
+        }
+      }
+    }
+  }
+
+  if (Array.isArray(lapRaw) && lapRaw.length > 1 && activeUidOwnerByUpper.size > 0) {
+    const lapHeader = Array.isArray(lapRaw[0]) && lapRaw[0].length > 0 ? lapRaw[0] : LAPORAN_DEFAULT_HEADERS;
+    const lapColMap = buildHeaderIndexMap(lapHeader);
+
+    for (let i = 1; i < lapRaw.length; i++) {
+      const row = lapRaw[i];
+      if (!Array.isArray(row) || row.every(c => String(c ?? '').trim() === '')) continue;
+
+      const reqUidUpper = String(getCell(row, lapColMap, ['uid', 'requestid', 'requestuid'], 1) || '').trim().toUpperCase();
+      if (!reqUidUpper || !activeUidOwnerByUpper.has(reqUidUpper)) continue;
+
+      const ownerEmail = activeUidOwnerByUpper.get(reqUidUpper) || '';
+      const itemDateMs =
+        parseAnyDateToUtcDayMs(getCell(row, lapColMap, ['tanggalpenggunaan'], 2)) ??
+        parseAnyDateToUtcDayMs(getCell(row, lapColMap, ['timestamp'], 12)) ??
+        parseAnyDateToUtcDayMs(getCell(row, lapColMap, ['updatedat'], 11));
+
+      if (itemDateMs !== null) {
+        if (ownerEmail) {
+          protectedUserDateKeys.add(`${ownerEmail}|${utcDayMsToYmd(itemDateMs)}`);
+        }
+
+        // Also protect BBM / Genset ReviewBbmActivityModal activity logs by PlatNomor from item date onwards
+        const isBbm = isTruthySheetFlag(getCell(row, lapColMap, ['isbbm'], 13));
+        const plat = normalizePlatForArchive(getCell(row, lapColMap, ['platnomorkendaraan', 'platnomor'], 14));
+        const isGenset = isTruthySheetFlag(getCell(row, lapColMap, ['isgenset'], 15));
+
+        if (isBbm && plat) {
+          const targetMap = isGenset ? protectedBackupPlatMinDateMs : protectedPlatMinDateMs;
+          const prevMin = targetMap.get(plat);
+          if (prevMin === undefined || itemDateMs < prevMin) {
+            targetMap.set(plat, itemDateMs);
+          }
+        }
+      }
+    }
+  }
+
+  return {
+    activeUidCount: activeUidOwnerByUpper.size,
+    protectedUserDateKeys,
+    protectedPlatMinDateMs,
+    protectedBackupPlatMinDateMs
+  };
 }
 
 async function computeNonFinancialPlan(
   token: string,
   spreadsheetId: string,
-  minAgeDays: number
+  minAgeDays: number,
+  options?: ArchiveOperationOptions
 ): Promise<NonFinancialPlan> {
-  const { cutoffDate, todayMidnightUtcMs } = computeCutoffYmd(minAgeDays);
-  const { year } = getJakartaNowParts();
-  const targetFileName = `DIOMS_ARSIP_NON_FINANSIAL_${year}`;
+  const resolved = resolveArchiveOptions(minAgeDays, options);
+  const defaultYearStr = resolved.mode === 'ANNUAL' ? String(resolved.targetYear) : resolved.currentYearStr;
 
   const existingSummary = await getArchiveSummary(spreadsheetId, true);
-  const existingBatch = existingSummary.batches.find(
-    b => b.status === 'COMPLETED' && b.type === 'NON_FINANCIAL' && b.archiveFileName === targetFileName
-  );
+  const findExistingNonFinBatchId = (fileName: string) =>
+    existingSummary.batches.find(
+      b => b.status === 'COMPLETED' && b.type === 'NON_FINANCIAL' && b.archiveFileName === fileName
+    )?.archiveSpreadsheetId;
 
   const tabsMeta = await getSpreadsheetTabsMeta(token, spreadsheetId);
   const titleMap = new Map(tabsMeta.map(t => [t.title.toLowerCase(), t.title]));
 
   const actTab = titleMap.get('activity');
   const resetTab = titleMap.get('resetdevicelog');
-  const tabsToRead = [actTab, resetTab].filter((x): x is string => Boolean(x));
+  const pengTab = titleMap.get('pengajuan');
+  const lapTab = titleMap.get('laporan');
+  const tabsToRead = [actTab, resetTab, pengTab, lapTab].filter((x): x is string => Boolean(x));
 
   const rawByTab = await batchGetTabsRaw(token, spreadsheetId, tabsToRead);
 
-  const partitionByDate = (
-    rawRows: any[][] | undefined,
-    defaultHeaders: string[],
-    idKeys: string[],
-    dateKeys: string[],
-    fallbackIdIdx: number,
-    fallbackDateIdxs: number[]
-  ) => {
-    if (!rawRows || rawRows.length === 0) {
-      return { exists: false, header: defaultHeaders, oldLen: 0, toArchive: [], toKeep: [], expectedIds: [] };
+  // Build active UID protection maps (protects Activity rows needed by Manager & Finance review)
+  const activeProtection = buildActiveUidActivityProtection(
+    pengTab ? rawByTab[pengTab] : undefined,
+    lapTab ? rawByTab[lapTab] : undefined
+  );
+
+  const bucketsByYear = new Map<string, NonFinancialYearBucket>();
+  const getOrCreateBucket = (y: string): NonFinancialYearBucket => {
+    let bucket = bucketsByYear.get(y);
+    if (!bucket) {
+      const fileName = `DIOMS_ARSIP_NON_FINANSIAL_${y}`;
+      bucket = {
+        year: y,
+        fileName,
+        existingArchiveSpreadsheetId: findExistingNonFinBatchId(fileName),
+        activityRows: [],
+        activityExpectedIds: [],
+        resetDeviceLogRows: [],
+        resetDeviceLogExpectedIds: []
+      };
+      bucketsByYear.set(y, bucket);
     }
-    const header = Array.isArray(rawRows[0]) && rawRows[0].length > 0 ? rawRows[0] : defaultHeaders;
-    const colMap = buildHeaderIndexMap(header);
-    const toArchive: any[][] = [];
-    const toKeep: any[][] = [];
-    const expectedIds: string[] = [];
-
-    for (let i = 1; i < rawRows.length; i++) {
-      const row = rawRows[i];
-      if (!Array.isArray(row) || row.every(c => String(c ?? '').trim() === '')) continue;
-
-      let dateMs: number | null = null;
-      for (let k = 0; k < dateKeys.length; k++) {
-        const val = getCell(row, colMap, [dateKeys[k]], fallbackDateIdxs[k] ?? -1);
-        const parsed = parseAnyDateToUtcDayMs(val);
-        if (parsed !== null) {
-          dateMs = parsed;
-          break;
-        }
-      }
-
-      const ageDays = getAgeDays(dateMs, todayMidnightUtcMs);
-      if (ageDays > minAgeDays) {
-        toArchive.push(row);
-        const idVal = String(getCell(row, colMap, idKeys, fallbackIdIdx) || '').trim();
-        if (idVal) expectedIds.push(idVal);
-      } else {
-        toKeep.push(row);
-      }
-    }
-
-    return {
-      exists: true,
-      header,
-      oldLen: rawRows.length,
-      toArchive,
-      toKeep,
-      expectedIds
-    };
+    return bucket;
   };
 
-  const activity = partitionByDate(
-    actTab ? rawByTab[actTab] : undefined,
-    ACTIVITY_DEFAULT_HEADERS,
-    ['activityid', 'id'],
-    ['tanggal', 'createdat', 'timestamp'],
-    0,
-    [2, 3, 18]
-  );
+  const isDateEligible = (dateMs: number | null): boolean => {
+    if (dateMs === null) return false;
+    if (resolved.mode === 'ANNUAL') {
+      return utcDayMsToYear(dateMs) === String(resolved.targetYear) && dateMs <= resolved.todayMidnightUtcMs;
+    }
+    return getAgeDays(dateMs, resolved.todayMidnightUtcMs) > resolved.minAgeDays;
+  };
 
-  const resetDeviceLog = partitionByDate(
-    resetTab ? rawByTab[resetTab] : undefined,
-    RESET_DEVICE_LOG_DEFAULT_HEADERS,
-    ['logid', 'id'],
-    ['timestamp'],
-    0,
-    [1]
-  );
+  // Partition Activity with Active UID Protection
+  const actRaw = actTab ? rawByTab[actTab] : undefined;
+  const actExists = Boolean(actRaw && actRaw.length > 0);
+  const actHeader =
+    actRaw && Array.isArray(actRaw[0]) && actRaw[0].length > 0 ? actRaw[0] : ACTIVITY_DEFAULT_HEADERS;
+  const actColMap = buildHeaderIndexMap(actHeader);
+  const actToKeep: any[][] = [];
+  let actToArchiveCount = 0;
+  let protectedActivityCount = 0;
 
-  const totalRowsToArchive = activity.toArchive.length + resetDeviceLog.toArchive.length;
+  if (actRaw && actRaw.length > 1) {
+    for (let i = 1; i < actRaw.length; i++) {
+      const row = actRaw[i];
+      if (!Array.isArray(row) || row.every(c => String(c ?? '').trim() === '')) continue;
+
+      const dateMs =
+        parseAnyDateToUtcDayMs(getCell(row, actColMap, ['tanggal'], 2)) ??
+        parseAnyDateToUtcDayMs(getCell(row, actColMap, ['createdat'], 3)) ??
+        parseAnyDateToUtcDayMs(getCell(row, actColMap, ['timestamp'], 18));
+
+      if (!isDateEligible(dateMs) || dateMs === null) {
+        actToKeep.push(row);
+        continue;
+      }
+
+      // Check Active UID Activity Protection (Rule 1: UserEmail + Tanggal; Rule 2: Active BBM PlatNomor)
+      const actEmail = String(getCell(row, actColMap, ['useremail', 'email'], 1) || '').trim().toLowerCase();
+      const actYmd = utcDayMsToYmd(dateMs);
+      const actPlat = normalizePlatForArchive(getCell(row, actColMap, ['platnomor'], 20));
+      const actIsBackup = isTruthySheetFlag(getCell(row, actColMap, ['isbackup'], 21));
+
+      const matchedByUserDate = Boolean(
+        actEmail && activeProtection.protectedUserDateKeys.has(`${actEmail}|${actYmd}`)
+      );
+      const minNonBackupMs = actPlat ? activeProtection.protectedPlatMinDateMs.get(actPlat) : undefined;
+      const matchedByVehiclePlat = minNonBackupMs !== undefined && dateMs >= minNonBackupMs;
+      const minBackupMs =
+        actIsBackup && actPlat ? activeProtection.protectedBackupPlatMinDateMs.get(actPlat) : undefined;
+      const matchedByBackupPlat = minBackupMs !== undefined && dateMs >= minBackupMs;
+
+      if (matchedByUserDate || matchedByVehiclePlat || matchedByBackupPlat) {
+        actToKeep.push(row);
+        protectedActivityCount++;
+        continue;
+      }
+
+      const rowYear = utcDayMsToYear(dateMs);
+      const bucket = getOrCreateBucket(rowYear);
+      bucket.activityRows.push(row);
+      const idVal = String(getCell(row, actColMap, ['activityid', 'id'], 0) || '').trim();
+      if (idVal) bucket.activityExpectedIds.push(idVal);
+      actToArchiveCount++;
+    }
+  }
+
+  // Partition ResetDeviceLog
+  const resetRaw = resetTab ? rawByTab[resetTab] : undefined;
+  const resetExists = Boolean(resetRaw && resetRaw.length > 0);
+  const resetHeader =
+    resetRaw && Array.isArray(resetRaw[0]) && resetRaw[0].length > 0
+      ? resetRaw[0]
+      : RESET_DEVICE_LOG_DEFAULT_HEADERS;
+  const resetColMap = buildHeaderIndexMap(resetHeader);
+  const resetToKeep: any[][] = [];
+  let resetToArchiveCount = 0;
+
+  if (resetRaw && resetRaw.length > 1) {
+    for (let i = 1; i < resetRaw.length; i++) {
+      const row = resetRaw[i];
+      if (!Array.isArray(row) || row.every(c => String(c ?? '').trim() === '')) continue;
+
+      const dateMs = parseAnyDateToUtcDayMs(getCell(row, resetColMap, ['timestamp'], 1));
+      if (!isDateEligible(dateMs) || dateMs === null) {
+        resetToKeep.push(row);
+        continue;
+      }
+
+      const rowYear = utcDayMsToYear(dateMs);
+      const bucket = getOrCreateBucket(rowYear);
+      bucket.resetDeviceLogRows.push(row);
+      const idVal = String(getCell(row, resetColMap, ['logid', 'id'], 0) || '').trim();
+      if (idVal) bucket.resetDeviceLogExpectedIds.push(idVal);
+      resetToArchiveCount++;
+    }
+  }
+
+  const yearBuckets = Array.from(bucketsByYear.values()).sort((a, b) => a.year.localeCompare(b.year));
+  const totalRowsToArchive = actToArchiveCount + resetToArchiveCount;
+
+  const targetFiles: ArchiveTargetFilePreview[] = yearBuckets.map(b => ({
+    year: b.year,
+    fileName: b.fileName,
+    existingArchiveSpreadsheetId: b.existingArchiveSpreadsheetId,
+    totalRows: b.activityRows.length + b.resetDeviceLogRows.length,
+    rowCounts: {
+      activity: b.activityRows.length,
+      resetDeviceLog: b.resetDeviceLogRows.length
+    }
+  }));
+
+  const primaryFileName =
+    targetFiles.length === 1
+      ? targetFiles[0].fileName
+      : targetFiles.length > 1
+        ? targetFiles.map(t => t.fileName).join(', ')
+        : `DIOMS_ARSIP_NON_FINANSIAL_${defaultYearStr}`;
+  const primaryExistingId =
+    targetFiles.length === 1
+      ? targetFiles[0].existingArchiveSpreadsheetId
+      : findExistingNonFinBatchId(`DIOMS_ARSIP_NON_FINANSIAL_${defaultYearStr}`);
+
+  const warnings: string[] = [];
+  if (protectedActivityCount > 0) {
+    warnings.push(
+      `${protectedActivityCount.toLocaleString('id-ID')} baris Activity otomatis dipertahankan di database aktif karena masih terkait dengan ${activeProtection.activeUidCount.toLocaleString('id-ID')} UID Pengajuan Aktif (agar review Manager & Finance tidak terkendala).`
+    );
+  }
+  if (targetFiles.length > 1) {
+    warnings.push(
+      `Data Non-Finansial mencakup ${targetFiles.length} tahun transaksi (${targetFiles.map(t => t.year).join(', ')}) dan akan dipisahkan otomatis ke masing-masing file arsip tahunan.`
+    );
+  }
+  if (totalRowsToArchive === 0) {
+    warnings.push(
+      resolved.mode === 'ANNUAL'
+        ? `Belum ada data Non-Finansial tahun ${resolved.targetYear} yang memenuhi kriteria pengarsipan (seluruh data mungkin sudah diarsipkan atau masih terkait UID aktif).`
+        : `Belum ada data Non-Finansial yang berusia lebih dari ${resolved.minAgeDays} hari (sebelum ${resolved.cutoffDate}).`
+    );
+  }
 
   const preview: ArchivePreviewResult = {
     type: 'NON_FINANCIAL',
+    mode: resolved.mode,
+    targetYear: resolved.targetYear,
     spreadsheetId,
-    minAgeDays,
-    cutoffDate,
-    targetFileName,
-    existingArchiveSpreadsheetId: existingBatch?.archiveSpreadsheetId,
+    minAgeDays: resolved.minAgeDays,
+    cutoffDate: resolved.cutoffDate,
+    targetFileName: primaryFileName,
+    existingArchiveSpreadsheetId: primaryExistingId,
+    targetFiles,
     totalRowsToArchive,
     rowCounts: {
-      activity: activity.toArchive.length,
-      resetDeviceLog: resetDeviceLog.toArchive.length
+      activity: actToArchiveCount,
+      resetDeviceLog: resetToArchiveCount
     },
     remainingRowCounts: {
-      activity: activity.toKeep.length,
-      resetDeviceLog: resetDeviceLog.toKeep.length
+      activity: actToKeep.length,
+      resetDeviceLog: resetToKeep.length
     },
-    warnings:
-      totalRowsToArchive === 0
-        ? [`Belum ada data Non-Finansial yang berusia lebih dari ${minAgeDays} hari (sebelum ${cutoffDate}).`]
-        : []
+    protectedActivityCount,
+    protectedActiveUidCount: activeProtection.activeUidCount,
+    warnings
   };
 
   return {
-    cutoffDate,
-    targetFileName,
-    existingArchiveSpreadsheetId: existingBatch?.archiveSpreadsheetId,
-    tabs: { activity, resetDeviceLog },
+    mode: resolved.mode,
+    targetYear: resolved.targetYear,
+    minAgeDays: resolved.minAgeDays,
+    cutoffDate: resolved.cutoffDate,
+    targetFileName: primaryFileName,
+    existingArchiveSpreadsheetId: primaryExistingId,
+    yearBuckets,
+    protectedActivityCount,
+    protectedActiveUidCount: activeProtection.activeUidCount,
+    tabs: {
+      activity: {
+        exists: actExists,
+        header: actHeader,
+        oldLen: actRaw ? actRaw.length : 0,
+        toArchiveCount: actToArchiveCount,
+        toKeep: actToKeep
+      },
+      resetDeviceLog: {
+        exists: resetExists,
+        header: resetHeader,
+        oldLen: resetRaw ? resetRaw.length : 0,
+        toArchiveCount: resetToArchiveCount,
+        toKeep: resetToKeep
+      }
+    },
     preview
   };
 }
 
 // ---------------------------------------------------------------------------
-// FINANCIAL ARCHIVE (CLOSED / CANCELLED > 60d + Linked Tabs + Carry-Forward + Zero-Diff)
+// FINANCIAL ARCHIVE (Bi-Monthly >60d OR Annual Target Year + Consolidated ADJ-CF-* + Zero-Diff Rp 0)
 // ---------------------------------------------------------------------------
 
 interface ParsedPengajuanForArchive {
@@ -1320,6 +1749,7 @@ interface ParsedPengajuanForArchive {
   jumlahPengajuan: number;
   adminActionAmount: number;
   refDateMs: number | null;
+  dataYearDateMs: number | null;
   ageDays: number;
   isBbm: boolean;
   isSyntheticCarryForward: boolean;
@@ -1337,18 +1767,46 @@ interface ParsedLaporanForArchive {
   statusAdmin: string;
 }
 
+interface FinancialYearBucket {
+  year: string;
+  fileName: string;
+  existingArchiveSpreadsheetId?: string;
+  pengajuanRows: any[][];
+  pengajuanExpectedIds: string[];
+  laporanRows: any[][];
+  laporanExpectedIds: string[];
+  histRows: any[][];
+  histExpectedIds: string[];
+  katRows: any[][];
+  katExpectedIds: string[];
+  archivedClosedCount: number;
+  archivedCancelledCount: number;
+  archivedTotalPengajuan: number;
+  archivedTotalTransferred: number;
+  archivedTotalClosed: number;
+  carryForwardDelta: number;
+}
+
 interface FinancialPlan {
+  mode: ArchiveScheduleMode;
+  targetYear?: number;
+  minAgeDays: number;
   cutoffDate: string;
   targetFileName: string;
   existingArchiveSpreadsheetId?: string;
+  yearBuckets: FinancialYearBucket[];
   tabs: {
-    pengajuan: { header: any[]; oldLen: number; toArchive: any[][]; toKeep: any[][]; expectedIds: string[] };
-    laporan: { header: any[]; oldLen: number; toArchive: any[][]; toKeep: any[][]; expectedIds: string[] };
-    itemReviewHistory: { exists: boolean; header: any[]; oldLen: number; toArchive: any[][]; toKeep: any[][]; expectedIds: string[] };
-    kategoriLaporan: { exists: boolean; header: any[]; oldLen: number; toArchive: any[][]; toKeep: any[][]; expectedIds: string[] };
+    pengajuan: { header: any[]; oldLen: number; toArchiveCount: number; toKeep: any[][] };
+    laporan: { header: any[]; oldLen: number; toArchiveCount: number; toKeep: any[][] };
+    itemReviewHistory: { exists: boolean; header: any[]; oldLen: number; toArchiveCount: number; toKeep: any[][] };
+    kategoriLaporan: { exists: boolean; header: any[]; oldLen: number; toArchiveCount: number; toKeep: any[][] };
   };
   carryForwardItems: ArchiveCarryForwardPreviewItem[];
-  carryForwardTotal: number;
+  carryForwardTotal: number; // Net delta for this execution (keeps Opsi B roll-up exact)
+  existingCarryForwardRowCount: number;
+  existingCarryForwardTotal: number;
+  consolidatedCarryForwardCount: number;
+  consolidatedCarryForwardTotal: number;
   archivedTotalPengajuan: number;
   archivedTotalTransferred: number;
   archivedTotalClosed: number;
@@ -1366,6 +1824,8 @@ function buildCarryForwardSheetRow(
     cutoffDate: string;
     deltaBalance: number;
     archiveId: string;
+    mode: ArchiveScheduleMode;
+    targetYear?: number;
   }
 ): any[] {
   const colMap = buildHeaderIndexMap(header);
@@ -1384,22 +1844,27 @@ function buildCarryForwardSheetRow(
   };
 
   const ts = `${params.cutoffDate} 23:59:59`;
+  const keteranganText =
+    params.mode === 'ANNUAL' && params.targetYear
+      ? `[SALDO AWAL TAHUNAN ${params.cutoffDate}] Carry-forward saldo terkonsolidasi Tutup Buku ${params.targetYear} (${params.archiveId}) (Otomatis, Jangan Ubah)`
+      : `[SALDO AWAL ARSIP ${params.cutoffDate}] Carry-forward saldo terkonsolidasi batch ${params.archiveId} (Otomatis, Jangan Ubah)`;
+  const adminCommentText =
+    params.mode === 'ANNUAL' && params.targetYear
+      ? `Carry-forward Terkonsolidasi Tahunan ${params.targetYear} (${params.archiveId})`
+      : `Carry-forward Terkonsolidasi 2-Bulanan (${params.archiveId})`;
+
   setByKeys(['uid', 'id'], 0, params.id);
   setByKeys(['useremail', 'email'], 1, params.userEmail);
   setByKeys(['manageremail'], 2, '');
   setByKeys(['tanggalpemakaian'], 3, params.cutoffDate);
   setByKeys(['siteid'], 4, 'ADJUSTMENT');
   setByKeys(['jumlahpengajuan'], 5, 0); // 0 so totalPengajuan is never distorted by carry-forward
-  setByKeys(
-    ['keterangan'],
-    6,
-    `[SALDO AWAL ARSIP ${params.cutoffDate}] Carry-forward saldo dari batch ${params.archiveId} (Otomatis, Jangan Ubah)`
-  );
+  setByKeys(['keterangan'], 6, keteranganText);
   setByKeys(['status'], 7, RequestStatus.CLOSED);
   setByKeys(['manageractionamount'], 8, 0);
   setByKeys(['managercomment'], 9, '');
   setByKeys(['adminactionamount'], 10, Math.round(params.deltaBalance * 100) / 100);
-  setByKeys(['admincomment'], 11, `Carry-forward Arsip ${params.archiveId}`);
+  setByKeys(['admincomment'], 11, adminCommentText);
   setByKeys(['createdat'], 12, ts);
   setByKeys(['buktitransferurl'], 13, '');
   setByKeys(['buktitransferfileid'], 14, '');
@@ -1413,16 +1878,17 @@ async function computeFinancialPlan(
   token: string,
   spreadsheetId: string,
   minAgeDays: number,
-  archiveIdForRows: string
+  archiveIdForRows: string,
+  options?: ArchiveOperationOptions
 ): Promise<FinancialPlan> {
-  const { cutoffDate, todayMidnightUtcMs } = computeCutoffYmd(minAgeDays);
-  const { year } = getJakartaNowParts();
-  const targetFileName = `DIOMS_ARSIP_FINANSIAL_${year}`;
+  const resolved = resolveArchiveOptions(minAgeDays, options);
+  const defaultYearStr = resolved.mode === 'ANNUAL' ? String(resolved.targetYear) : resolved.currentYearStr;
 
   const existingSummary = await getArchiveSummary(spreadsheetId, true);
-  const existingBatch = existingSummary.batches.find(
-    b => b.status === 'COMPLETED' && b.type === 'FINANCIAL' && b.archiveFileName === targetFileName
-  );
+  const findExistingFinBatchId = (fileName: string) =>
+    existingSummary.batches.find(
+      b => b.status === 'COMPLETED' && b.type === 'FINANCIAL' && b.archiveFileName === fileName
+    )?.archiveSpreadsheetId;
 
   const tabsMeta = await getSpreadsheetTabsMeta(token, spreadsheetId);
   const titleMap = new Map(tabsMeta.map(t => [t.title.toLowerCase(), t.title]));
@@ -1470,17 +1936,19 @@ async function computeFinancialPlan(
     const jumlahPengajuan = parseNumeric(getCell(row, pengColMap, ['jumlahpengajuan'], 5));
     const adminActionAmount = parseNumeric(getCell(row, pengColMap, ['adminactionamount'], 10));
 
-    // Reference date for closing/cancellation age: latest available operational date
-    const candidateDates = [
-      parseAnyDateToUtcDayMs(getCell(row, pengColMap, ['adminactiontime'], 15)),
-      parseAnyDateToUtcDayMs(getCell(row, pengColMap, ['timestamp'], 16)),
-      parseAnyDateToUtcDayMs(getCell(row, pengColMap, ['tanggalpemakaian'], 3)),
-      parseAnyDateToUtcDayMs(getCell(row, pengColMap, ['createdat'], 12))
-    ].filter((d): d is number => d !== null);
+    const adminTimeMs = parseAnyDateToUtcDayMs(getCell(row, pengColMap, ['adminactiontime'], 15));
+    const tsMs = parseAnyDateToUtcDayMs(getCell(row, pengColMap, ['timestamp'], 16));
+    const pemakaianMs = parseAnyDateToUtcDayMs(getCell(row, pengColMap, ['tanggalpemakaian'], 3));
+    const createdMs = parseAnyDateToUtcDayMs(getCell(row, pengColMap, ['createdat'], 12));
 
-    // Use the newest date among available fields so recently closed old requests are NOT archived prematurely
+    const candidateDates = [adminTimeMs, tsMs, pemakaianMs, createdMs].filter(
+      (d): d is number => d !== null
+    );
+    // Newest date among available fields protects recently closed old requests in BIMONTHLY mode
     const refDateMs = candidateDates.length > 0 ? Math.max(...candidateDates) : null;
-    const ageDays = getAgeDays(refDateMs, todayMidnightUtcMs);
+    // Primary transaction date determines which yearly archive file (YYYY) receives this UID
+    const dataYearDateMs = pemakaianMs ?? createdMs ?? tsMs ?? adminTimeMs;
+    const ageDays = getAgeDays(refDateMs, resolved.todayMidnightUtcMs);
 
     const isBbm = isBbmDurenSawitRequest({ id, siteId, keterangan });
     if (isBbm) bbmReqIdsUpper.add(idUpper);
@@ -1498,6 +1966,7 @@ async function computeFinancialPlan(
       jumlahPengajuan,
       adminActionAmount,
       refDateMs,
+      dataYearDateMs,
       ageDays,
       isBbm,
       isSyntheticCarryForward: isSyntheticCarryForwardId(id)
@@ -1536,7 +2005,7 @@ async function computeFinancialPlan(
     }
   }
 
-  // 3. Also check latest ItemReviewHistory timestamp per UID so recently audited CLOSED UIDs are protected
+  // 3. Check latest ItemReviewHistory timestamp per UID so recently audited CLOSED UIDs are protected in BIMONTHLY
   const latestHistDateByUidUpper = new Map<string, number>();
   for (let i = 1; i < histRaw.length; i++) {
     const row = histRaw[i];
@@ -1552,29 +2021,67 @@ async function computeFinancialPlan(
     }
   }
 
-  // 4. Determine eligible Pengajuan UIDs:
-  //    - Status is CLOSED or CANCELLED
-  //    - Effective age (considering latest history & latest laporan timestamp too) > minAgeDays (60)
-  //    - Never re-archive synthetic carry-forward rows (`ADJ-CF-*`)
-  //    - Safety guard: skip anomalous CANCELLED UID that has adminActionAmount != 0 or approved non-BBM usage items
+  // 4. Separate existing ADJ-CF-* (for single-row consolidation) & determine eligible Pengajuan UIDs grouped by data year
   const archivedUidSet = new Set<string>();
+  const uidToYear = new Map<string, string>();
   const warnings: string[] = [];
   let skippedAnomalousCount = 0;
   let archivedClosedCount = 0;
   let archivedCancelledCount = 0;
 
+  const existingCfByUser = new Map<string, number>();
+  let existingCarryForwardRowCount = 0;
+  let existingCarryForwardTotal = 0;
+
   const pengToArchive: ParsedPengajuanForArchive[] = [];
-  const pengToKeep: ParsedPengajuanForArchive[] = [];
+  const pengToKeepNonCf: ParsedPengajuanForArchive[] = [];
+
+  const bucketsByYear = new Map<string, FinancialYearBucket>();
+  const getOrCreateFinBucket = (y: string): FinancialYearBucket => {
+    let bucket = bucketsByYear.get(y);
+    if (!bucket) {
+      const fileName = `DIOMS_ARSIP_FINANSIAL_${y}`;
+      bucket = {
+        year: y,
+        fileName,
+        existingArchiveSpreadsheetId: findExistingFinBatchId(fileName),
+        pengajuanRows: [],
+        pengajuanExpectedIds: [],
+        laporanRows: [],
+        laporanExpectedIds: [],
+        histRows: [],
+        histExpectedIds: [],
+        katRows: [],
+        katExpectedIds: [],
+        archivedClosedCount: 0,
+        archivedCancelledCount: 0,
+        archivedTotalPengajuan: 0,
+        archivedTotalTransferred: 0,
+        archivedTotalClosed: 0,
+        carryForwardDelta: 0
+      };
+      bucketsByYear.set(y, bucket);
+    }
+    return bucket;
+  };
 
   for (const p of parsedPengajuan) {
     if (p.isSyntheticCarryForward) {
-      pengToKeep.push(p);
+      // Collect valid ADJ-CF-* rows for single-row per-user consolidation; never archive synthetic rows!
+      if (p.userEmail && p.status !== RequestStatus.CANCELLED && !p.isBbm) {
+        existingCarryForwardRowCount++;
+        existingCarryForwardTotal += p.adminActionAmount;
+        existingCfByUser.set(p.userEmail, (existingCfByUser.get(p.userEmail) || 0) + p.adminActionAmount);
+      } else {
+        // Fallback safety: keep any malformed synthetic row untouched so Zero-Diff is guaranteed
+        pengToKeepNonCf.push(p);
+      }
       continue;
     }
 
     const isTargetStatus = p.status === RequestStatus.CLOSED || p.status === RequestStatus.CANCELLED;
     if (!isTargetStatus) {
-      pengToKeep.push(p);
+      pengToKeepNonCf.push(p);
       continue;
     }
 
@@ -1583,11 +2090,24 @@ async function computeFinancialPlan(
       p.refDateMs !== null && histDateMs !== null
         ? Math.max(p.refDateMs, histDateMs)
         : (p.refDateMs ?? histDateMs);
-    const effectiveAge = getAgeDays(effectiveDateMs, todayMidnightUtcMs);
-
-    if (effectiveAge <= minAgeDays) {
-      pengToKeep.push(p);
+    const dataDateForYearMs = p.dataYearDateMs ?? effectiveDateMs;
+    if (dataDateForYearMs === null) {
+      pengToKeepNonCf.push(p);
       continue;
+    }
+    const dataYear = utcDayMsToYear(dataDateForYearMs);
+
+    if (resolved.mode === 'ANNUAL') {
+      if (dataYear !== String(resolved.targetYear)) {
+        pengToKeepNonCf.push(p);
+        continue;
+      }
+    } else {
+      const effectiveAge = getAgeDays(effectiveDateMs, resolved.todayMidnightUtcMs);
+      if (effectiveAge <= resolved.minAgeDays) {
+        pengToKeepNonCf.push(p);
+        continue;
+      }
     }
 
     // Safety guard for anomalous CANCELLED requests with financial activity
@@ -1603,62 +2123,80 @@ async function computeFinancialPlan(
       if (hasApprovedUsage || Math.abs(p.adminActionAmount) > 0.01) {
         skippedAnomalousCount++;
         warnings.push(`UID ${p.id} (CANCELLED) dilewati karena memiliki nominal transfer/laporan disetujui.`);
-        pengToKeep.push(p);
+        pengToKeepNonCf.push(p);
         continue;
       }
     }
 
-    // Safety guard for CLOSED requests that somehow still have an unapproved non-BBM usage item? No, CLOSED can have rejected items;
-    // only APPROVED items count towards balance, which our per-user Zero-Diff check handles exactly.
     archivedUidSet.add(p.idUpper);
+    uidToYear.set(p.idUpper, dataYear);
     pengToArchive.push(p);
-    if (p.status === RequestStatus.CLOSED) archivedClosedCount++;
-    else archivedCancelledCount++;
+
+    const bucket = getOrCreateFinBucket(dataYear);
+    bucket.pengajuanRows.push(p.row);
+    bucket.pengajuanExpectedIds.push(p.id);
+    if (p.status === RequestStatus.CLOSED) {
+      archivedClosedCount++;
+      bucket.archivedClosedCount++;
+    } else {
+      archivedCancelledCount++;
+      bucket.archivedCancelledCount++;
+    }
   }
 
-  // 5. Partition linked Laporan, ItemReviewHistory, KategoriLaporan strictly by archivedUidSet
+  existingCarryForwardTotal = Math.round(existingCarryForwardTotal * 100) / 100;
+
+  // 5. Partition linked Laporan, ItemReviewHistory, KategoriLaporan strictly into parent UID's year bucket
   const lapToArchive: ParsedLaporanForArchive[] = [];
   const lapToKeep: ParsedLaporanForArchive[] = [];
-  const archivedItemIdSet = new Set<string>();
+  const archivedItemIdToYear = new Map<string, string>();
 
   for (const item of parsedLaporan) {
-    if (archivedUidSet.has(item.requestIdUpper)) {
+    const parentYear = uidToYear.get(item.requestIdUpper);
+    if (parentYear) {
       lapToArchive.push(item);
-      if (item.itemIdUpper) archivedItemIdSet.add(item.itemIdUpper);
+      if (item.itemIdUpper) archivedItemIdToYear.set(item.itemIdUpper, parentYear);
+      const bucket = getOrCreateFinBucket(parentYear);
+      bucket.laporanRows.push(item.row);
+      if (item.itemId) bucket.laporanExpectedIds.push(item.itemId);
     } else {
       lapToKeep.push(item);
     }
   }
 
-  const histToArchive: any[][] = [];
+  let histToArchiveCount = 0;
   const histToKeep: any[][] = [];
-  const histExpectedIds: string[] = [];
   for (let i = 1; i < histRaw.length; i++) {
     const row = histRaw[i];
     if (!Array.isArray(row) || row.every(c => String(c ?? '').trim() === '')) continue;
     const reqUid = String(getCell(row, histColMap, ['requestuid'], 2) || '').trim().toUpperCase();
     const itemUid = String(getCell(row, histColMap, ['itemuid'], 1) || '').trim().toUpperCase();
-    if ((reqUid && archivedUidSet.has(reqUid)) || (itemUid && archivedItemIdSet.has(itemUid))) {
-      histToArchive.push(row);
+    const targetYear = (reqUid && uidToYear.get(reqUid)) || (itemUid && archivedItemIdToYear.get(itemUid)) || '';
+    if (targetYear) {
+      const bucket = getOrCreateFinBucket(targetYear);
+      bucket.histRows.push(row);
       const hid = String(getCell(row, histColMap, ['historyid', 'id'], 0) || '').trim();
-      if (hid) histExpectedIds.push(hid);
+      if (hid) bucket.histExpectedIds.push(hid);
+      histToArchiveCount++;
     } else {
       histToKeep.push(row);
     }
   }
 
-  const katToArchive: any[][] = [];
+  let katToArchiveCount = 0;
   const katToKeep: any[][] = [];
-  const katExpectedIds: string[] = [];
   for (let i = 1; i < katRaw.length; i++) {
     const row = katRaw[i];
     if (!Array.isArray(row) || row.every(c => String(c ?? '').trim() === '')) continue;
     const itemId = String(getCell(row, katColMap, ['itemid', 'itemuid'], 1) || '').trim().toUpperCase();
     const reqUid = String(getCell(row, katColMap, ['requestuid', 'uid'], 2) || '').trim().toUpperCase();
-    if ((reqUid && archivedUidSet.has(reqUid)) || (itemId && archivedItemIdSet.has(itemId))) {
-      katToArchive.push(row);
+    const targetYear = (reqUid && uidToYear.get(reqUid)) || (itemId && archivedItemIdToYear.get(itemId)) || '';
+    if (targetYear) {
+      const bucket = getOrCreateFinBucket(targetYear);
+      bucket.katRows.push(row);
       const kid = String(getCell(row, katColMap, ['kategoriid'], 0) || '').trim();
-      if (kid) katExpectedIds.push(kid);
+      if (kid) bucket.katExpectedIds.push(kid);
+      katToArchiveCount++;
     } else {
       katToKeep.push(row);
     }
@@ -1703,7 +2241,7 @@ async function computeFinancialPlan(
 
   const beforeState = computeBalances(parsedPengajuan, parsedLaporan);
 
-  // 7. Compute per-user archived deltas & Opsi B Roll-up totals from archived subset
+  // 7. Compute per-user & per-year-bucket archived totals (strictly from real archived UIDs; NEVER old ADJ-CF-*)
   let archivedTotalPengajuan = 0;
   let archivedTotalTransferred = 0;
   let archivedTotalClosed = 0;
@@ -1713,9 +2251,13 @@ async function computeFinancialPlan(
 
   for (const p of pengToArchive) {
     if (p.status === RequestStatus.CANCELLED) continue;
+    const bucketYear = uidToYear.get(p.idUpper);
+    const bucket = bucketYear ? bucketsByYear.get(bucketYear) : undefined;
     archivedTotalPengajuan += p.jumlahPengajuan;
+    if (bucket) bucket.archivedTotalPengajuan += p.jumlahPengajuan;
     if (!p.isBbm) {
       archivedTotalTransferred += p.adminActionAmount;
+      if (bucket) bucket.archivedTotalTransferred += p.adminActionAmount;
       if (p.userEmail) {
         userArchivedTransferred.set(
           p.userEmail,
@@ -1728,7 +2270,10 @@ async function computeFinancialPlan(
   for (const it of lapToArchive) {
     if (it.statusManager !== ItemStatus.APPROVED || it.statusAdmin !== ItemStatus.APPROVED) continue;
     if (isBbmDurenSawitUsageItem(it, bbmReqIdsUpper)) continue;
+    const bucketYear = uidToYear.get(it.requestIdUpper);
+    const bucket = bucketYear ? bucketsByYear.get(bucketYear) : undefined;
     archivedTotalClosed += it.nominal;
+    if (bucket) bucket.archivedTotalClosed += it.nominal;
     const owner = reqOwnerByUidUpper.get(it.requestIdUpper) || '';
     const parentStatus = reqStatusByUidUpper.get(it.requestIdUpper) || '';
     if (owner && parentStatus !== RequestStatus.CANCELLED) {
@@ -1736,13 +2281,15 @@ async function computeFinancialPlan(
     }
   }
 
+  // 8. Consolidate ALL ADJ-CF-* into at most ONE single row per user (placed cleanly at top of active Pengajuan)
   const allAffectedUsers = new Set<string>([
+    ...existingCfByUser.keys(),
     ...userArchivedTransferred.keys(),
     ...userArchivedUsage.keys()
   ]);
 
   const carryForwardItems: ArchiveCarryForwardPreviewItem[] = [];
-  let carryForwardTotal = 0;
+  let consolidatedCarryForwardTotal = 0;
   const carryForwardSyntheticPengajuan: Array<{
     row: any[];
     idUpper: string;
@@ -1754,26 +2301,39 @@ async function computeFinancialPlan(
 
   let cfIndex = 1;
   for (const uEmail of Array.from(allAffectedUsers).sort()) {
+    const prevCf = Math.round((existingCfByUser.get(uEmail) || 0) * 100) / 100;
     const trf = userArchivedTransferred.get(uEmail) || 0;
     const use = userArchivedUsage.get(uEmail) || 0;
-    const delta = Math.round((trf - use) * 100) / 100;
-    if (Math.abs(delta) > 0.01) {
+    const batchDelta = Math.round((trf - use) * 100) / 100;
+    const consolidatedBalance = Math.round((prevCf + batchDelta) * 100) / 100;
+
+    if (Math.abs(prevCf) > 0.01 || Math.abs(batchDelta) > 0.01) {
       carryForwardItems.push({
         userEmail: uEmail,
+        previousCarryForward: prevCf,
         archivedTransferred: trf,
         archivedApprovedUsage: use,
-        deltaBalance: delta
+        deltaBalance: batchDelta,
+        consolidatedBalance: Math.abs(consolidatedBalance) > 0.01 ? consolidatedBalance : 0
       });
-      carryForwardTotal += delta;
+    }
 
-      const cfId = `ADJ-CF-${archiveIdForRows.slice(-8)}-${String(cfIndex).padStart(3, '0')}`;
+    if (Math.abs(consolidatedBalance) > 0.01) {
+      consolidatedCarryForwardTotal += consolidatedBalance;
+      const cfPrefix =
+        resolved.mode === 'ANNUAL' && resolved.targetYear
+          ? `ADJ-CF-${resolved.targetYear}-${archiveIdForRows.slice(-4)}`
+          : `ADJ-CF-${archiveIdForRows.slice(-8)}`;
+      const cfId = `${cfPrefix}-${String(cfIndex).padStart(3, '0')}`;
       cfIndex++;
       const cfRow = buildCarryForwardSheetRow(pengHeader, {
         id: cfId,
         userEmail: uEmail,
-        cutoffDate,
-        deltaBalance: delta,
-        archiveId: archiveIdForRows
+        cutoffDate: resolved.cutoffDate,
+        deltaBalance: consolidatedBalance,
+        archiveId: archiveIdForRows,
+        mode: resolved.mode,
+        targetYear: resolved.targetYear
       });
       carryForwardSyntheticPengajuan.push({
         row: cfRow,
@@ -1781,14 +2341,32 @@ async function computeFinancialPlan(
         userEmail: uEmail,
         status: RequestStatus.CLOSED,
         isBbm: false,
-        adminActionAmount: delta
+        adminActionAmount: consolidatedBalance
       });
     }
   }
 
-  // 8. Mandatory Zero-Diff Verification (Per-User AND Global)
+  consolidatedCarryForwardTotal = Math.round(consolidatedCarryForwardTotal * 100) / 100;
+  // Net delta recorded in ArchiveMeta so sum(ArchiveMeta.carryForwardTotal) === active ADJ-CF-* sum at all times
+  const netCarryForwardDelta = Math.round((consolidatedCarryForwardTotal - existingCarryForwardTotal) * 100) / 100;
+
+  // Attribute per-year bucket carryForwardDelta so multi-year ArchiveMeta rows sum EXACTLY to netCarryForwardDelta
+  const yearBuckets = Array.from(bucketsByYear.values()).sort((a, b) => a.year.localeCompare(b.year));
+  let assignedDeltaSum = 0;
+  for (let i = 0; i < yearBuckets.length; i++) {
+    const b = yearBuckets[i];
+    if (i < yearBuckets.length - 1) {
+      b.carryForwardDelta = Math.round((b.archivedTotalTransferred - b.archivedTotalClosed) * 100) / 100;
+      assignedDeltaSum += b.carryForwardDelta;
+    } else {
+      b.carryForwardDelta = Math.round((netCarryForwardDelta - assignedDeltaSum) * 100) / 100;
+    }
+  }
+  const sumBucketDeltas = Math.round(yearBuckets.reduce((acc, b) => acc + b.carryForwardDelta, 0) * 100) / 100;
+
+  // 9. Mandatory Zero-Diff Verification (Per-User, Global, AND Opsi B Roll-up Alignment)
   const afterState = computeBalances(
-    [...pengToKeep, ...carryForwardSyntheticPengajuan],
+    [...carryForwardSyntheticPengajuan, ...pengToKeepNonCf],
     lapToKeep
   );
 
@@ -1805,40 +2383,80 @@ async function computeFinancialPlan(
   }
 
   const globalSelisihDiff = Math.abs(beforeState.globalSelisih - afterState.globalSelisih);
-  const zeroDiffVerified = maxUserBalanceDiff <= 0.01 && globalSelisihDiff <= 0.01;
+  const opsiBRollupDiff =
+    pengToArchive.length > 0
+      ? Math.abs(existingCarryForwardTotal + sumBucketDeltas - consolidatedCarryForwardTotal)
+      : 0;
+  const zeroDiffVerified = maxUserBalanceDiff <= 0.01 && globalSelisihDiff <= 0.01 && opsiBRollupDiff <= 0.01;
 
   if (!zeroDiffVerified) {
     warnings.push(
-      `PERINGATAN KRITIS: Verifikasi Zero-Diff gagal (selisih user maks Rp ${maxUserBalanceDiff.toFixed(2)}, selisih global Rp ${globalSelisihDiff.toFixed(2)}). Eksekusi diblokir demi keamanan saldo.`
+      `PERINGATAN KRITIS: Verifikasi Zero-Diff gagal (selisih user maks Rp ${maxUserBalanceDiff.toFixed(2)}, selisih global Rp ${globalSelisihDiff.toFixed(2)}, selisih roll-up Rp ${opsiBRollupDiff.toFixed(2)}). Eksekusi diblokir demi keamanan saldo.`
+    );
+  }
+
+  const targetFiles: ArchiveTargetFilePreview[] = yearBuckets.map(b => ({
+    year: b.year,
+    fileName: b.fileName,
+    existingArchiveSpreadsheetId: b.existingArchiveSpreadsheetId,
+    totalRows: b.pengajuanRows.length + b.laporanRows.length + b.histRows.length + b.katRows.length,
+    rowCounts: {
+      pengajuan: b.pengajuanRows.length,
+      laporan: b.laporanRows.length,
+      itemReviewHistory: b.histRows.length,
+      kategoriLaporan: b.katRows.length
+    }
+  }));
+
+  const primaryFileName =
+    targetFiles.length === 1
+      ? targetFiles[0].fileName
+      : targetFiles.length > 1
+        ? targetFiles.map(t => t.fileName).join(', ')
+        : `DIOMS_ARSIP_FINANSIAL_${defaultYearStr}`;
+  const primaryExistingId =
+    targetFiles.length === 1
+      ? targetFiles[0].existingArchiveSpreadsheetId
+      : findExistingFinBatchId(`DIOMS_ARSIP_FINANSIAL_${defaultYearStr}`);
+
+  if (targetFiles.length > 1) {
+    warnings.push(
+      `UID Finansial mencakup ${targetFiles.length} tahun transaksi (${targetFiles.map(t => t.year).join(', ')}) dan akan dipisahkan otomatis ke masing-masing file arsip tahunan.`
     );
   }
 
   const totalRowsToArchive =
-    pengToArchive.length + lapToArchive.length + histToArchive.length + katToArchive.length;
+    pengToArchive.length + lapToArchive.length + histToArchiveCount + katToArchiveCount;
   if (pengToArchive.length === 0 && warnings.length === 0) {
     warnings.push(
-      `Belum ada UID berstatus CLOSED atau CANCELLED yang berusia lebih dari ${minAgeDays} hari (sebelum ${cutoffDate}).`
+      resolved.mode === 'ANNUAL'
+        ? `Belum ada UID berstatus CLOSED atau CANCELLED untuk tahun ${resolved.targetYear} yang dapat diarsipkan.`
+        : `Belum ada UID berstatus CLOSED atau CANCELLED yang berusia lebih dari ${resolved.minAgeDays} hari (sebelum ${resolved.cutoffDate}).`
     );
   }
 
+  // Place consolidated single ADJ-CF-* rows at the very top of active Pengajuan (start of new period)
   const finalPengToKeepRows = [
-    ...pengToKeep.map(p => p.row),
-    ...carryForwardSyntheticPengajuan.map(cf => cf.row)
+    ...carryForwardSyntheticPengajuan.map(cf => cf.row),
+    ...pengToKeepNonCf.map(p => p.row)
   ];
 
   const preview: ArchivePreviewResult = {
     type: 'FINANCIAL',
+    mode: resolved.mode,
+    targetYear: resolved.targetYear,
     spreadsheetId,
-    minAgeDays,
-    cutoffDate,
-    targetFileName,
-    existingArchiveSpreadsheetId: existingBatch?.archiveSpreadsheetId,
+    minAgeDays: resolved.minAgeDays,
+    cutoffDate: resolved.cutoffDate,
+    targetFileName: primaryFileName,
+    existingArchiveSpreadsheetId: primaryExistingId,
+    targetFiles,
     totalRowsToArchive,
     rowCounts: {
       pengajuan: pengToArchive.length,
       laporan: lapToArchive.length,
-      itemReviewHistory: histToArchive.length,
-      kategoriLaporan: katToArchive.length
+      itemReviewHistory: histToArchiveCount,
+      kategoriLaporan: katToArchiveCount
     },
     remainingRowCounts: {
       pengajuan: finalPengToKeepRows.length,
@@ -1853,7 +2471,11 @@ async function computeFinancialPlan(
     archivedTotalTransferred,
     archivedTotalClosed,
     carryForwardItems,
-    carryForwardTotal: Math.round(carryForwardTotal * 100) / 100,
+    carryForwardTotal: netCarryForwardDelta,
+    existingCarryForwardRowCount,
+    existingCarryForwardTotal,
+    consolidatedCarryForwardCount: carryForwardSyntheticPengajuan.length,
+    consolidatedCarryForwardTotal,
     zeroDiffVerified,
     maxUserBalanceDiff: Math.round(maxUserBalanceDiff * 100) / 100,
     globalSelisihBefore: Math.round(beforeState.globalSelisih * 100) / 100,
@@ -1863,43 +2485,47 @@ async function computeFinancialPlan(
   };
 
   return {
-    cutoffDate,
-    targetFileName,
-    existingArchiveSpreadsheetId: existingBatch?.archiveSpreadsheetId,
+    mode: resolved.mode,
+    targetYear: resolved.targetYear,
+    minAgeDays: resolved.minAgeDays,
+    cutoffDate: resolved.cutoffDate,
+    targetFileName: primaryFileName,
+    existingArchiveSpreadsheetId: primaryExistingId,
+    yearBuckets,
     tabs: {
       pengajuan: {
         header: pengHeader,
         oldLen: pengRaw.length,
-        toArchive: pengToArchive.map(p => p.row),
-        toKeep: finalPengToKeepRows,
-        expectedIds: pengToArchive.map(p => p.id)
+        toArchiveCount: pengToArchive.length,
+        toKeep: finalPengToKeepRows
       },
       laporan: {
         header: lapHeader,
         oldLen: lapRaw.length,
-        toArchive: lapToArchive.map(l => l.row),
-        toKeep: lapToKeep.map(l => l.row),
-        expectedIds: lapToArchive.map(l => l.itemId).filter(Boolean)
+        toArchiveCount: lapToArchive.length,
+        toKeep: lapToKeep.map(l => l.row)
       },
       itemReviewHistory: {
         exists: Boolean(histTab && histRaw.length > 0),
         header: histHeader,
         oldLen: histRaw.length,
-        toArchive: histToArchive,
-        toKeep: histToKeep,
-        expectedIds: histExpectedIds
+        toArchiveCount: histToArchiveCount,
+        toKeep: histToKeep
       },
       kategoriLaporan: {
         exists: Boolean(katTab && katRaw.length > 0),
         header: katHeader,
         oldLen: katRaw.length,
-        toArchive: katToArchive,
-        toKeep: katToKeep,
-        expectedIds: katExpectedIds
+        toArchiveCount: katToArchiveCount,
+        toKeep: katToKeep
       }
     },
     carryForwardItems,
-    carryForwardTotal: Math.round(carryForwardTotal * 100) / 100,
+    carryForwardTotal: netCarryForwardDelta,
+    existingCarryForwardRowCount,
+    existingCarryForwardTotal,
+    consolidatedCarryForwardCount: carryForwardSyntheticPengajuan.length,
+    consolidatedCarryForwardTotal,
     archivedTotalPengajuan,
     archivedTotalTransferred,
     archivedTotalClosed,
@@ -1913,21 +2539,21 @@ async function computeFinancialPlan(
 export async function previewArchiveOperation(
   type: ArchiveCategoryType,
   spreadsheetId?: string,
-  minAgeDays = 60
+  minAgeDays = 60,
+  options?: ArchiveOperationOptions
 ): Promise<ArchivePreviewResult> {
   const sid = (spreadsheetId || readServerConfig().spreadsheetId || '').trim();
   if (!sid) throw new Error('Spreadsheet ID aktif tidak ditemukan.');
-  const safeDays = Math.max(1, Math.min(3650, Math.floor(minAgeDays || 60)));
 
   const tokenRes = await getServerAccessToken();
   if (!tokenRes.token) throw new Error('Token Google server tidak tersedia.');
 
   if (type === 'NON_FINANCIAL') {
-    const plan = await computeNonFinancialPlan(tokenRes.token, sid, safeDays);
+    const plan = await computeNonFinancialPlan(tokenRes.token, sid, minAgeDays, options);
     return plan.preview;
   }
 
-  const plan = await computeFinancialPlan(tokenRes.token, sid, safeDays, 'PREVIEW');
+  const plan = await computeFinancialPlan(tokenRes.token, sid, minAgeDays, 'PREVIEW', options);
   return plan.preview;
 }
 
@@ -1935,11 +2561,11 @@ export async function executeArchiveOperation(
   type: ArchiveCategoryType,
   actorEmail: string,
   spreadsheetId?: string,
-  minAgeDays = 60
+  minAgeDays = 60,
+  options?: ArchiveOperationOptions
 ): Promise<ArchiveExecuteResult> {
   const sid = (spreadsheetId || readServerConfig().spreadsheetId || '').trim();
   if (!sid) throw new Error('Spreadsheet ID aktif tidak ditemukan.');
-  const safeDays = Math.max(1, Math.min(3650, Math.floor(minAgeDays || 60)));
 
   const lockKey = `${sid}:${type}`;
   if (activeArchiveLocks.has(lockKey)) {
@@ -1952,57 +2578,131 @@ export async function executeArchiveOperation(
     if (!tokenRes.token) throw new Error('Token Google server tidak tersedia.');
     const token = tokenRes.token;
 
-    const { timestamp: executedAt, year } = getJakartaNowParts();
+    const { timestamp: executedAt } = getJakartaNowParts();
     const rand = Math.floor(1000 + Math.random() * 9000);
-    const archiveId = `ARC-${type === 'FINANCIAL' ? 'FIN' : 'NON'}-${Date.now()}-${rand}`;
+    const baseArchiveId = `ARC-${type === 'FINANCIAL' ? 'FIN' : 'NON'}-${Date.now()}-${rand}`;
 
     const existingSummary = await getArchiveSummary(sid, true);
+    const knownBatches: ArchiveBatchMeta[] = [...existingSummary.batches];
 
     if (type === 'NON_FINANCIAL') {
-      const plan = await computeNonFinancialPlan(token, sid, safeDays);
-      if (plan.preview.totalRowsToArchive === 0) {
+      const plan = await computeNonFinancialPlan(token, sid, minAgeDays, options);
+      if (plan.preview.totalRowsToArchive === 0 || plan.yearBuckets.length === 0) {
         throw new Error(
-          `Tidak ada data Non-Finansial berusia lebih dari ${safeDays} hari untuk diarsipkan.`
+          plan.mode === 'ANNUAL'
+            ? `Tidak ada data Non-Finansial tahun ${plan.targetYear} yang dapat diarsipkan.`
+            : `Tidak ada data Non-Finansial berusia lebih dari ${plan.minAgeDays} hari untuk diarsipkan.`
         );
       }
 
-      // 1. Create or reuse archive spreadsheet in Folder Utama
-      const targetSheet = await createOrReuseArchiveSpreadsheet(token, sid, 'NON_FINANCIAL', year, existingSummary.batches);
+      const modeTag =
+        plan.mode === 'ANNUAL'
+          ? `[TAHUNAN ${plan.targetYear}]`
+          : `[2-BULANAN >${plan.minAgeDays} HARI]`;
 
-      // 2. Ensure tabs & headers in archive spreadsheet
-      const archiveTabSpecs: Array<{ title: string; headers: string[] }> = [];
-      if (plan.tabs.activity.toArchive.length > 0) {
-        archiveTabSpecs.push({ title: 'Activity', headers: plan.tabs.activity.header.map(String) });
-      }
-      if (plan.tabs.resetDeviceLog.toArchive.length > 0) {
-        archiveTabSpecs.push({ title: 'ResetDeviceLog', headers: plan.tabs.resetDeviceLog.header.map(String) });
-      }
-      await ensureTabsAndHeaders(token, targetSheet.spreadsheetId, archiveTabSpecs);
+      const createdBatches: ArchiveBatchMeta[] = [];
 
-      // 3. Copy rows to archive spreadsheet
-      if (plan.tabs.activity.toArchive.length > 0) {
-        await appendRowsChunked(token, targetSheet.spreadsheetId, 'Activity', plan.tabs.activity.toArchive);
-      }
-      if (plan.tabs.resetDeviceLog.toArchive.length > 0) {
-        await appendRowsChunked(token, targetSheet.spreadsheetId, 'ResetDeviceLog', plan.tabs.resetDeviceLog.toArchive);
-      }
+      // 1-4. Write & verify EVERY yearly archive file BEFORE compacting any active tab
+      for (const bucket of plan.yearBuckets) {
+        const targetSheet = await createOrReuseArchiveSpreadsheet(
+          token,
+          sid,
+          'NON_FINANCIAL',
+          bucket.year,
+          knownBatches
+        );
 
-      // 4. Verify archived rows exist BEFORE touching active tabs
-      await verifyWrittenRowsInArchive(token, targetSheet.spreadsheetId, [
-        {
-          tabTitle: 'Activity',
-          expectedIds: plan.tabs.activity.expectedIds,
-          minTotalDataRows: plan.tabs.activity.toArchive.length
-        },
-        {
-          tabTitle: 'ResetDeviceLog',
-          expectedIds: plan.tabs.resetDeviceLog.expectedIds,
-          minTotalDataRows: plan.tabs.resetDeviceLog.toArchive.length
+        const archiveTabSpecs: Array<{ title: string; headers: string[] }> = [];
+        const tabsNeedingAppend: string[] = [];
+        if (bucket.activityRows.length > 0) {
+          archiveTabSpecs.push({ title: 'Activity', headers: plan.tabs.activity.header.map(String) });
+          tabsNeedingAppend.push('Activity');
         }
-      ]);
+        if (bucket.resetDeviceLogRows.length > 0) {
+          archiveTabSpecs.push({
+            title: 'ResetDeviceLog',
+            headers: plan.tabs.resetDeviceLog.header.map(String)
+          });
+          tabsNeedingAppend.push('ResetDeviceLog');
+        }
+        await ensureTabsAndHeaders(token, targetSheet.spreadsheetId, archiveTabSpecs);
 
-      // 5. Compact active tabs safely
-      if (plan.tabs.activity.exists && plan.tabs.activity.toArchive.length > 0) {
+        // Idempotency guard on reused yearly archive files: skip IDs already present from any interrupted retry
+        const existingIdsByTab = targetSheet.reused
+          ? await getExistingIdsInArchiveTabs(token, targetSheet.spreadsheetId, tabsNeedingAppend)
+          : new Map<string, Set<string>>();
+
+        if (bucket.activityRows.length > 0) {
+          const rowsToWrite = filterOutAlreadyArchivedRows(
+            bucket.activityRows,
+            existingIdsByTab.get('Activity')
+          );
+          if (rowsToWrite.length > 0) {
+            await appendRowsChunked(token, targetSheet.spreadsheetId, 'Activity', rowsToWrite);
+          }
+        }
+        if (bucket.resetDeviceLogRows.length > 0) {
+          const rowsToWrite = filterOutAlreadyArchivedRows(
+            bucket.resetDeviceLogRows,
+            existingIdsByTab.get('ResetDeviceLog')
+          );
+          if (rowsToWrite.length > 0) {
+            await appendRowsChunked(token, targetSheet.spreadsheetId, 'ResetDeviceLog', rowsToWrite);
+          }
+        }
+
+        await verifyWrittenRowsInArchive(token, targetSheet.spreadsheetId, [
+          {
+            tabTitle: 'Activity',
+            expectedIds: bucket.activityExpectedIds,
+            minTotalDataRows: bucket.activityRows.length
+          },
+          {
+            tabTitle: 'ResetDeviceLog',
+            expectedIds: bucket.resetDeviceLogExpectedIds,
+            minTotalDataRows: bucket.resetDeviceLogRows.length
+          }
+        ]);
+
+        const bucketArchiveId =
+          plan.yearBuckets.length > 1 ? `${baseArchiveId}-${bucket.year}` : baseArchiveId;
+        const bucketTotal = bucket.activityRows.length + bucket.resetDeviceLogRows.length;
+        const protectedNote =
+          plan.protectedActivityCount > 0
+            ? `, ${plan.protectedActivityCount} Activity aktif dilindungi`
+            : '';
+
+        const batch: ArchiveBatchMeta = {
+          archiveId: bucketArchiveId,
+          type: 'NON_FINANCIAL',
+          cutoffDate: plan.cutoffDate,
+          minAgeDays: plan.minAgeDays,
+          executedAt,
+          executedBy: actorEmail,
+          archiveSpreadsheetId: targetSheet.spreadsheetId,
+          archiveFileName: targetSheet.fileName,
+          archiveWebUrl: targetSheet.webUrl,
+          rowCounts: {
+            activity: bucket.activityRows.length,
+            resetDeviceLog: bucket.resetDeviceLogRows.length
+          },
+          archivedTotalPengajuan: 0,
+          archivedTotalTransferred: 0,
+          archivedTotalClosed: 0,
+          carryForwardCount: 0,
+          carryForwardTotal: 0,
+          archivedClosedCount: 0,
+          archivedCancelledCount: 0,
+          zeroDiffVerified: true,
+          status: 'COMPLETED',
+          notes: `${modeTag} Arsip Non-Finansial Tahun ${bucket.year} (${bucketTotal} baris${protectedNote})`
+        };
+        createdBatches.push(batch);
+        knownBatches.unshift(batch);
+      }
+
+      // 5. Compact active tabs safely (only after ALL year files are verified!)
+      if (plan.tabs.activity.exists && plan.tabs.activity.toArchiveCount > 0) {
         await compactActiveTabSafely(
           token,
           sid,
@@ -2012,7 +2712,7 @@ export async function executeArchiveOperation(
           plan.tabs.activity.oldLen
         );
       }
-      if (plan.tabs.resetDeviceLog.exists && plan.tabs.resetDeviceLog.toArchive.length > 0) {
+      if (plan.tabs.resetDeviceLog.exists && plan.tabs.resetDeviceLog.toArchiveCount > 0) {
         await compactActiveTabSafely(
           token,
           sid,
@@ -2023,39 +2723,21 @@ export async function executeArchiveOperation(
         );
       }
 
-      // 6. Persist ArchiveMeta record
-      const batch: ArchiveBatchMeta = {
-        archiveId,
-        type: 'NON_FINANCIAL',
-        cutoffDate: plan.cutoffDate,
-        minAgeDays: safeDays,
-        executedAt,
-        executedBy: actorEmail,
-        archiveSpreadsheetId: targetSheet.spreadsheetId,
-        archiveFileName: targetSheet.fileName,
-        archiveWebUrl: targetSheet.webUrl,
-        rowCounts: plan.preview.rowCounts,
-        archivedTotalPengajuan: 0,
-        archivedTotalTransferred: 0,
-        archivedTotalClosed: 0,
-        carryForwardCount: 0,
-        carryForwardTotal: 0,
-        archivedClosedCount: 0,
-        archivedCancelledCount: 0,
-        zeroDiffVerified: true,
-        status: 'COMPLETED',
-        notes: `Arsip Non-Finansial > ${safeDays} hari (${plan.preview.totalRowsToArchive} baris)`
-      };
-
+      // 6. Persist ArchiveMeta rows (1 per yearly archive file touched)
       await ensureTabsAndHeaders(token, sid, [{ title: ARCHIVE_META_SHEET, headers: ARCHIVE_META_HEADERS }]);
-      await appendRowsChunked(token, sid, ARCHIVE_META_SHEET, [archiveBatchToRow(batch)]);
+      await appendRowsChunked(
+        token,
+        sid,
+        ARCHIVE_META_SHEET,
+        createdBatches.map(b => archiveBatchToRow(b))
+      );
 
       const curMeta = await getMasterCacheVersions(sid).catch(() => null);
       if (
         curMeta &&
         Array.isArray(curMeta.titles) &&
         curMeta.titles.length > 0 &&
-        !curMeta.titles.some((t) => t.trim().toLowerCase() === ARCHIVE_META_SHEET.toLowerCase())
+        !curMeta.titles.some(t => t.trim().toLowerCase() === ARCHIVE_META_SHEET.toLowerCase())
       ) {
         void bumpMasterCacheVersion(sid, ['sheetTitles'], {
           titles: [...curMeta.titles, ARCHIVE_META_SHEET]
@@ -2067,17 +2749,20 @@ export async function executeArchiveOperation(
 
       return {
         success: true,
-        batch,
+        batch: createdBatches[createdBatches.length - 1],
+        batches: createdBatches,
         summary: updatedSummary,
         warnings: plan.preview.warnings
       };
     }
 
     // FINANCIAL ARCHIVE
-    const plan = await computeFinancialPlan(token, sid, safeDays, archiveId);
-    if ((plan.preview.rowCounts.pengajuan || 0) === 0) {
+    const plan = await computeFinancialPlan(token, sid, minAgeDays, baseArchiveId, options);
+    if ((plan.preview.rowCounts.pengajuan || 0) === 0 || plan.yearBuckets.length === 0) {
       throw new Error(
-        `Tidak ada UID berstatus CLOSED/CANCELLED berusia lebih dari ${safeDays} hari untuk diarsipkan.`
+        plan.mode === 'ANNUAL'
+          ? `Tidak ada UID berstatus CLOSED/CANCELLED tahun ${plan.targetYear} untuk diarsipkan.`
+          : `Tidak ada UID berstatus CLOSED/CANCELLED berusia lebih dari ${plan.minAgeDays} hari untuk diarsipkan.`
       );
     }
     if (!plan.zeroDiffVerified) {
@@ -2086,70 +2771,140 @@ export async function executeArchiveOperation(
       );
     }
 
-    // 1. Create or reuse financial archive spreadsheet in Folder Utama
-    const targetSheet = await createOrReuseArchiveSpreadsheet(token, sid, 'FINANCIAL', year, existingSummary.batches);
+    const modeTag =
+      plan.mode === 'ANNUAL'
+        ? `[TAHUNAN ${plan.targetYear}]`
+        : `[2-BULANAN >${plan.minAgeDays} HARI]`;
 
-    // 2. Ensure tabs & headers in financial archive spreadsheet
-    const archiveTabSpecs: Array<{ title: string; headers: string[] }> = [
-      { title: 'Pengajuan', headers: plan.tabs.pengajuan.header.map(String) },
-      { title: 'Laporan', headers: plan.tabs.laporan.header.map(String) },
-      { title: 'ItemReviewHistory', headers: plan.tabs.itemReviewHistory.header.map(String) }
-    ];
-    if (plan.tabs.kategoriLaporan.toArchive.length > 0) {
-      archiveTabSpecs.push({
-        title: KATEGORI_LAPORAN_SHEET,
-        headers: plan.tabs.kategoriLaporan.header.map(String)
-      });
-    }
-    await ensureTabsAndHeaders(token, targetSheet.spreadsheetId, archiveTabSpecs);
+    const createdBatches: ArchiveBatchMeta[] = [];
 
-    // 3. Copy archived financial rows in bounded chunks
-    await appendRowsChunked(token, targetSheet.spreadsheetId, 'Pengajuan', plan.tabs.pengajuan.toArchive);
-    if (plan.tabs.laporan.toArchive.length > 0) {
-      await appendRowsChunked(token, targetSheet.spreadsheetId, 'Laporan', plan.tabs.laporan.toArchive);
-    }
-    if (plan.tabs.itemReviewHistory.toArchive.length > 0) {
-      await appendRowsChunked(
+    // 1-4. Write & verify EVERY yearly financial archive file BEFORE touching ANY active tab
+    for (let bIdx = 0; bIdx < plan.yearBuckets.length; bIdx++) {
+      const bucket = plan.yearBuckets[bIdx];
+      const targetSheet = await createOrReuseArchiveSpreadsheet(
         token,
-        targetSheet.spreadsheetId,
-        'ItemReviewHistory',
-        plan.tabs.itemReviewHistory.toArchive
+        sid,
+        'FINANCIAL',
+        bucket.year,
+        knownBatches
       );
-    }
-    if (plan.tabs.kategoriLaporan.toArchive.length > 0) {
-      await appendRowsChunked(
-        token,
-        targetSheet.spreadsheetId,
-        KATEGORI_LAPORAN_SHEET,
-        plan.tabs.kategoriLaporan.toArchive
-      );
-    }
 
-    // 4. Verify archived rows exist BEFORE touching active tabs
-    await verifyWrittenRowsInArchive(token, targetSheet.spreadsheetId, [
-      {
-        tabTitle: 'Pengajuan',
-        expectedIds: plan.tabs.pengajuan.expectedIds,
-        minTotalDataRows: plan.tabs.pengajuan.toArchive.length
-      },
-      {
-        tabTitle: 'Laporan',
-        expectedIds: plan.tabs.laporan.expectedIds,
-        minTotalDataRows: plan.tabs.laporan.toArchive.length
-      },
-      {
-        tabTitle: 'ItemReviewHistory',
-        expectedIds: plan.tabs.itemReviewHistory.expectedIds,
-        minTotalDataRows: plan.tabs.itemReviewHistory.toArchive.length
-      },
-      {
-        tabTitle: KATEGORI_LAPORAN_SHEET,
-        expectedIds: plan.tabs.kategoriLaporan.expectedIds,
-        minTotalDataRows: plan.tabs.kategoriLaporan.toArchive.length
+      const archiveTabSpecs: Array<{ title: string; headers: string[] }> = [
+        { title: 'Pengajuan', headers: plan.tabs.pengajuan.header.map(String) },
+        { title: 'Laporan', headers: plan.tabs.laporan.header.map(String) },
+        { title: 'ItemReviewHistory', headers: plan.tabs.itemReviewHistory.header.map(String) }
+      ];
+      const tabsNeedingAppend = ['Pengajuan'];
+      if (bucket.laporanRows.length > 0) tabsNeedingAppend.push('Laporan');
+      if (bucket.histRows.length > 0) tabsNeedingAppend.push('ItemReviewHistory');
+      if (bucket.katRows.length > 0) {
+        archiveTabSpecs.push({
+          title: KATEGORI_LAPORAN_SHEET,
+          headers: plan.tabs.kategoriLaporan.header.map(String)
+        });
+        tabsNeedingAppend.push(KATEGORI_LAPORAN_SHEET);
       }
-    ]);
+      await ensureTabsAndHeaders(token, targetSheet.spreadsheetId, archiveTabSpecs);
 
-    // 5. Compact active financial tabs (Pengajuan includes Carry-Forward ADJ-CF-* rows!)
+      // Idempotency guard on reused yearly archive files
+      const existingIdsByTab = targetSheet.reused
+        ? await getExistingIdsInArchiveTabs(token, targetSheet.spreadsheetId, tabsNeedingAppend)
+        : new Map<string, Set<string>>();
+
+      const pengToWrite = filterOutAlreadyArchivedRows(
+        bucket.pengajuanRows,
+        existingIdsByTab.get('Pengajuan')
+      );
+      if (pengToWrite.length > 0) {
+        await appendRowsChunked(token, targetSheet.spreadsheetId, 'Pengajuan', pengToWrite);
+      }
+      if (bucket.laporanRows.length > 0) {
+        const lapToWrite = filterOutAlreadyArchivedRows(
+          bucket.laporanRows,
+          existingIdsByTab.get('Laporan')
+        );
+        if (lapToWrite.length > 0) {
+          await appendRowsChunked(token, targetSheet.spreadsheetId, 'Laporan', lapToWrite);
+        }
+      }
+      if (bucket.histRows.length > 0) {
+        const histToWrite = filterOutAlreadyArchivedRows(
+          bucket.histRows,
+          existingIdsByTab.get('ItemReviewHistory')
+        );
+        if (histToWrite.length > 0) {
+          await appendRowsChunked(token, targetSheet.spreadsheetId, 'ItemReviewHistory', histToWrite);
+        }
+      }
+      if (bucket.katRows.length > 0) {
+        const katToWrite = filterOutAlreadyArchivedRows(
+          bucket.katRows,
+          existingIdsByTab.get(KATEGORI_LAPORAN_SHEET)
+        );
+        if (katToWrite.length > 0) {
+          await appendRowsChunked(token, targetSheet.spreadsheetId, KATEGORI_LAPORAN_SHEET, katToWrite);
+        }
+      }
+
+      await verifyWrittenRowsInArchive(token, targetSheet.spreadsheetId, [
+        {
+          tabTitle: 'Pengajuan',
+          expectedIds: bucket.pengajuanExpectedIds,
+          minTotalDataRows: bucket.pengajuanRows.length
+        },
+        {
+          tabTitle: 'Laporan',
+          expectedIds: bucket.laporanExpectedIds,
+          minTotalDataRows: bucket.laporanRows.length
+        },
+        {
+          tabTitle: 'ItemReviewHistory',
+          expectedIds: bucket.histExpectedIds,
+          minTotalDataRows: bucket.histRows.length
+        },
+        {
+          tabTitle: KATEGORI_LAPORAN_SHEET,
+          expectedIds: bucket.katExpectedIds,
+          minTotalDataRows: bucket.katRows.length
+        }
+      ]);
+
+      const bucketArchiveId =
+        plan.yearBuckets.length > 1 ? `${baseArchiveId}-${bucket.year}` : baseArchiveId;
+      const isLastBucket = bIdx === plan.yearBuckets.length - 1;
+
+      const batch: ArchiveBatchMeta = {
+        archiveId: bucketArchiveId,
+        type: 'FINANCIAL',
+        cutoffDate: plan.cutoffDate,
+        minAgeDays: plan.minAgeDays,
+        executedAt,
+        executedBy: actorEmail,
+        archiveSpreadsheetId: targetSheet.spreadsheetId,
+        archiveFileName: targetSheet.fileName,
+        archiveWebUrl: targetSheet.webUrl,
+        rowCounts: {
+          pengajuan: bucket.pengajuanRows.length,
+          laporan: bucket.laporanRows.length,
+          itemReviewHistory: bucket.histRows.length,
+          kategoriLaporan: bucket.katRows.length
+        },
+        archivedTotalPengajuan: bucket.archivedTotalPengajuan,
+        archivedTotalTransferred: bucket.archivedTotalTransferred,
+        archivedTotalClosed: bucket.archivedTotalClosed,
+        carryForwardCount: isLastBucket ? plan.consolidatedCarryForwardCount : 0,
+        carryForwardTotal: bucket.carryForwardDelta,
+        archivedClosedCount: bucket.archivedClosedCount,
+        archivedCancelledCount: bucket.archivedCancelledCount,
+        zeroDiffVerified: true,
+        status: 'COMPLETED',
+        notes: `${modeTag} Arsip Finansial Tahun ${bucket.year} (${bucket.archivedClosedCount} CLOSED, ${bucket.archivedCancelledCount} CANCELLED, ${plan.consolidatedCarryForwardCount} CF Terkonsolidasi)`
+      };
+      createdBatches.push(batch);
+      knownBatches.unshift(batch);
+    }
+
+    // 5. Compact active financial tabs (Pengajuan starts with consolidated single ADJ-CF-* rows per user!)
     await compactActiveTabSafely(
       token,
       sid,
@@ -2158,7 +2913,7 @@ export async function executeArchiveOperation(
       plan.tabs.pengajuan.toKeep,
       plan.tabs.pengajuan.oldLen
     );
-    if (plan.tabs.laporan.toArchive.length > 0) {
+    if (plan.tabs.laporan.toArchiveCount > 0) {
       await compactActiveTabSafely(
         token,
         sid,
@@ -2168,7 +2923,7 @@ export async function executeArchiveOperation(
         plan.tabs.laporan.oldLen
       );
     }
-    if (plan.tabs.itemReviewHistory.exists && plan.tabs.itemReviewHistory.toArchive.length > 0) {
+    if (plan.tabs.itemReviewHistory.exists && plan.tabs.itemReviewHistory.toArchiveCount > 0) {
       await compactActiveTabSafely(
         token,
         sid,
@@ -2178,7 +2933,7 @@ export async function executeArchiveOperation(
         plan.tabs.itemReviewHistory.oldLen
       );
     }
-    if (plan.tabs.kategoriLaporan.exists && plan.tabs.kategoriLaporan.toArchive.length > 0) {
+    if (plan.tabs.kategoriLaporan.exists && plan.tabs.kategoriLaporan.toArchiveCount > 0) {
       await compactActiveTabSafely(
         token,
         sid,
@@ -2189,32 +2944,14 @@ export async function executeArchiveOperation(
       );
     }
 
-    // 6. Persist ArchiveMeta batch row (Opsi B Roll-up source of truth)
-    const batch: ArchiveBatchMeta = {
-      archiveId,
-      type: 'FINANCIAL',
-      cutoffDate: plan.cutoffDate,
-      minAgeDays: safeDays,
-      executedAt,
-      executedBy: actorEmail,
-      archiveSpreadsheetId: targetSheet.spreadsheetId,
-      archiveFileName: targetSheet.fileName,
-      archiveWebUrl: targetSheet.webUrl,
-      rowCounts: plan.preview.rowCounts,
-      archivedTotalPengajuan: plan.archivedTotalPengajuan,
-      archivedTotalTransferred: plan.archivedTotalTransferred,
-      archivedTotalClosed: plan.archivedTotalClosed,
-      carryForwardCount: plan.carryForwardItems.length,
-      carryForwardTotal: plan.carryForwardTotal,
-      archivedClosedCount: plan.archivedClosedCount,
-      archivedCancelledCount: plan.archivedCancelledCount,
-      zeroDiffVerified: true,
-      status: 'COMPLETED',
-      notes: `Tutup Buku Finansial > ${safeDays} hari (${plan.archivedClosedCount} CLOSED, ${plan.archivedCancelledCount} CANCELLED, ${plan.carryForwardItems.length} Carry-Forward)`
-    };
-
+    // 6. Persist ArchiveMeta batch rows (Opsi B Roll-up source of truth)
     await ensureTabsAndHeaders(token, sid, [{ title: ARCHIVE_META_SHEET, headers: ARCHIVE_META_HEADERS }]);
-    await appendRowsChunked(token, sid, ARCHIVE_META_SHEET, [archiveBatchToRow(batch)]);
+    await appendRowsChunked(
+      token,
+      sid,
+      ARCHIVE_META_SHEET,
+      createdBatches.map(b => archiveBatchToRow(b))
+    );
 
     // 7. Invalidate all active server caches so next requests read compacted data cleanly
     invalidateUsageCache(sid);
@@ -2225,7 +2962,7 @@ export async function executeArchiveOperation(
       curMeta &&
       Array.isArray(curMeta.titles) &&
       curMeta.titles.length > 0 &&
-      !curMeta.titles.some((t) => t.trim().toLowerCase() === ARCHIVE_META_SHEET.toLowerCase())
+      !curMeta.titles.some(t => t.trim().toLowerCase() === ARCHIVE_META_SHEET.toLowerCase())
     ) {
       void bumpMasterCacheVersion(sid, ['sheetTitles'], {
         titles: [...curMeta.titles, ARCHIVE_META_SHEET]
@@ -2237,7 +2974,8 @@ export async function executeArchiveOperation(
     const updatedSummary = await getArchiveSummary(sid, true);
     return {
       success: true,
-      batch,
+      batch: createdBatches[createdBatches.length - 1],
+      batches: createdBatches,
       summary: updatedSummary,
       warnings: plan.preview.warnings
     };

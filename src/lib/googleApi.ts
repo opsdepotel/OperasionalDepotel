@@ -1205,12 +1205,134 @@ async function readSheetColAForSafeWrite(
   return { lastNonEmptyRow, colARows, rowByIdUpper };
 }
 
+const MIN_TRAILING_EMPTY_ROWS = 50;
+const TARGET_TRAILING_EMPTY_ROWS = 200;
+const SHEET_GRID_ROWCOUNT_CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutes
+const sheetGridRowCountCache = new Map<string, { rowCount: number; checkedAt: number }>();
+const inFlightTrailingBufferChecks = new Map<string, Promise<void>>();
+
+function getSheetGridRowCountCacheKey(spreadsheetId: string, sheetTitle: string): string {
+  return `${spreadsheetId}:${String(sheetTitle || '').trim().toLowerCase()}`;
+}
+
+function parseEndRow1BasedFromUpdatedRange(updatedRange?: string): number {
+  if (typeof updatedRange !== 'string' || !updatedRange) return 0;
+  const rangePart = updatedRange.includes('!') ? updatedRange.split('!').pop() || '' : updatedRange;
+  const parts = rangePart.split(':');
+  const endPart = parts[parts.length - 1] || '';
+  const match = endPart.match(/[A-Z]+(\d+)/i);
+  if (!match || !match[1]) return 0;
+  const rowNum = parseInt(match[1], 10);
+  return Number.isFinite(rowNum) && rowNum >= 1 ? rowNum : 0;
+}
+
 /**
- * Executes a Google Sheets values:append strictly AFTER the last non-empty row in Column A
+ * Ensures the sheet tab retains a clean trailing empty-row buffer below the last written row
+ * (at least MIN_TRAILING_EMPTY_ROWS, topped up to TARGET_TRAILING_EMPTY_ROWS).
+ * Uses an in-memory rowCount cache so normal appends require 0 extra Google Sheets API calls
+ * once the buffer is verified or expanded. Non-fatal: never fails an already-committed write.
+ */
+async function ensureTrailingEmptyRowsBuffer(
+  token: string,
+  spreadsheetId: string,
+  sheetTitle: string,
+  lastWrittenRow1Based: number,
+  rowsJustInserted = 0
+): Promise<void> {
+  if (!token || !spreadsheetId || !sheetTitle || !Number.isFinite(lastWrittenRow1Based) || lastWrittenRow1Based < 1) {
+    return;
+  }
+  const cacheKey = getSheetGridRowCountCacheKey(spreadsheetId, sheetTitle);
+  const now = Date.now();
+  const cached = sheetGridRowCountCache.get(cacheKey);
+  if (cached && now - cached.checkedAt < SHEET_GRID_ROWCOUNT_CACHE_TTL_MS) {
+    // INSERT_ROWS expands rowCount by rowsJustInserted whenever rows are inserted inside or at end of grid
+    const estimatedRowCount = Math.max(cached.rowCount + Math.max(0, rowsJustInserted), lastWrittenRow1Based);
+    cached.rowCount = estimatedRowCount;
+    if (estimatedRowCount - lastWrittenRow1Based >= MIN_TRAILING_EMPTY_ROWS) {
+      return;
+    }
+  }
+
+  const existingFlight = inFlightTrailingBufferChecks.get(cacheKey);
+  if (existingFlight) {
+    return existingFlight;
+  }
+
+  const checkPromise = (async () => {
+    try {
+      const metaRes = await fetch(
+        `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}?fields=${encodeURIComponent(
+          'sheets(properties(sheetId,title,gridProperties(rowCount)))'
+        )}`,
+        { cache: 'no-store', headers: { Authorization: `Bearer ${token}` } }
+      );
+      if (!metaRes.ok) return;
+      const meta = await metaRes.json().catch(() => null);
+      const sheets: any[] = Array.isArray(meta?.sheets) ? meta.sheets : [];
+      const targetNorm = sheetTitle.trim().toLowerCase();
+      const matched = sheets.find(
+        s => String(s?.properties?.title || '').trim().toLowerCase() === targetNorm
+      );
+      if (!matched || typeof matched.properties?.sheetId !== 'number') return;
+
+      const currentRowCount = Math.max(0, Number(matched.properties?.gridProperties?.rowCount || 0));
+      const emptyRowsBelow = currentRowCount - lastWrittenRow1Based;
+
+      if (emptyRowsBelow >= MIN_TRAILING_EMPTY_ROWS) {
+        sheetGridRowCountCache.set(cacheKey, { rowCount: currentRowCount, checkedAt: Date.now() });
+        return;
+      }
+
+      const rowsToAdd = Math.max(100, TARGET_TRAILING_EMPTY_ROWS - Math.max(0, emptyRowsBelow));
+      const batchRes = await fetch(
+        `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}:batchUpdate`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify({
+            requests: [
+              {
+                appendDimension: {
+                  sheetId: matched.properties.sheetId,
+                  dimension: 'ROWS',
+                  length: rowsToAdd
+                }
+              }
+            ]
+          })
+        }
+      );
+      if (batchRes.ok) {
+        sheetGridRowCountCache.set(cacheKey, {
+          rowCount: currentRowCount + rowsToAdd,
+          checkedAt: Date.now()
+        });
+      }
+    } catch {
+      // Non-fatal: row data is already saved
+    }
+  })().finally(() => {
+    if (inFlightTrailingBufferChecks.get(cacheKey) === checkPromise) {
+      inFlightTrailingBufferChecks.delete(cacheKey);
+    }
+  });
+
+  inFlightTrailingBufferChecks.set(cacheKey, checkPromise);
+  await checkPromise;
+}
+
+/**
+ * Executes a Google Sheets values:append strictly AFTER the live last non-empty row in Column A
  * using insertDataOption=INSERT_ROWS so new rows are always inserted cleanly at the bottom
- * instead of overwriting existing rows or splitting the table at blank gaps.
- * Uses warm cached lastNonEmptyRow when available to avoid redundant GetValues(!A:A) pre-reads.
- * If Google Sheets returns HTTP 400 due to grid limits, expands the grid (+500 rows) and retries once.
+ * instead of overwriting existing rows or leaving blank gaps after archiving / orphan cleanup.
+ * Always verifies live Col A unless `anchorVerifiedLive: true` was already read by the caller.
+ * If Google Sheets returns HTTP 400 due to grid limits, re-reads live Col A first (preventing
+ * stale-row expansion), expands the grid (+500 rows) only if still needed, and retries once.
+ * After a successful append, maintains a cached 200-row empty buffer below the last data row.
  */
 async function appendSheetRowsSafe(
   token: string,
@@ -1218,34 +1340,28 @@ async function appendSheetRowsSafe(
   sheetTitle: string,
   rows: any[][],
   valueInputOption: 'USER_ENTERED' | 'RAW' = 'USER_ENTERED',
-  options?: { knownAnchorRow?: number }
+  options?: { knownAnchorRow?: number; anchorVerifiedLive?: boolean }
 ): Promise<Response> {
   const formattedSheet = formatA1SheetRange(sheetTitle);
   let anchorRow =
-    options?.knownAnchorRow && options.knownAnchorRow >= 1 ? Math.floor(options.knownAnchorRow) : 0;
-
-  if (anchorRow < 1) {
-    const cachedLastRow = getCachedSheetLastRow(spreadsheetId, sheetTitle);
-    if (cachedLastRow >= 1) {
-      anchorRow = cachedLastRow;
-    }
-  }
+    options?.anchorVerifiedLive && options?.knownAnchorRow && options.knownAnchorRow >= 1
+      ? Math.floor(options.knownAnchorRow)
+      : 0;
 
   if (anchorRow < 1) {
     try {
       const colInfo = await readSheetColAForSafeWrite(token, spreadsheetId, sheetTitle);
       anchorRow = colInfo.lastNonEmptyRow;
     } catch {
-      // Fallback to A1 only if pre-read fails (still uses INSERT_ROWS, never OVERWRITE)
+      // Fallback to A1 only if live pre-read fails (still uses INSERT_ROWS, never OVERWRITE)
       anchorRow = 1;
     }
   }
 
-  const formattedRange = encodeURIComponent(`${formattedSheet}!A${anchorRow}`);
-  const url = `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${formattedRange}:append?valueInputOption=${valueInputOption}&insertDataOption=INSERT_ROWS`;
-
-  const doAppend = () =>
-    fetch(url, {
+  const doAppendAt = (targetAnchor: number) => {
+    const formattedRange = encodeURIComponent(`${formattedSheet}!A${Math.max(1, targetAnchor)}`);
+    const url = `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${formattedRange}:append?valueInputOption=${valueInputOption}&insertDataOption=INSERT_ROWS`;
+    return fetch(url, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${token}`,
@@ -1255,8 +1371,9 @@ async function appendSheetRowsSafe(
         values: rows
       })
     });
+  };
 
-  let res = await doAppend();
+  let res = await doAppendAt(anchorRow);
   if (!res.ok && res.status === 400) {
     let errText = '';
     try {
@@ -1264,25 +1381,53 @@ async function appendSheetRowsSafe(
     } catch {}
     const isGridLimitError = /exceeds grid limits|grid limits|max rows|max columns|out of bounds/i.test(errText);
     if (isGridLimitError) {
-      const requiredCols = rows.reduce(
-        (max, r) => (Array.isArray(r) ? Math.max(max, r.length) : max),
-        0
-      );
-      const expanded = await expandSheetGridRows(
-        token,
-        spreadsheetId,
-        sheetTitle,
-        Math.max(500, rows.length + 100),
-        requiredCols
-      );
-      if (expanded) {
-        res = await doAppend();
+      // Re-read live Col A FIRST so we never expand the grid or jump to a stale anchor row after archiving/deletes
+      let refreshedAnchor = anchorRow;
+      try {
+        const liveCol = await readSheetColAForSafeWrite(token, spreadsheetId, sheetTitle);
+        refreshedAnchor = liveCol.lastNonEmptyRow;
+      } catch {
+        refreshedAnchor = 1;
+      }
+
+      if (refreshedAnchor !== anchorRow) {
+        anchorRow = refreshedAnchor;
+        res = await doAppendAt(anchorRow);
+      }
+
+      if (!res.ok && res.status === 400) {
+        const requiredCols = rows.reduce(
+          (max, r) => (Array.isArray(r) ? Math.max(max, r.length) : max),
+          0
+        );
+        const expanded = await expandSheetGridRows(
+          token,
+          spreadsheetId,
+          sheetTitle,
+          Math.max(500, rows.length + TARGET_TRAILING_EMPTY_ROWS),
+          requiredCols
+        );
+        if (expanded) {
+          sheetGridRowCountCache.delete(getSheetGridRowCountCacheKey(spreadsheetId, sheetTitle));
+          res = await doAppendAt(anchorRow);
+        }
       }
     }
   }
+
   if (res.ok && rows.length > 0) {
-    const prevLast = getCachedSheetLastRow(spreadsheetId, sheetTitle);
-    recordCachedSheetLastRow(spreadsheetId, sheetTitle, Math.max(anchorRow, prevLast) + rows.length);
+    let writtenEndRow = anchorRow + rows.length;
+    try {
+      const clonedJson = await res.clone().json().catch(() => null);
+      const parsedEndRow = parseEndRow1BasedFromUpdatedRange(clonedJson?.updates?.updatedRange);
+      if (parsedEndRow >= 1) {
+        writtenEndRow = parsedEndRow;
+      }
+    } catch {}
+
+    recordCachedSheetLastRow(spreadsheetId, sheetTitle, writtenEndRow);
+    // Maintain a clean trailing empty-row buffer below the last data row (0 extra calls when buffer >= 50)
+    void ensureTrailingEmptyRowsBuffer(token, spreadsheetId, sheetTitle, writtenEndRow, rows.length);
   }
   return res;
 }
@@ -3816,7 +3961,8 @@ export async function createBudgetRequest(
           recoveredRowIdx = existingIdx;
         } else {
           appendRes = await appendSheetRowsSafe(token, spreadsheetId, 'Pengajuan', [rowData], 'USER_ENTERED', {
-            knownAnchorRow: colInfo.lastNonEmptyRow
+            knownAnchorRow: colInfo.lastNonEmptyRow,
+            anchorVerifiedLive: true
           });
         }
       } catch {
@@ -4647,42 +4793,29 @@ export async function createUsageItem(token: string, spreadsheetId: string, item
   const nowTimestamp = item.timestamp ? formatTimestamp(item.timestamp) : formatTimestamp(new Date());
   item.timestamp = nowTimestamp;
 
-  // Use warm cached bottom-row anchor & ID map when available (saves 1 GetValues !A:A per item);
-  // falls back to live Col A scan on cold cache and always verifies live Col A on retry if append fails.
-  let anchorRow = getCachedSheetLastRow(spreadsheetId, 'Laporan');
-  if (anchorRow >= 1) {
+  // Always read live Laporan!A:A ONCE for both exact bottom-row anchor (prevents post-archive blank gaps)
+  // and live ItemUID collision check.
+  let anchorRow = 1;
+  let anchorVerifiedLive = false;
+  try {
+    const colInfo = await readSheetColAForSafeWrite(token, spreadsheetId, 'Laporan');
+    anchorRow = colInfo.lastNonEmptyRow;
+    anchorVerifiedLive = true;
     let finalId = String(item.id || '').trim();
-    if (!finalId || getCachedSheetRowIndex(spreadsheetId, 'Laporan', finalId) >= 1) {
+    if (!finalId || colInfo.rowByIdUpper.has(finalId.toUpperCase())) {
       let candidate = `ITEM-${Date.now()}-${Math.floor(100000 + Math.random() * 900000)}`;
       let attempts = 0;
-      while (getCachedSheetRowIndex(spreadsheetId, 'Laporan', candidate) >= 1 && attempts < 20) {
+      while (colInfo.rowByIdUpper.has(candidate.toUpperCase()) && attempts < 20) {
         candidate = `ITEM-${Date.now()}-${Math.floor(100000 + Math.random() * 900000)}`;
         attempts++;
       }
       finalId = candidate;
       item.id = finalId;
     }
-  } else {
-    anchorRow = 1;
-    try {
-      const colInfo = await readSheetColAForSafeWrite(token, spreadsheetId, 'Laporan');
-      anchorRow = colInfo.lastNonEmptyRow;
-      let finalId = String(item.id || '').trim();
-      if (!finalId || colInfo.rowByIdUpper.has(finalId.toUpperCase())) {
-        let candidate = `ITEM-${Date.now()}-${Math.floor(100000 + Math.random() * 900000)}`;
-        let attempts = 0;
-        while (colInfo.rowByIdUpper.has(candidate.toUpperCase()) && attempts < 20) {
-          candidate = `ITEM-${Date.now()}-${Math.floor(100000 + Math.random() * 900000)}`;
-          attempts++;
-        }
-        finalId = candidate;
-        item.id = finalId;
-      }
-    } catch {
-      // Keep anchorRow=1 fallback; appendSheetRowsSafe still uses INSERT_ROWS
-      if (!item.id) {
-        item.id = `ITEM-${Date.now()}-${Math.floor(100000 + Math.random() * 900000)}`;
-      }
+  } catch {
+    // Keep anchorRow=1 fallback; appendSheetRowsSafe still uses INSERT_ROWS
+    if (!item.id) {
+      item.id = `ITEM-${Date.now()}-${Math.floor(100000 + Math.random() * 900000)}`;
     }
   }
 
@@ -4690,7 +4823,8 @@ export async function createUsageItem(token: string, spreadsheetId: string, item
   const rowData = buildLaporanRowForHeaders(liveHeaders, item, nowTimestamp);
 
   let appendRes = await appendSheetRowsSafe(token, spreadsheetId, 'Laporan', [rowData], 'USER_ENTERED', {
-    knownAnchorRow: anchorRow
+    knownAnchorRow: anchorRow,
+    anchorVerifiedLive
   });
   let recoveredRowIdx = -1;
 
@@ -4704,7 +4838,8 @@ export async function createUsageItem(token: string, spreadsheetId: string, item
         recoveredRowIdx = existingIdx;
       } else {
         appendRes = await appendSheetRowsSafe(token, spreadsheetId, 'Laporan', [rowData], 'USER_ENTERED', {
-          knownAnchorRow: colInfo.lastNonEmptyRow
+          knownAnchorRow: colInfo.lastNonEmptyRow,
+          anchorVerifiedLive: true
         });
       }
     } catch {
@@ -5334,9 +5469,11 @@ export async function createUserActivity(token: string, spreadsheetId: string, a
 
   // Real sync - read Activity!A:A ONCE for both ID collision check AND exact append anchor row
   let anchorRow = 1;
+  let anchorVerifiedLive = false;
   try {
     const colInfo = await readSheetColAForSafeWrite(token, spreadsheetId, 'Activity');
     anchorRow = colInfo.lastNonEmptyRow;
+    anchorVerifiedLive = true;
     const todayStr = activity.tanggal.replace(/-/g, '');
     let finalId = activity.id;
     let attempts = 0;
@@ -5391,7 +5528,8 @@ export async function createUserActivity(token: string, spreadsheetId: string, a
   });
 
   let appendRes = await appendSheetRowsSafe(token, spreadsheetId, 'Activity', [rowData], 'RAW', {
-    knownAnchorRow: anchorRow
+    knownAnchorRow: anchorRow,
+    anchorVerifiedLive
   });
   let recoveredRowIdx = -1;
 
@@ -5405,7 +5543,8 @@ export async function createUserActivity(token: string, spreadsheetId: string, a
         recoveredRowIdx = existingIdx;
       } else {
         appendRes = await appendSheetRowsSafe(token, spreadsheetId, 'Activity', [rowData], 'RAW', {
-          knownAnchorRow: colInfo.lastNonEmptyRow
+          knownAnchorRow: colInfo.lastNonEmptyRow,
+          anchorVerifiedLive: true
         });
       }
     } catch {
@@ -5627,35 +5766,25 @@ export async function createBatchItemReviewHistories(token: string, spreadsheetI
   const historySheetTitle = await resolveHistorySheetTitle(token, spreadsheetId);
   let rowsToAppend = rowsData;
   let logsToAppend = logs;
-  let anchorRow = getCachedSheetLastRow(spreadsheetId, historySheetTitle);
+  let anchorRow = 0;
+  let anchorVerifiedLive = false;
 
-  if (anchorRow >= 1) {
-    // Fast path: warm bottom-row cache skips redundant GetValues(!A:A) while checking cached IDs
+  try {
+    const colInfo = await readSheetColAForSafeWrite(token, spreadsheetId, historySheetTitle);
+    anchorRow = colInfo.lastNonEmptyRow;
+    anchorVerifiedLive = true;
     const filteredPairs = logs
       .map((log, i) => ({ log, row: rowsData[i] }))
-      .filter(({ log }) => !log.id || getCachedSheetRowIndex(spreadsheetId, historySheetTitle, log.id) < 1);
+      .filter(({ log }) => !log.id || !colInfo.rowByIdUpper.has(log.id.toUpperCase()));
     if (filteredPairs.length === 0) {
       patchClientHistoriesOnAppend(logs);
       return;
     }
     logsToAppend = filteredPairs.map(p => p.log);
     rowsToAppend = filteredPairs.map(p => p.row);
-  } else {
-    try {
-      const colInfo = await readSheetColAForSafeWrite(token, spreadsheetId, historySheetTitle);
-      anchorRow = colInfo.lastNonEmptyRow;
-      const filteredPairs = logs
-        .map((log, i) => ({ log, row: rowsData[i] }))
-        .filter(({ log }) => !log.id || !colInfo.rowByIdUpper.has(log.id.toUpperCase()));
-      if (filteredPairs.length === 0) {
-        patchClientHistoriesOnAppend(logs);
-        return;
-      }
-      logsToAppend = filteredPairs.map(p => p.log);
-      rowsToAppend = filteredPairs.map(p => p.row);
-    } catch {
-      anchorRow = 0;
-    }
+  } catch {
+    anchorRow = 0;
+    anchorVerifiedLive = false;
   }
 
   let appendRes = await appendSheetRowsSafe(
@@ -5664,7 +5793,7 @@ export async function createBatchItemReviewHistories(token: string, spreadsheetI
     historySheetTitle,
     rowsToAppend,
     'USER_ENTERED',
-    anchorRow >= 1 ? { knownAnchorRow: anchorRow } : undefined
+    anchorVerifiedLive && anchorRow >= 1 ? { knownAnchorRow: anchorRow, anchorVerifiedLive: true } : undefined
   );
 
   if (!appendRes.ok && appendRes.status !== 401) {
@@ -5684,7 +5813,7 @@ export async function createBatchItemReviewHistories(token: string, spreadsheetI
         historySheetTitle,
         remainingPairs.map(p => p.row),
         'USER_ENTERED',
-        { knownAnchorRow: colInfo.lastNonEmptyRow }
+        { knownAnchorRow: colInfo.lastNonEmptyRow, anchorVerifiedLive: true }
       );
     } catch {
       appendRes = await appendSheetRowsSafe(token, spreadsheetId, historySheetTitle, rowsToAppend, 'USER_ENTERED');
@@ -5899,8 +6028,17 @@ export async function saveUserProfile(token: string, spreadsheetId: string, prof
     const sheetRowIdx = existingIdx + 2;
     await putSheetRowSafe(token, spreadsheetId, 'Users', sheetRowIdx, rowData);
   } else {
-    // Append
-    await appendSheetRowsSafe(token, spreadsheetId, 'Users', [rowData], 'USER_ENTERED');
+    // Append strictly after live last non-empty row already read from Users
+    let liveLastUserRow = 1;
+    for (let i = 0; i < rawUserRows.length; i++) {
+      if (String(rawUserRows[i]?.[0] ?? '').trim() || String(rawUserRows[i]?.[3] ?? '').trim()) {
+        liveLastUserRow = i + 1;
+      }
+    }
+    await appendSheetRowsSafe(token, spreadsheetId, 'Users', [rowData], 'USER_ENTERED', {
+      knownAnchorRow: liveLastUserRow,
+      anchorVerifiedLive: true
+    });
   }
 
   // Invalidate backend Users/Role & shared sync caches immediately after any profile change

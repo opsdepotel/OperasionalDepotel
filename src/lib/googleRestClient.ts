@@ -420,6 +420,103 @@ export function createLightDriveClient(auth: any): LightDriveClient {
   };
 }
 
+const REST_MIN_TRAILING_EMPTY_ROWS = 50;
+const REST_TARGET_TRAILING_EMPTY_ROWS = 200;
+const REST_GRID_ROWCOUNT_CACHE_TTL_MS = 10 * 60 * 1000;
+const restSheetGridRowCountCache = new Map<string, { rowCount: number; checkedAt: number }>();
+const inFlightRestBufferChecks = new Map<string, Promise<void>>();
+
+function parseEndRowFromUpdatedRangeRest(updatedRange?: string): number {
+  if (typeof updatedRange !== 'string' || !updatedRange) return 0;
+  const rangePart = updatedRange.includes('!') ? updatedRange.split('!').pop() || '' : updatedRange;
+  const parts = rangePart.split(':');
+  const endPart = parts[parts.length - 1] || '';
+  const match = endPart.match(/[A-Z]+(\d+)/i);
+  if (!match || !match[1]) return 0;
+  const rowNum = parseInt(match[1], 10);
+  return Number.isFinite(rowNum) && rowNum >= 1 ? rowNum : 0;
+}
+
+async function ensureTrailingEmptyRowsRest(
+  auth: any,
+  spreadsheetId: string,
+  sheetTitle: string,
+  lastWrittenRow1Based: number,
+  rowsJustInserted = 0
+): Promise<void> {
+  if (!spreadsheetId || !sheetTitle || !Number.isFinite(lastWrittenRow1Based) || lastWrittenRow1Based < 1) {
+    return;
+  }
+  const targetNorm = sheetTitle.trim().toLowerCase();
+  const cacheKey = `${spreadsheetId}:${targetNorm}`;
+  const now = Date.now();
+  const cached = restSheetGridRowCountCache.get(cacheKey);
+  if (cached && now - cached.checkedAt < REST_GRID_ROWCOUNT_CACHE_TTL_MS) {
+    const estimatedRowCount = Math.max(cached.rowCount + Math.max(0, rowsJustInserted), lastWrittenRow1Based);
+    cached.rowCount = estimatedRowCount;
+    if (estimatedRowCount - lastWrittenRow1Based >= REST_MIN_TRAILING_EMPTY_ROWS) {
+      return;
+    }
+  }
+
+  const existingFlight = inFlightRestBufferChecks.get(cacheKey);
+  if (existingFlight) {
+    return existingFlight;
+  }
+
+  const checkPromise = (async () => {
+    try {
+      const metaUrl = `${SHEETS_API_BASE}/spreadsheets/${encodeURIComponent(spreadsheetId)}?fields=${encodeURIComponent(
+        'sheets(properties(sheetId,title,gridProperties(rowCount)))'
+      )}`;
+      const metaRes = await googleFetch(auth, metaUrl, { method: 'GET' });
+      const sheets: any[] = Array.isArray(metaRes.data?.sheets) ? metaRes.data.sheets : [];
+      const matched = sheets.find(
+        (s) => String(s?.properties?.title || '').trim().toLowerCase() === targetNorm
+      );
+      if (!matched || typeof matched.properties?.sheetId !== 'number') return;
+
+      const currentRowCount = Math.max(0, Number(matched.properties?.gridProperties?.rowCount || 0));
+      const emptyRowsBelow = currentRowCount - lastWrittenRow1Based;
+      if (emptyRowsBelow >= REST_MIN_TRAILING_EMPTY_ROWS) {
+        restSheetGridRowCountCache.set(cacheKey, { rowCount: currentRowCount, checkedAt: Date.now() });
+        return;
+      }
+
+      const rowsToAdd = Math.max(100, REST_TARGET_TRAILING_EMPTY_ROWS - Math.max(0, emptyRowsBelow));
+      const batchUrl = `${SHEETS_API_BASE}/spreadsheets/${encodeURIComponent(spreadsheetId)}:batchUpdate`;
+      await googleFetch(auth, batchUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          requests: [
+            {
+              appendDimension: {
+                sheetId: matched.properties.sheetId,
+                dimension: 'ROWS',
+                length: rowsToAdd
+              }
+            }
+          ]
+        })
+      });
+      restSheetGridRowCountCache.set(cacheKey, {
+        rowCount: currentRowCount + rowsToAdd,
+        checkedAt: Date.now()
+      });
+    } catch {
+      // Non-fatal: row append already succeeded
+    }
+  })().finally(() => {
+    if (inFlightRestBufferChecks.get(cacheKey) === checkPromise) {
+      inFlightRestBufferChecks.delete(cacheKey);
+    }
+  });
+
+  inFlightRestBufferChecks.set(cacheKey, checkPromise);
+  await checkPromise;
+}
+
 export function createLightSheetsClient(auth: any): LightSheetsClient {
   return {
     spreadsheets: {
@@ -464,6 +561,12 @@ export function createLightSheetsClient(auth: any): LightSheetsClient {
           qs.set('valueInputOption', params.valueInputOption || 'USER_ENTERED');
           qs.set('insertDataOption', params.insertDataOption || 'INSERT_ROWS');
           const url = `${SHEETS_API_BASE}/spreadsheets/${encodeURIComponent(params.spreadsheetId)}/values/${encodeURIComponent(params.range)}:append?${qs.toString()}`;
+          const rawSheetPart = String(params.range || '').split('!')[0].trim();
+          const sheetTitle = rawSheetPart.replace(/^'+|'+$/g, '').replace(/''/g, "'");
+          const rowsToWrite = Array.isArray(params.requestBody?.values)
+            ? params.requestBody.values
+            : [];
+
           const doAppend = () =>
             googleFetch(auth, url, {
               method: 'POST',
@@ -471,8 +574,25 @@ export function createLightSheetsClient(auth: any): LightSheetsClient {
               body: JSON.stringify(params.requestBody || {})
             });
 
+          const triggerTrailingBufferCheck = (appendResponse: any) => {
+            if (!sheetTitle || rowsToWrite.length === 0) return;
+            const updatedRange = String(appendResponse?.data?.updates?.updatedRange || '');
+            const endRow = parseEndRowFromUpdatedRangeRest(updatedRange);
+            if (endRow >= 1) {
+              void ensureTrailingEmptyRowsRest(
+                auth,
+                params.spreadsheetId,
+                sheetTitle,
+                endRow,
+                rowsToWrite.length
+              );
+            }
+          };
+
           try {
-            return await doAppend();
+            const res = await doAppend();
+            triggerTrailingBufferCheck(res);
+            return res;
           } catch (err: any) {
             const status = Number(err?.status || err?.code || err?.response?.status || 0);
             const msg = String(err?.message || '');
@@ -480,14 +600,7 @@ export function createLightSheetsClient(auth: any): LightSheetsClient {
               status === 400 &&
               /exceeds grid limits|grid limits|max rows|max columns|out of bounds/i.test(msg);
 
-            if (!isGridLimitError) {
-              throw err;
-            }
-
-            // Extract target sheet title from A1 range (e.g. "Activity!A1" or "'My Sheet'!A1")
-            const rawSheetPart = String(params.range || '').split('!')[0].trim();
-            const sheetTitle = rawSheetPart.replace(/^'+|'+$/g, '').replace(/''/g, "'");
-            if (!sheetTitle) {
+            if (!isGridLimitError || !sheetTitle) {
               throw err;
             }
 
@@ -503,15 +616,12 @@ export function createLightSheetsClient(auth: any): LightSheetsClient {
                 throw err;
               }
 
-              const rowsToWrite = Array.isArray(params.requestBody?.values)
-                ? params.requestBody.values
-                : [];
               const requiredCols = rowsToWrite.reduce(
                 (max: number, r: any) => (Array.isArray(r) ? Math.max(max, r.length) : max),
                 0
               );
               const currentCols = Number(matched.properties?.gridProperties?.columnCount || 0);
-              const rowsToAdd = Math.max(500, rowsToWrite.length + 100);
+              const rowsToAdd = Math.max(500, rowsToWrite.length + REST_TARGET_TRAILING_EMPTY_ROWS);
 
               const batchRequests: any[] = [
                 {
@@ -539,8 +649,11 @@ export function createLightSheetsClient(auth: any): LightSheetsClient {
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ requests: batchRequests })
               });
+              restSheetGridRowCountCache.delete(`${params.spreadsheetId}:${targetNorm}`);
 
-              return await doAppend();
+              const retryRes = await doAppend();
+              triggerTrailingBufferCheck(retryRes);
+              return retryRes;
             } catch {
               throw err;
             }

@@ -1,7 +1,7 @@
 import express from 'express';
 import { requireFirebaseAuth, resolveUserRole } from './authMiddleware.js';
 import { readServerConfig } from './expressApp.js';
-import { ArchiveCategoryType, Role } from '../types.js';
+import { ArchiveCategoryType, ArchiveScheduleMode, Role } from '../types.js';
 
 type ArchiveServiceModule = typeof import('./archiveService.js');
 let archiveServicePromise: Promise<ArchiveServiceModule> | null = null;
@@ -28,6 +28,28 @@ function parseArchiveType(raw: unknown): ArchiveCategoryType | null {
     return val;
   }
   return null;
+}
+
+function parseArchiveMode(raw: unknown): ArchiveScheduleMode | null {
+  if (raw === undefined || raw === null || String(raw).trim() === '') {
+    return 'BIMONTHLY';
+  }
+  const val = String(raw).trim().toUpperCase();
+  if (val === 'BIMONTHLY' || val === 'ANNUAL') {
+    return val;
+  }
+  return null;
+}
+
+function parseTargetYear(raw: unknown): number | undefined {
+  if (raw === undefined || raw === null || String(raw).trim() === '') {
+    return undefined;
+  }
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < 2020 || n > 2100) {
+    return NaN;
+  }
+  return n;
 }
 
 function parseMinAgeDays(raw: unknown): number {
@@ -73,7 +95,7 @@ archiveRouter.get('/summary', requireFirebaseAuth, async (req, res) => {
 
 /**
  * POST /api/archive/preview
- * STRICTLY ADMINISTRATOR ONLY. Previews candidate rows (>60 days) and runs Zero-Diff check for Financial.
+ * STRICTLY ADMINISTRATOR ONLY. Supports BIMONTHLY (>60 days) and ANNUAL (targetYear) preview + Zero-Diff check.
  */
 archiveRouter.post('/preview', requireFirebaseAuth, async (req, res) => {
   try {
@@ -94,11 +116,30 @@ archiveRouter.post('/preview', requireFirebaseAuth, async (req, res) => {
       });
     }
 
+    const mode = parseArchiveMode(body.mode);
+    if (!mode) {
+      return res.status(400).json({
+        success: false,
+        error: 'Parameter "mode" wajib bernilai "BIMONTHLY" atau "ANNUAL".'
+      });
+    }
+
+    const targetYear = parseTargetYear(body.targetYear);
+    if (Number.isNaN(targetYear) || (mode === 'ANNUAL' && targetYear === undefined)) {
+      return res.status(400).json({
+        success: false,
+        error: 'Parameter "targetYear" wajib berupa tahun valid (misal 2026) untuk pengarsipan tahunan.'
+      });
+    }
+
     const spreadsheetId = resolveSafeSpreadsheetId(body.spreadsheetId);
     const minAgeDays = parseMinAgeDays(body.minAgeDays ?? 60);
 
     const { previewArchiveOperation } = await loadArchiveService();
-    const preview = await previewArchiveOperation(type, spreadsheetId, minAgeDays);
+    const preview = await previewArchiveOperation(type, spreadsheetId, minAgeDays, {
+      mode,
+      targetYear
+    });
     return res.json({
       success: true,
       data: preview
@@ -114,7 +155,7 @@ archiveRouter.post('/preview', requireFirebaseAuth, async (req, res) => {
 
 /**
  * POST /api/archive/execute
- * STRICTLY ADMINISTRATOR ONLY. Executes archive copy -> verify -> compact -> ArchiveMeta roll-up.
+ * STRICTLY ADMINISTRATOR ONLY. Executes archive copy (grouped by data year) -> verify -> compact -> ArchiveMeta roll-up.
  */
 archiveRouter.post('/execute', requireFirebaseAuth, async (req, res) => {
   try {
@@ -135,12 +176,31 @@ archiveRouter.post('/execute', requireFirebaseAuth, async (req, res) => {
       });
     }
 
+    const mode = parseArchiveMode(body.mode);
+    if (!mode) {
+      return res.status(400).json({
+        success: false,
+        error: 'Parameter "mode" wajib bernilai "BIMONTHLY" atau "ANNUAL".'
+      });
+    }
+
+    const targetYear = parseTargetYear(body.targetYear);
+    if (Number.isNaN(targetYear) || (mode === 'ANNUAL' && targetYear === undefined)) {
+      return res.status(400).json({
+        success: false,
+        error: 'Parameter "targetYear" wajib berupa tahun valid (misal 2026) untuk pengarsipan tahunan.'
+      });
+    }
+
     const spreadsheetId = resolveSafeSpreadsheetId(body.spreadsheetId);
     const minAgeDays = parseMinAgeDays(body.minAgeDays ?? 60);
     const actorEmail = (req.user!.email || 'administrator').trim();
 
     const { executeArchiveOperation } = await loadArchiveService();
-    const result = await executeArchiveOperation(type, actorEmail, spreadsheetId, minAgeDays);
+    const result = await executeArchiveOperation(type, actorEmail, spreadsheetId, minAgeDays, {
+      mode,
+      targetYear
+    });
     return res.json({
       success: true,
       data: result

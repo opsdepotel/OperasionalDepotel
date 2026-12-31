@@ -6027,6 +6027,9 @@ export default function App() {
     activeRole === Role.FINANCE &&
     dashboardTab !== 'SUBMISSION' &&
     (statusFilter === 'PENDING' || statusFilter === 'REPORTING' || statusFilter === 'APPROVED');
+  const isUserNonClosedList =
+    activeRole === Role.USER && statusFilter !== 'CLOSED' && statusFilter !== RequestStatus.CLOSED;
+  const hideArchiveSearchInList = isFinanceActiveOnlyList || isUserNonClosedList;
   const totalClosedCount = sortedRequests.length;
   const totalClosedPages = isClosedListPaginated ? Math.max(1, Math.ceil(totalClosedCount / closedPageSize)) : 1;
   const safeClosedPage = Math.min(closedPage, totalClosedPages);
@@ -6853,7 +6856,7 @@ export default function App() {
                         )}
                       </div>
 
-                      {!isFinanceActiveOnlyList && (
+                      {!hideArchiveSearchInList && (
                         <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
                           <div className="flex items-center gap-2 flex-wrap">
                             <button
@@ -7159,12 +7162,12 @@ export default function App() {
                         <div>
                           <p>Tidak ditemukan pengajuan dana pada data aktif.</p>
                           <p className="text-[10px] text-slate-400 mt-1">
-                            {isFinanceActiveOnlyList
+                            {hideArchiveSearchInList
                               ? 'Sesuaikan kata kunci pencarian.'
                               : 'Sesuaikan filter status, kata kunci, atau cek di Data Arsip (UID >60 hari).'}
                           </p>
                         </div>
-                        {!isFinanceActiveOnlyList && (
+                        {!hideArchiveSearchInList && (
                           <button
                             type="button"
                             onClick={() => handleSearchArchiveList(searchQuery)}
@@ -8293,7 +8296,7 @@ export default function App() {
                     )}
 
                     {/* View-Only Archived Financial UIDs Section */}
-                    {!isFinanceActiveOnlyList && showArchivedInList && (
+                    {!hideArchiveSearchInList && showArchivedInList && (
                       <div className="mt-4 pt-4 border-t-2 border-dashed border-amber-200 space-y-3">
                         <div className="flex items-center justify-between gap-2 flex-wrap bg-amber-50 border border-amber-200 rounded-xl px-3.5 py-2.5">
                           <div className="flex items-center gap-2 min-w-0">
