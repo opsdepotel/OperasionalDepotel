@@ -3692,6 +3692,7 @@ export const ActivityLogView: React.FC<ActivityLogViewProps> = ({
           onClose={() => setShowAdminManualModal(false)}
           profiles={profiles}
           sites={sites}
+          activities={activities}
           currentAdminEmail={userEmail}
           onSubmitManualActivity={onSaveManualActivity}
         />

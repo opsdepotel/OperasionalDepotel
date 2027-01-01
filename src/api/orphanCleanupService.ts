@@ -58,6 +58,7 @@ const FALLBACK_CHUNK_MAX_ROWS = 2500;
 const FALLBACK_CHUNK_MAX_BYTES = 1500 * 1024; // 1.5 MB safely under 10 MB Google Sheets API limit
 const INTER_WRITE_DELAY_MS = 350;
 const MAX_SAMPLE_ROWS = 25;
+export const TRAILING_EMPTY_ROW_BUFFER = 200;
 const TRANSIENT_STATUS_CODES = new Set([429, 500, 502, 503, 504]);
 
 const activeOrphanCleanupLocks = new Set<string>();
@@ -151,6 +152,9 @@ interface EvaluatedTabPlan {
   removedOrphanCount: number;
   removedEmptyCount: number;
   removedExactDuplicateCount: number;
+  trailingTrimStartIndex: number | null; // 0-based inclusive start index inside original grid (>= rawRows.length + buffer)
+  trailingTrimEndIndex: number | null; // 0-based exclusive end index (= meta.rowCount)
+  trailingTrimCount: number;
   summary: OrphanTabCleanupSummary;
 }
 
@@ -173,7 +177,65 @@ export function normalizeOrphanCleanupOptions(raw?: Partial<OrphanCleanupOptions
     cleanItemReviewHistoryOrphans: raw?.cleanItemReviewHistoryOrphans !== false,
     cleanKategoriLaporanOrphans: raw?.cleanKategoriLaporanOrphans !== false,
     compactEmptyRows: raw?.compactEmptyRows !== false,
-    cleanExactDuplicates: raw?.cleanExactDuplicates !== false
+    cleanExactDuplicates: raw?.cleanExactDuplicates !== false,
+    trimTrailingEmptyRows: raw?.trimTrailingEmptyRows !== false
+  };
+}
+
+/**
+ * Pure helper computing excess trailing empty grid rows strictly below `rawRowCount + buffer`.
+ * Never touches Header (Row 1) or any row returned by Google Sheets `values:batchGet`.
+ */
+export function computeTrailingEmptyTrimMetrics(params: {
+  exists: boolean;
+  hasValidHeader: boolean;
+  gridRowCount: number;
+  gridColumnCount: number;
+  rawRowCount: number;
+  bufferRows?: number;
+}): {
+  gridRowCountBefore: number;
+  gridColumnCount: number;
+  trailingEmptyRowsExcess: number;
+  trimStartIndex: number | null;
+  trimEndIndex: number | null;
+  estimatedCellsFreed: number;
+} {
+  const gridRowCountBefore = Math.max(0, Math.floor(Number(params.gridRowCount) || 0));
+  const gridColumnCount = Math.max(0, Math.floor(Number(params.gridColumnCount) || 0));
+  if (!params.exists || !params.hasValidHeader || gridRowCountBefore <= 1) {
+    return {
+      gridRowCountBefore,
+      gridColumnCount,
+      trailingEmptyRowsExcess: 0,
+      trimStartIndex: null,
+      trimEndIndex: null,
+      estimatedCellsFreed: 0
+    };
+  }
+
+  const buffer = Math.max(0, Math.floor(params.bufferRows ?? TRAILING_EMPTY_ROW_BUFFER));
+  const occupiedFloor = Math.max(1, Math.floor(Number(params.rawRowCount) || 0));
+  const trimStartIndex = occupiedFloor + buffer;
+  if (gridRowCountBefore <= trimStartIndex) {
+    return {
+      gridRowCountBefore,
+      gridColumnCount,
+      trailingEmptyRowsExcess: 0,
+      trimStartIndex: null,
+      trimEndIndex: null,
+      estimatedCellsFreed: 0
+    };
+  }
+
+  const trailingEmptyRowsExcess = gridRowCountBefore - trimStartIndex;
+  return {
+    gridRowCountBefore,
+    gridColumnCount,
+    trailingEmptyRowsExcess,
+    trimStartIndex,
+    trimEndIndex: gridRowCountBefore,
+    estimatedCellsFreed: trailingEmptyRowsExcess * gridColumnCount
   };
 }
 
@@ -360,19 +422,25 @@ function buildDescendingDeleteRanges(rowIndices: number[], maxRowCount: number):
 function estimateWriteRequestsForPlan(
   loaded: LoadedTabData,
   rowIndicesToDelete: number[],
-  survivingEntries: SurvivingRowEntry[]
+  survivingEntries: SurvivingRowEntry[],
+  trailingTrimCount = 0
 ): number {
-  if (!loaded.exists || rowIndicesToDelete.length === 0) return 0;
+  if (!loaded.exists) return 0;
+  if (rowIndicesToDelete.length === 0) {
+    // Trim-only tabs are combined into 1 shared spreadsheets:batchUpdate call (counted at totals level)
+    return 0;
+  }
 
   const maxRowLimit = Math.max(loaded.rawRows.length, loaded.meta?.rowCount || 0);
   const ranges = buildDescendingDeleteRanges(rowIndicesToDelete, maxRowLimit);
   if (ranges.length === 0) return 0;
 
   if (loaded.meta && ranges.length <= DELETE_DIMENSION_STRATEGY_MAX_RANGES) {
-    return Math.ceil(ranges.length / DELETE_DIMENSION_MAX_RANGES_PER_BATCH);
+    const totalRanges = ranges.length + (trailingTrimCount > 0 ? 1 : 0);
+    return Math.ceil(totalRanges / DELETE_DIMENSION_MAX_RANGES_PER_BATCH);
   }
 
-  // Fallback prefix-skipped chunked rewrite estimate
+  // Fallback prefix-skipped chunked rewrite estimate (+1 if trailing trim is needed afterwards)
   let firstChangedIdx = 0;
   while (
     firstChangedIdx < survivingEntries.length &&
@@ -992,7 +1060,16 @@ function analyzeOperationalTabs(
     const removedEmptyCount = options.compactEmptyRows ? emptyMiddle : 0;
     const removedDupCount = options.cleanExactDuplicates ? exactDups : 0;
     const totalRowsBefore = Math.max(0, loaded.rawRows.length - 1);
-    const estWrites = estimateWriteRequestsForPlan(loaded, deleteIndices, surviving);
+    const hasValidHeader = loaded.headerRow.length > 0 && !isCompletelyEmptyRow(loaded.headerRow);
+    const trimMetrics = computeTrailingEmptyTrimMetrics({
+      exists: loaded.exists && loaded.meta !== null,
+      hasValidHeader,
+      gridRowCount: loaded.meta?.rowCount ?? 0,
+      gridColumnCount: loaded.meta?.columnCount ?? 0,
+      rawRowCount: loaded.rawRows.length
+    });
+    const trailingTrimCount = options.trimTrailingEmptyRows ? trimMetrics.trailingEmptyRowsExcess : 0;
+    const estWrites = estimateWriteRequestsForPlan(loaded, deleteIndices, surviving, trailingTrimCount);
 
     return {
       def: loaded.def,
@@ -1002,6 +1079,9 @@ function analyzeOperationalTabs(
       removedOrphanCount: 0,
       removedEmptyCount,
       removedExactDuplicateCount: removedDupCount,
+      trailingTrimStartIndex: trailingTrimCount > 0 ? trimMetrics.trimStartIndex : null,
+      trailingTrimEndIndex: trailingTrimCount > 0 ? trimMetrics.trimEndIndex : null,
+      trailingTrimCount,
       summary: {
         key: loaded.def.key,
         tabTitle: loaded.tabTitle,
@@ -1014,11 +1094,35 @@ function analyzeOperationalTabs(
         orphanBalanceImpactingRows: 0,
         orphanBalanceImpactingNominal: 0,
         partialWarningRows: partialWarn,
+        gridRowCountBefore: trimMetrics.gridRowCountBefore,
+        gridColumnCount: trimMetrics.gridColumnCount,
+        trailingEmptyRowsExcess: trimMetrics.trailingEmptyRowsExcess,
+        trailingEmptyRowsToTrim: trailingTrimCount,
+        estimatedCellsFreed: trailingTrimCount * trimMetrics.gridColumnCount,
         rowsToRemoveWithCurrentOptions: removedEmptyCount + removedDupCount,
         rowsRemainingAfter: surviving.length,
         estimatedWriteRequests: estWrites,
-        willModify: loaded.exists && deleteIndices.length > 0
+        willModify: loaded.exists && (deleteIndices.length > 0 || trailingTrimCount > 0)
       }
+    };
+  };
+
+  const buildTrimFields = (loaded: LoadedTabData) => {
+    const hasValidHeader = loaded.headerRow.length > 0 && !isCompletelyEmptyRow(loaded.headerRow);
+    const m = computeTrailingEmptyTrimMetrics({
+      exists: loaded.exists && loaded.meta !== null,
+      hasValidHeader,
+      gridRowCount: loaded.meta?.rowCount ?? 0,
+      gridColumnCount: loaded.meta?.columnCount ?? 0,
+      rawRowCount: loaded.rawRows.length
+    });
+    const toTrim = options.trimTrailingEmptyRows ? m.trailingEmptyRowsExcess : 0;
+    return {
+      ...m,
+      toTrim,
+      startIdx: toTrim > 0 ? m.trimStartIndex : null,
+      endIdx: toTrim > 0 ? m.trimEndIndex : null,
+      cellsFreed: toTrim * m.gridColumnCount
     };
   };
 
@@ -1031,6 +1135,11 @@ function analyzeOperationalTabs(
   const kategoriRemovedEmpty = options.compactEmptyRows ? kategoriEmptyMiddle : 0;
   const kategoriRemovedDup = options.cleanExactDuplicates ? kategoriExactDuplicates : 0;
 
+  const pengajuanTrim = buildTrimFields(pengajuanTab);
+  const laporanTrim = buildTrimFields(laporanTab);
+  const historyTrim = buildTrimFields(historyTab);
+  const kategoriTrim = buildTrimFields(kategoriTab);
+
   const plans: EvaluatedTabPlan[] = [
     {
       def: pengajuanTab.def,
@@ -1040,6 +1149,9 @@ function analyzeOperationalTabs(
       removedOrphanCount: 0,
       removedEmptyCount: pengajuanRemovedEmpty,
       removedExactDuplicateCount: pengajuanRemovedDup,
+      trailingTrimStartIndex: pengajuanTrim.startIdx,
+      trailingTrimEndIndex: pengajuanTrim.endIdx,
+      trailingTrimCount: pengajuanTrim.toTrim,
       summary: {
         key: 'pengajuan',
         tabTitle: pengajuanTab.tabTitle,
@@ -1052,14 +1164,20 @@ function analyzeOperationalTabs(
         orphanBalanceImpactingRows: 0,
         orphanBalanceImpactingNominal: 0,
         partialWarningRows: pengajuanPartialWarn,
+        gridRowCountBefore: pengajuanTrim.gridRowCountBefore,
+        gridColumnCount: pengajuanTrim.gridColumnCount,
+        trailingEmptyRowsExcess: pengajuanTrim.trailingEmptyRowsExcess,
+        trailingEmptyRowsToTrim: pengajuanTrim.toTrim,
+        estimatedCellsFreed: pengajuanTrim.cellsFreed,
         rowsToRemoveWithCurrentOptions: pengajuanRemovedEmpty + pengajuanRemovedDup,
         rowsRemainingAfter: pengajuanSurviving.length,
         estimatedWriteRequests: estimateWriteRequestsForPlan(
           pengajuanTab,
           pengajuanDeleteIndices,
-          pengajuanSurviving
+          pengajuanSurviving,
+          pengajuanTrim.toTrim
         ),
-        willModify: pengajuanTab.exists && pengajuanDeleteIndices.length > 0
+        willModify: pengajuanTab.exists && (pengajuanDeleteIndices.length > 0 || pengajuanTrim.toTrim > 0)
       }
     },
     {
@@ -1070,6 +1188,9 @@ function analyzeOperationalTabs(
       removedOrphanCount: laporanRemovedOrphans,
       removedEmptyCount: laporanRemovedEmpty,
       removedExactDuplicateCount: laporanRemovedDup,
+      trailingTrimStartIndex: laporanTrim.startIdx,
+      trailingTrimEndIndex: laporanTrim.endIdx,
+      trailingTrimCount: laporanTrim.toTrim,
       summary: {
         key: 'laporan',
         tabTitle: laporanTab.tabTitle,
@@ -1082,15 +1203,21 @@ function analyzeOperationalTabs(
         orphanBalanceImpactingRows: laporanOrphanBalance,
         orphanBalanceImpactingNominal: laporanOrphanBalanceNominal,
         partialWarningRows: laporanPartialWarn,
+        gridRowCountBefore: laporanTrim.gridRowCountBefore,
+        gridColumnCount: laporanTrim.gridColumnCount,
+        trailingEmptyRowsExcess: laporanTrim.trailingEmptyRowsExcess,
+        trailingEmptyRowsToTrim: laporanTrim.toTrim,
+        estimatedCellsFreed: laporanTrim.cellsFreed,
         rowsToRemoveWithCurrentOptions:
           laporanRemovedOrphans + laporanRemovedEmpty + laporanRemovedDup,
         rowsRemainingAfter: laporanSurviving.length,
         estimatedWriteRequests: estimateWriteRequestsForPlan(
           laporanTab,
           laporanDeleteIndices,
-          laporanSurviving
+          laporanSurviving,
+          laporanTrim.toTrim
         ),
-        willModify: laporanTab.exists && laporanDeleteIndices.length > 0
+        willModify: laporanTab.exists && (laporanDeleteIndices.length > 0 || laporanTrim.toTrim > 0)
       }
     },
     {
@@ -1101,6 +1228,9 @@ function analyzeOperationalTabs(
       removedOrphanCount: historyRemovedOrphans,
       removedEmptyCount: historyRemovedEmpty,
       removedExactDuplicateCount: historyRemovedDup,
+      trailingTrimStartIndex: historyTrim.startIdx,
+      trailingTrimEndIndex: historyTrim.endIdx,
+      trailingTrimCount: historyTrim.toTrim,
       summary: {
         key: 'itemReviewHistory',
         tabTitle: historyTab.tabTitle,
@@ -1113,15 +1243,21 @@ function analyzeOperationalTabs(
         orphanBalanceImpactingRows: 0,
         orphanBalanceImpactingNominal: 0,
         partialWarningRows: historyPartialWarn,
+        gridRowCountBefore: historyTrim.gridRowCountBefore,
+        gridColumnCount: historyTrim.gridColumnCount,
+        trailingEmptyRowsExcess: historyTrim.trailingEmptyRowsExcess,
+        trailingEmptyRowsToTrim: historyTrim.toTrim,
+        estimatedCellsFreed: historyTrim.cellsFreed,
         rowsToRemoveWithCurrentOptions:
           historyRemovedOrphans + historyRemovedEmpty + historyRemovedDup,
         rowsRemainingAfter: historySurviving.length,
         estimatedWriteRequests: estimateWriteRequestsForPlan(
           historyTab,
           historyDeleteIndices,
-          historySurviving
+          historySurviving,
+          historyTrim.toTrim
         ),
-        willModify: historyTab.exists && historyDeleteIndices.length > 0
+        willModify: historyTab.exists && (historyDeleteIndices.length > 0 || historyTrim.toTrim > 0)
       }
     },
     {
@@ -1132,6 +1268,9 @@ function analyzeOperationalTabs(
       removedOrphanCount: kategoriRemovedOrphans,
       removedEmptyCount: kategoriRemovedEmpty,
       removedExactDuplicateCount: kategoriRemovedDup,
+      trailingTrimStartIndex: kategoriTrim.startIdx,
+      trailingTrimEndIndex: kategoriTrim.endIdx,
+      trailingTrimCount: kategoriTrim.toTrim,
       summary: {
         key: 'kategoriLaporan',
         tabTitle: kategoriTab.tabTitle,
@@ -1144,15 +1283,21 @@ function analyzeOperationalTabs(
         orphanBalanceImpactingRows: 0,
         orphanBalanceImpactingNominal: 0,
         partialWarningRows: kategoriPartialWarn,
+        gridRowCountBefore: kategoriTrim.gridRowCountBefore,
+        gridColumnCount: kategoriTrim.gridColumnCount,
+        trailingEmptyRowsExcess: kategoriTrim.trailingEmptyRowsExcess,
+        trailingEmptyRowsToTrim: kategoriTrim.toTrim,
+        estimatedCellsFreed: kategoriTrim.cellsFreed,
         rowsToRemoveWithCurrentOptions:
           kategoriRemovedOrphans + kategoriRemovedEmpty + kategoriRemovedDup,
         rowsRemainingAfter: kategoriSurviving.length,
         estimatedWriteRequests: estimateWriteRequestsForPlan(
           kategoriTab,
           kategoriDeleteIndices,
-          kategoriSurviving
+          kategoriSurviving,
+          kategoriTrim.toTrim
         ),
-        willModify: kategoriTab.exists && kategoriDeleteIndices.length > 0
+        willModify: kategoriTab.exists && (kategoriDeleteIndices.length > 0 || kategoriTrim.toTrim > 0)
       }
     },
     buildCompactionOnlyPlan('activity'),
@@ -1190,6 +1335,16 @@ function buildPreviewFromAnalysis(analysis: FullCleanupAnalysis): OrphanCleanupP
   const historySummary = tabs.find((t) => t.key === 'itemReviewHistory');
   const kategoriSummary = tabs.find((t) => t.key === 'kategoriLaporan');
 
+  const needsSharedTrailingTrimBatch = analysis.plans.some((p) => {
+    if (p.trailingTrimCount <= 0) return false;
+    if (p.rowIndicesToDelete.length === 0) return true;
+    const maxRowLimit = Math.max(p.loaded.rawRows.length, p.loaded.meta?.rowCount || 0);
+    const ranges = buildDescendingDeleteRanges(p.rowIndicesToDelete, maxRowLimit);
+    return !p.loaded.meta || ranges.length > DELETE_DIMENSION_STRATEGY_MAX_RANGES;
+  });
+
+  const perTabWrites = tabs.reduce((sum, t) => sum + t.estimatedWriteRequests, 0);
+
   return {
     spreadsheetId: analysis.spreadsheetId,
     scannedAt: analysis.scannedAt,
@@ -1206,9 +1361,12 @@ function buildPreviewFromAnalysis(analysis: FullCleanupAnalysis): OrphanCleanupP
       itemReviewHistoryOrphans: historySummary?.orphanSafeRows || 0,
       kategoriLaporanOrphans: kategoriSummary?.orphanSafeRows || 0,
       partialWarningRows: tabs.reduce((sum, t) => sum + t.partialWarningRows, 0),
+      trailingEmptyRowsExcess: tabs.reduce((sum, t) => sum + t.trailingEmptyRowsExcess, 0),
+      trailingEmptyRowsToTrim: tabs.reduce((sum, t) => sum + t.trailingEmptyRowsToTrim, 0),
+      estimatedCellsFreed: tabs.reduce((sum, t) => sum + t.estimatedCellsFreed, 0),
       totalRowsToRemove: tabs.reduce((sum, t) => sum + t.rowsToRemoveWithCurrentOptions, 0),
       tabsToModify: tabs.filter((t) => t.willModify).length,
-      estimatedWriteRequests: tabs.reduce((sum, t) => sum + t.estimatedWriteRequests, 0)
+      estimatedWriteRequests: perTabWrites + (needsSharedTrailingTrimBatch ? 1 : 0)
     },
     samples: analysis.samples,
     warnings: analysis.warnings
@@ -1443,10 +1601,14 @@ async function applyTabCleanupPlanSafely(
   token: string,
   spreadsheetId: string,
   plan: EvaluatedTabPlan
-): Promise<{ writeRequestsUsed: number; strategy: 'NONE' | 'DELETE_DIMENSION' | 'CHUNKED_REWRITE' }> {
-  const { loaded, rowIndicesToDelete } = plan;
+): Promise<{
+  writeRequestsUsed: number;
+  strategy: 'NONE' | 'DELETE_DIMENSION' | 'CHUNKED_REWRITE';
+  trimmedTrailingInSameBatch: boolean;
+}> {
+  const { loaded, rowIndicesToDelete, trailingTrimStartIndex, trailingTrimEndIndex, trailingTrimCount } = plan;
   if (!loaded.exists || rowIndicesToDelete.length === 0) {
-    return { writeRequestsUsed: 0, strategy: 'NONE' };
+    return { writeRequestsUsed: 0, strategy: 'NONE', trimmedTrailingInSameBatch: false };
   }
   if (loaded.headerRow.length === 0 || isCompletelyEmptyRow(loaded.headerRow)) {
     throw new Error(`Pengaman aktif: Header Baris 1 pada tab "${loaded.tabTitle}" kosong. Pembersihan dibatalkan.`);
@@ -1455,24 +1617,100 @@ async function applyTabCleanupPlanSafely(
   const maxRowLimit = Math.min(loaded.rawRows.length, loaded.meta?.rowCount || loaded.rawRows.length);
   const descendingRanges = buildDescendingDeleteRanges(rowIndicesToDelete, maxRowLimit);
   if (descendingRanges.length === 0) {
-    return { writeRequestsUsed: 0, strategy: 'NONE' };
+    return { writeRequestsUsed: 0, strategy: 'NONE', trimmedTrailingInSameBatch: false };
   }
 
   // Primary Strategy: Atomic bottom-up deleteDimension (1 write request per <=250 contiguous ranges)
   if (loaded.meta && descendingRanges.length <= DELETE_DIMENSION_STRATEGY_MAX_RANGES) {
+    const combinedRanges: RowDeleteRange[] = [];
+    let trimmedTrailingInSameBatch = false;
+    if (
+      trailingTrimCount > 0 &&
+      trailingTrimStartIndex !== null &&
+      trailingTrimEndIndex !== null &&
+      trailingTrimStartIndex >= loaded.rawRows.length &&
+      trailingTrimEndIndex > trailingTrimStartIndex
+    ) {
+      // Highest indices first (bottom-to-top) so trailing trim never shifts rowIndicesToDelete
+      combinedRanges.push({
+        startIndex: trailingTrimStartIndex,
+        endIndex: trailingTrimEndIndex
+      });
+      trimmedTrailingInSameBatch = true;
+    }
+    combinedRanges.push(...descendingRanges);
+
     const writes = await executeAtomicDeleteDimension(
       token,
       spreadsheetId,
       loaded,
-      descendingRanges,
+      combinedRanges,
       plan.survivingEntries.length
     );
-    return { writeRequestsUsed: writes, strategy: 'DELETE_DIMENSION' };
+    return {
+      writeRequestsUsed: writes,
+      strategy: 'DELETE_DIMENSION',
+      trimmedTrailingInSameBatch
+    };
   }
 
-  // Fallback Strategy: Prefix-skipped large-chunk RAW rewrite + tail clear
+  // Fallback Strategy: Prefix-skipped large-chunk RAW rewrite + tail clear (trailing trim runs in shared batch after)
   const writes = await executePrefixSkippedChunkedRewrite(token, spreadsheetId, plan);
-  return { writeRequestsUsed: writes, strategy: 'CHUNKED_REWRITE' };
+  return { writeRequestsUsed: writes, strategy: 'CHUNKED_REWRITE', trimmedTrailingInSameBatch: false };
+}
+
+/**
+ * Executes trailing empty grid row trims across multiple tabs in ONE single `spreadsheets:batchUpdate` API call.
+ */
+async function executeBatchedTrailingEmptyTrim(
+  token: string,
+  spreadsheetId: string,
+  trimItems: Array<{
+    sheetId: number;
+    tabTitle: string;
+    startIndex: number;
+    endIndex: number;
+  }>
+): Promise<number> {
+  if (trimItems.length === 0) return 0;
+
+  const requests = trimItems.map((item) => ({
+    deleteDimension: {
+      range: {
+        sheetId: item.sheetId,
+        dimension: 'ROWS',
+        startIndex: item.startIndex,
+        endIndex: item.endIndex
+      }
+    }
+  }));
+
+  const res = await fetchWithRetry(
+    `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}:batchUpdate`,
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({
+        requests,
+        includeSpreadsheetInResponse: false
+      })
+    },
+    40_000,
+    3
+  );
+
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    const tabNames = trimItems.map((t) => t.tabTitle).join(', ');
+    throw new Error(
+      `Gagal memangkas baris kosong di bawah tab (${tabNames}) [${res.status}]: ${errText.slice(0, 260)}`
+    );
+  }
+
+  return 1;
 }
 
 async function acquireServerToken(): Promise<string> {
@@ -1524,15 +1762,28 @@ export async function executeOrphanCleanupOperation(
     const analysis = analyzeOperationalTabs(spreadsheetId, loadedMap, options);
 
     const tabResults: OrphanCleanupExecuteTabResult[] = [];
+    const deferredTrailingTrims: Array<{
+      tabResultIdx: number;
+      sheetId: number;
+      tabTitle: string;
+      startIndex: number;
+      endIndex: number;
+      rowsToTrim: number;
+      colCount: number;
+    }> = [];
+
     let totalOrphansRemoved = 0;
     let totalEmptyRowsRemoved = 0;
     let totalExactDuplicatesRemoved = 0;
+    let totalTrailingEmptyRowsTrimmed = 0;
+    let totalCellsFreed = 0;
     let totalWriteRequestsUsed = 0;
     let modifiedTabCount = 0;
 
     let laporanModified = false;
     let historyOrPengajuanModified = false;
     let kategoriModified = false;
+    let anyDataRowModified = false;
 
     for (const plan of analysis.plans) {
       if (!plan.summary.willModify) {
@@ -1543,6 +1794,8 @@ export async function executeOrphanCleanupOperation(
           removedOrphans: 0,
           removedEmptyRows: 0,
           removedExactDuplicates: 0,
+          trimmedTrailingEmptyRows: 0,
+          freedCells: 0,
           remainingDataRows: plan.survivingEntries.length,
           writeRequestsUsed: 0,
           strategy: 'NONE'
@@ -1550,35 +1803,107 @@ export async function executeOrphanCleanupOperation(
         continue;
       }
 
-      if (totalWriteRequestsUsed > 0) {
+      if (plan.rowIndicesToDelete.length > 0 && totalWriteRequestsUsed > 0) {
         await sleep(INTER_WRITE_DELAY_MS);
       }
 
       const applied = await applyTabCleanupPlanSafely(token, spreadsheetId, plan);
-      modifiedTabCount++;
-      totalOrphansRemoved += plan.removedOrphanCount;
-      totalEmptyRowsRemoved += plan.removedEmptyCount;
-      totalExactDuplicatesRemoved += plan.removedExactDuplicateCount;
-      totalWriteRequestsUsed += applied.writeRequestsUsed;
+      const colCount = plan.loaded.meta?.columnCount || 0;
+      let trimmedInTab = 0;
+      let freedInTab = 0;
 
-      if (plan.def.key === 'laporan') laporanModified = true;
-      if (plan.def.key === 'itemReviewHistory' || plan.def.key === 'pengajuan') {
-        historyOrPengajuanModified = true;
+      if (applied.trimmedTrailingInSameBatch) {
+        trimmedInTab = plan.trailingTrimCount;
+        freedInTab = trimmedInTab * colCount;
+      } else if (plan.trailingTrimCount > 0 && plan.loaded.meta) {
+        // Compute safe post-cleanup trim start index:
+        // - If CHUNKED_REWRITE ran, occupied rows = 1 + survivingEntries.length and grid is still meta.rowCount.
+        // - If NONE ran (trim-only tab), occupied rows = rawRows.length and grid is meta.rowCount.
+        const occupiedRows =
+          applied.strategy === 'CHUNKED_REWRITE'
+            ? 1 + plan.survivingEntries.length
+            : Math.max(1, plan.loaded.rawRows.length);
+        const startIndex = occupiedRows + TRAILING_EMPTY_ROW_BUFFER;
+        const endIndex = plan.loaded.meta.rowCount;
+        if (endIndex > startIndex) {
+          deferredTrailingTrims.push({
+            tabResultIdx: tabResults.length,
+            sheetId: plan.loaded.meta.sheetId,
+            tabTitle: plan.loaded.tabTitle,
+            startIndex,
+            endIndex,
+            rowsToTrim: endIndex - startIndex,
+            colCount
+          });
+        }
       }
-      if (plan.def.key === 'kategoriLaporan') kategoriModified = true;
+
+      const hadDataRowChanges = applied.strategy !== 'NONE';
+      if (hadDataRowChanges) {
+        anyDataRowModified = true;
+        totalOrphansRemoved += plan.removedOrphanCount;
+        totalEmptyRowsRemoved += plan.removedEmptyCount;
+        totalExactDuplicatesRemoved += plan.removedExactDuplicateCount;
+        totalWriteRequestsUsed += applied.writeRequestsUsed;
+
+        if (plan.def.key === 'laporan') laporanModified = true;
+        if (plan.def.key === 'itemReviewHistory' || plan.def.key === 'pengajuan') {
+          historyOrPengajuanModified = true;
+        }
+        if (plan.def.key === 'kategoriLaporan') kategoriModified = true;
+      }
+
+      if (trimmedInTab > 0) {
+        totalTrailingEmptyRowsTrimmed += trimmedInTab;
+        totalCellsFreed += freedInTab;
+      }
 
       tabResults.push({
         key: plan.def.key,
         tabTitle: plan.loaded.tabTitle,
-        modified: true,
-        removedOrphans: plan.removedOrphanCount,
-        removedEmptyRows: plan.removedEmptyCount,
-        removedExactDuplicates: plan.removedExactDuplicateCount,
+        modified: hadDataRowChanges || trimmedInTab > 0,
+        removedOrphans: hadDataRowChanges ? plan.removedOrphanCount : 0,
+        removedEmptyRows: hadDataRowChanges ? plan.removedEmptyCount : 0,
+        removedExactDuplicates: hadDataRowChanges ? plan.removedExactDuplicateCount : 0,
+        trimmedTrailingEmptyRows: trimmedInTab,
+        freedCells: freedInTab,
         remainingDataRows: plan.survivingEntries.length,
         writeRequestsUsed: applied.writeRequestsUsed,
         strategy: applied.strategy
       });
     }
+
+    // Execute all trim-only and post-rewrite trailing empty row trims in 1 single batchUpdate call
+    if (deferredTrailingTrims.length > 0) {
+      if (totalWriteRequestsUsed > 0) {
+        await sleep(INTER_WRITE_DELAY_MS);
+      }
+      const trimWrites = await executeBatchedTrailingEmptyTrim(
+        token,
+        spreadsheetId,
+        deferredTrailingTrims
+      );
+      totalWriteRequestsUsed += trimWrites;
+
+      for (const item of deferredTrailingTrims) {
+        const entry = tabResults[item.tabResultIdx];
+        if (!entry) continue;
+        const freed = item.rowsToTrim * item.colCount;
+        entry.modified = true;
+        entry.trimmedTrailingEmptyRows = item.rowsToTrim;
+        entry.freedCells = freed;
+        if (entry.strategy === 'NONE') {
+          entry.strategy = 'DELETE_DIMENSION';
+        }
+        if (entry.writeRequestsUsed === 0) {
+          entry.writeRequestsUsed = 1;
+        }
+        totalTrailingEmptyRowsTrimmed += item.rowsToTrim;
+        totalCellsFreed += freed;
+      }
+    }
+
+    modifiedTabCount = tabResults.filter((t) => t.modified).length;
 
     // Invalidate relevant server RAM & Firestore caches immediately so all clients read fresh compacted data
     if (laporanModified) {
@@ -1590,7 +1915,7 @@ export async function executeOrphanCleanupOperation(
     if (kategoriModified) {
       invalidateKategoriRowsCache(spreadsheetId);
     }
-    if (tabResults.some((t) => t.modified)) {
+    if (anyDataRowModified) {
       invalidateServerSyncCache(spreadsheetId);
     }
 
@@ -1603,6 +1928,8 @@ export async function executeOrphanCleanupOperation(
       totalOrphansRemoved,
       totalEmptyRowsRemoved,
       totalExactDuplicatesRemoved,
+      totalTrailingEmptyRowsTrimmed,
+      totalCellsFreed,
       totalRowsRemoved:
         totalOrphansRemoved + totalEmptyRowsRemoved + totalExactDuplicatesRemoved,
       totalWriteRequestsUsed,

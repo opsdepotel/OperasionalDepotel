@@ -736,7 +736,7 @@ export const AdminDashboardCards: React.FC<AdminDashboardCardsProps> = ({
             <p className="text-[11px] text-slate-500 font-medium mt-0.5 leading-relaxed">
               Pindai &amp; bersihkan orphan pada <span className="font-semibold text-slate-700">Laporan</span>,{' '}
               <span className="font-semibold text-slate-700">ItemReviewHistory</span>, dan{' '}
-              <span className="font-semibold text-slate-700">KategoriLaporan</span>, sekaligus padatkan baris kosong di tengah 7 tab operasional.
+              <span className="font-semibold text-slate-700">KategoriLaporan</span>, padatkan baris kosong di tengah, serta pangkas baris kosong berlebih di bawah 6 tab operasional (sisakan 200 baris buffer).
             </p>
           </div>
 
@@ -782,10 +782,14 @@ export const AdminDashboardCards: React.FC<AdminDashboardCardsProps> = ({
             onCleanupCompleted={(res) => {
               const dupPart =
                 res.totalExactDuplicatesRemoved > 0
-                  ? `, serta ${res.totalExactDuplicatesRemoved} baris duplikat identik`
+                  ? `, ${res.totalExactDuplicatesRemoved.toLocaleString('id-ID')} duplikat identik`
+                  : '';
+              const trimPart =
+                (res.totalTrailingEmptyRowsTrimmed || 0) > 0
+                  ? `, serta memangkas ${res.totalTrailingEmptyRowsTrimmed.toLocaleString('id-ID')} baris kosong di bawah (hemat ±${(res.totalCellsFreed || 0).toLocaleString('id-ID')} sel)`
                   : '';
               onSetPurgeMsg(
-                `Berhasil membersihkan ${res.totalOrphansRemoved} baris orphan, ${res.totalEmptyRowsRemoved} baris kosong${dupPart} pada ${res.modifiedTabCount} tab (${res.totalWriteRequestsUsed} write API).`
+                `Berhasil membersihkan ${res.totalOrphansRemoved.toLocaleString('id-ID')} baris orphan, ${res.totalEmptyRowsRemoved.toLocaleString('id-ID')} baris kosong di tengah${dupPart}${trimPart} pada ${res.modifiedTabCount} tab (${res.totalWriteRequestsUsed} write API).`
               );
               if (onOrphanCleanupCompleted) {
                 onOrphanCleanupCompleted();
@@ -1123,6 +1127,8 @@ export const AdminDashboardCards: React.FC<AdminDashboardCardsProps> = ({
             onClose={() => setIsKategoriLaporanOpen(false)}
             spreadsheetId={spreadsheetId}
             usageItems={usageItems}
+            requests={requests}
+            profiles={profiles}
             formatIDR={formatIDR}
           />
         </Suspense>

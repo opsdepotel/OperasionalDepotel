@@ -3042,6 +3042,7 @@ User Agent: ${navigator.userAgent}`;
               onClose={() => setIsManualActivityModalOpen(false)}
               profiles={profiles}
               sites={sites}
+              activities={activities}
               currentAdminEmail={email}
               onSubmitManualActivity={onSaveManualActivity}
             />

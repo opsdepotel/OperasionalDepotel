@@ -5,7 +5,7 @@
 
 import React, { useEffect, useMemo, useState, useCallback } from 'react';
 import { createPortal } from 'react-dom';
-import { KategoriLaporanRow, UsageReportItem } from '../types';
+import { BudgetRequest, KategoriLaporanRow, UsageReportItem, UserProfile } from '../types';
 import {
   STANDARD_EXPENSE_CATEGORIES,
   SPECIAL_CATEGORY_LABELS
@@ -30,7 +30,8 @@ import {
   Loader2,
   Layers,
   ChevronLeft,
-  ChevronRight
+  ChevronRight,
+  RotateCcw
 } from 'lucide-react';
 
 interface AdminKategoriLaporanModalProps {
@@ -38,10 +39,57 @@ interface AdminKategoriLaporanModalProps {
   onClose: () => void;
   spreadsheetId?: string | null;
   usageItems: UsageReportItem[];
+  requests?: BudgetRequest[];
+  profiles?: UserProfile[];
   formatIDR: (num: any) => string;
 }
 
 const PAGE_SIZE = 50;
+
+const MONTH_OPTIONS: Array<{ value: string; label: string }> = [
+  { value: '01', label: 'Januari' },
+  { value: '02', label: 'Februari' },
+  { value: '03', label: 'Maret' },
+  { value: '04', label: 'April' },
+  { value: '05', label: 'Mei' },
+  { value: '06', label: 'Juni' },
+  { value: '07', label: 'Juli' },
+  { value: '08', label: 'Agustus' },
+  { value: '09', label: 'September' },
+  { value: '10', label: 'Oktober' },
+  { value: '11', label: 'November' },
+  { value: '12', label: 'Desember' }
+];
+
+function extractYearMonthFromDate(rawDate?: string | null): { year: string; month: string } | null {
+  const str = String(rawDate || '').trim();
+  if (!str) return null;
+
+  // ISO or YYYY/MM/DD
+  const iso = str.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})/);
+  if (iso) {
+    const y = iso[1];
+    const m = iso[2].padStart(2, '0');
+    if (Number(m) >= 1 && Number(m) <= 12) return { year: y, month: m };
+  }
+
+  // DD/MM/YYYY or DD-MM-YYYY
+  const dmy = str.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{4})/);
+  if (dmy) {
+    const m = dmy[2].padStart(2, '0');
+    const y = dmy[3];
+    if (Number(m) >= 1 && Number(m) <= 12) return { year: y, month: m };
+  }
+
+  const parsed = new Date(str);
+  if (!isNaN(parsed.getTime())) {
+    return {
+      year: String(parsed.getFullYear()),
+      month: String(parsed.getMonth() + 1).padStart(2, '0')
+    };
+  }
+  return null;
+}
 
 const SUMBER_LABEL: Record<string, string> = {
   AUTO_BBM: 'Auto BBM',
@@ -81,6 +129,8 @@ export const AdminKategoriLaporanModal: React.FC<AdminKategoriLaporanModalProps>
   onClose,
   spreadsheetId,
   usageItems,
+  requests = [],
+  profiles = [],
   formatIDR
 }) => {
   const [rows, setRows] = useState<KategoriLaporanRow[]>([]);
@@ -88,6 +138,10 @@ export const AdminKategoriLaporanModal: React.FC<AdminKategoriLaporanModalProps>
   const [loadError, setLoadError] = useState<string | null>(null);
 
   const [searchQuery, setSearchQuery] = useState('');
+  const [monthFilter, setMonthFilter] = useState<string>('ALL');
+  const [yearFilter, setYearFilter] = useState<string>('ALL');
+  const [divisiFilter, setDivisiFilter] = useState<string>('ALL');
+  const [subDivisiFilter, setSubDivisiFilter] = useState<string>('ALL');
   const [statusFilter, setStatusFilter] = useState<string>('ALL');
   const [sumberFilter, setSumberFilter] = useState<string>('ALL');
   const [categoryFilter, setCategoryFilter] = useState<string>('ALL');
@@ -118,7 +172,7 @@ export const AdminKategoriLaporanModal: React.FC<AdminKategoriLaporanModalProps>
 
   useEffect(() => {
     setPage(1);
-  }, [searchQuery, statusFilter, sumberFilter, categoryFilter]);
+  }, [searchQuery, monthFilter, yearFilter, divisiFilter, subDivisiFilter, statusFilter, sumberFilter, categoryFilter]);
 
   const usageItemById = useMemo(() => {
     const map = new Map<string, UsageReportItem>();
@@ -128,42 +182,102 @@ export const AdminKategoriLaporanModal: React.FC<AdminKategoriLaporanModalProps>
     return map;
   }, [usageItems]);
 
-  const summary = useMemo(() => {
-    const uniqueItems = new Set<string>();
-    const categoryTotals = new Map<string, { kategori: string; count: number; total: number }>();
-    let totalNominal = 0;
-    let sesuaiCount = 0;
-    let selisihCount = 0;
-    let perluCekCount = 0;
-
-    for (const r of rows) {
-      if (r.itemId) uniqueItems.add(r.itemId.trim().toUpperCase());
-      const nom = Number(r.nominal) || 0;
-      totalNominal += nom;
-
-      const st = (r.status || '').toUpperCase();
-      if (st === 'SESUAI') sesuaiCount++;
-      else if (st === 'SELISIH') selisihCount++;
-      else perluCekCount++;
-
-      const catKey = r.kategori || SPECIAL_CATEGORY_LABELS.BELUM_TERKATEGORI;
-      const prev = categoryTotals.get(catKey) || { kategori: catKey, count: 0, total: 0 };
-      prev.count += 1;
-      prev.total += nom;
-      categoryTotals.set(catKey, prev);
+  const requestById = useMemo(() => {
+    const map = new Map<string, BudgetRequest>();
+    for (const req of requests) {
+      if (req.id) map.set(req.id.trim().toUpperCase(), req);
     }
+    return map;
+  }, [requests]);
 
-    const breakdown = Array.from(categoryTotals.values()).sort((a, b) => b.total - a.total);
-    return {
-      totalRows: rows.length,
-      uniqueItemCount: uniqueItems.size,
-      totalNominal,
-      sesuaiCount,
-      selisihCount,
-      perluCekCount,
-      breakdown
-    };
-  }, [rows]);
+  const profileByEmail = useMemo(() => {
+    const map = new Map<string, UserProfile>();
+    for (const p of profiles) {
+      const emailKey = (p.email || '').trim().toLowerCase();
+      if (emailKey && !map.has(emailKey)) {
+        map.set(emailKey, p);
+      }
+    }
+    return map;
+  }, [profiles]);
+
+  const enrichedRows = useMemo(() => {
+    return rows.map((row) => {
+      const itemKey = (row.itemId || '').trim().toUpperCase();
+      const parentItem = usageItemById.get(itemKey);
+      const reqKey = (row.requestUid || parentItem?.requestId || '').trim().toUpperCase();
+      const parentReq = requestById.get(reqKey);
+      const userEmail = (parentReq?.userEmail || '').trim().toLowerCase();
+      const profile = userEmail ? profileByEmail.get(userEmail) : undefined;
+      const divisi = (profile?.divisi || '').trim();
+      const subDivisi = (profile?.subDivisi || '').trim();
+      const userName = (profile?.nama || profile?.userId || parentReq?.userEmail || '').trim();
+      const effectiveDate = row.tanggal || parentItem?.tanggalPenggunaan || parentReq?.tanggalPemakaian || '';
+      const ym = extractYearMonthFromDate(effectiveDate);
+      return {
+        row,
+        year: ym?.year || '',
+        month: ym?.month || '',
+        divisi,
+        subDivisi,
+        userName,
+        userEmail
+      };
+    });
+  }, [rows, usageItemById, requestById, profileByEmail]);
+
+  const availableYears = useMemo(() => {
+    const set = new Set<string>();
+    for (const item of enrichedRows) {
+      if (item.year) set.add(item.year);
+    }
+    return Array.from(set).sort((a, b) => b.localeCompare(a));
+  }, [enrichedRows]);
+
+  const availableDivisions = useMemo(() => {
+    const byUpper = new Map<string, string>();
+    for (const p of profiles) {
+      const d = (p.divisi || '').trim();
+      if (d && !byUpper.has(d.toUpperCase())) byUpper.set(d.toUpperCase(), d);
+    }
+    for (const item of enrichedRows) {
+      if (item.divisi && !byUpper.has(item.divisi.toUpperCase())) {
+        byUpper.set(item.divisi.toUpperCase(), item.divisi);
+      }
+    }
+    return Array.from(byUpper.values()).sort((a, b) => a.localeCompare(b));
+  }, [profiles, enrichedRows]);
+
+  const availableSubDivisions = useMemo(() => {
+    const byUpper = new Map<string, string>();
+    const targetDivUpper = divisiFilter !== 'ALL' ? divisiFilter.trim().toUpperCase() : '';
+    for (const p of profiles) {
+      const d = (p.divisi || '').trim();
+      const sd = (p.subDivisi || '').trim();
+      if (!sd) continue;
+      if (targetDivUpper && d.toUpperCase() !== targetDivUpper) continue;
+      if (!byUpper.has(sd.toUpperCase())) byUpper.set(sd.toUpperCase(), sd);
+    }
+    for (const item of enrichedRows) {
+      if (!item.subDivisi) continue;
+      if (targetDivUpper && item.divisi.toUpperCase() !== targetDivUpper) continue;
+      if (!byUpper.has(item.subDivisi.toUpperCase())) {
+        byUpper.set(item.subDivisi.toUpperCase(), item.subDivisi);
+      }
+    }
+    return Array.from(byUpper.values()).sort((a, b) => a.localeCompare(b));
+  }, [profiles, enrichedRows, divisiFilter]);
+
+  // Reset SubDivisi filter automatically if it does not exist under newly selected Divisi
+  useEffect(() => {
+    if (subDivisiFilter === 'ALL') return;
+    const stillValid = availableSubDivisions.some(
+      (sd) => sd.toUpperCase() === subDivisiFilter.toUpperCase()
+    );
+    if (!stillValid) {
+      setSubDivisiFilter('ALL');
+    }
+  }, [availableSubDivisions, subDivisiFilter]);
 
   const availableCategories = useMemo(() => {
     const base = STANDARD_EXPENSE_CATEGORIES.map(c => c.label);
@@ -177,26 +291,102 @@ export const AdminKategoriLaporanModal: React.FC<AdminKategoriLaporanModalProps>
     return Array.from(new Set([...base, ...extras, ...fromData]));
   }, [rows]);
 
-  const filteredRows = useMemo(() => {
+  // Stage 1: Scope filter (everything except categoryFilter) so category summary cards stay interactive
+  const scopeFilteredEntries = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    return rows.filter(r => {
+    const targetDivUpper = divisiFilter !== 'ALL' ? divisiFilter.trim().toUpperCase() : '';
+    const targetSubDivUpper = subDivisiFilter !== 'ALL' ? subDivisiFilter.trim().toUpperCase() : '';
+
+    return enrichedRows.filter((entry) => {
+      const r = entry.row;
+      if (yearFilter !== 'ALL' && entry.year !== yearFilter) return false;
+      if (monthFilter !== 'ALL' && entry.month !== monthFilter) return false;
+      if (targetDivUpper && entry.divisi.toUpperCase() !== targetDivUpper) return false;
+      if (targetSubDivUpper && entry.subDivisi.toUpperCase() !== targetSubDivUpper) return false;
       if (statusFilter !== 'ALL' && (r.status || '').toUpperCase() !== statusFilter) return false;
       if (sumberFilter !== 'ALL' && (r.sumber || '').toUpperCase() !== sumberFilter) return false;
-      if (categoryFilter !== 'ALL' && r.kategori !== categoryFilter) return false;
       if (q) {
-        const hay = `${r.itemId} ${r.requestUid} ${r.keterangan} ${r.kategori} ${r.tanggal}`.toLowerCase();
+        const hay = `${r.itemId} ${r.requestUid} ${r.keterangan} ${r.kategori} ${r.tanggal} ${entry.divisi} ${entry.subDivisi} ${entry.userName} ${entry.userEmail}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
     });
-  }, [rows, statusFilter, sumberFilter, categoryFilter, searchQuery]);
+  }, [enrichedRows, yearFilter, monthFilter, divisiFilter, subDivisiFilter, statusFilter, sumberFilter, searchQuery]);
 
-  const totalPages = Math.max(1, Math.ceil(filteredRows.length / PAGE_SIZE));
+  // Stage 2: Apply categoryFilter
+  const filteredEntries = useMemo(() => {
+    if (categoryFilter === 'ALL') return scopeFilteredEntries;
+    return scopeFilteredEntries.filter((e) => e.row.kategori === categoryFilter);
+  }, [scopeFilteredEntries, categoryFilter]);
+
+  const hasActiveFilters =
+    searchQuery.trim() !== '' ||
+    monthFilter !== 'ALL' ||
+    yearFilter !== 'ALL' ||
+    divisiFilter !== 'ALL' ||
+    subDivisiFilter !== 'ALL' ||
+    statusFilter !== 'ALL' ||
+    sumberFilter !== 'ALL' ||
+    categoryFilter !== 'ALL';
+
+  const handleResetFilters = () => {
+    setSearchQuery('');
+    setMonthFilter('ALL');
+    setYearFilter('ALL');
+    setDivisiFilter('ALL');
+    setSubDivisiFilter('ALL');
+    setStatusFilter('ALL');
+    setSumberFilter('ALL');
+    setCategoryFilter('ALL');
+  };
+
+  const summary = useMemo(() => {
+    const uniqueItems = new Set<string>();
+    const categoryTotals = new Map<string, { kategori: string; count: number; total: number }>();
+    let totalNominal = 0;
+    let sesuaiCount = 0;
+    let selisihCount = 0;
+    let perluCekCount = 0;
+
+    for (const { row: r } of filteredEntries) {
+      if (r.itemId) uniqueItems.add(r.itemId.trim().toUpperCase());
+      const nom = Number(r.nominal) || 0;
+      totalNominal += nom;
+
+      const st = (r.status || '').toUpperCase();
+      if (st === 'SESUAI') sesuaiCount++;
+      else if (st === 'SELISIH') selisihCount++;
+      else perluCekCount++;
+    }
+
+    for (const { row: r } of scopeFilteredEntries) {
+      const nom = Number(r.nominal) || 0;
+      const catKey = r.kategori || SPECIAL_CATEGORY_LABELS.BELUM_TERKATEGORI;
+      const prev = categoryTotals.get(catKey) || { kategori: catKey, count: 0, total: 0 };
+      prev.count += 1;
+      prev.total += nom;
+      categoryTotals.set(catKey, prev);
+    }
+
+    const breakdown = Array.from(categoryTotals.values()).sort((a, b) => b.total - a.total);
+    return {
+      totalRows: filteredEntries.length,
+      allRowsCount: rows.length,
+      uniqueItemCount: uniqueItems.size,
+      totalNominal,
+      sesuaiCount,
+      selisihCount,
+      perluCekCount,
+      breakdown
+    };
+  }, [filteredEntries, scopeFilteredEntries, rows.length]);
+
+  const totalPages = Math.max(1, Math.ceil(filteredEntries.length / PAGE_SIZE));
   const safePage = Math.min(page, totalPages);
-  const pagedRows = useMemo(() => {
+  const pagedEntries = useMemo(() => {
     const start = (safePage - 1) * PAGE_SIZE;
-    return filteredRows.slice(start, start + PAGE_SIZE);
-  }, [filteredRows, safePage]);
+    return filteredEntries.slice(start, start + PAGE_SIZE);
+  }, [filteredEntries, safePage]);
 
   const openEditForItem = (row: KategoriLaporanRow) => {
     const targetUpper = (row.itemId || '').trim().toUpperCase();
@@ -226,6 +416,9 @@ export const AdminKategoriLaporanModal: React.FC<AdminKategoriLaporanModalProps>
       'ItemID',
       'RequestUID',
       'Tanggal',
+      'User',
+      'Divisi',
+      'SubDivisi',
       'Keterangan',
       'Nominal',
       'Kategori',
@@ -235,12 +428,15 @@ export const AdminKategoriLaporanModal: React.FC<AdminKategoriLaporanModalProps>
     ];
     const lines = [
       headers.map(escapeCsvCell).join(','),
-      ...filteredRows.map(r =>
+      ...filteredEntries.map(({ row: r, userName, divisi, subDivisi }) =>
         [
           r.kategoriId,
           r.itemId,
           r.requestUid,
           r.tanggal,
+          userName,
+          divisi,
+          subDivisi,
           r.keterangan,
           r.nominal,
           r.kategori,
@@ -301,7 +497,7 @@ export const AdminKategoriLaporanModal: React.FC<AdminKategoriLaporanModalProps>
             <button
               type="button"
               onClick={handleExportCsv}
-              disabled={filteredRows.length === 0}
+              disabled={filteredEntries.length === 0}
               className="px-3 py-1.5 rounded-xl bg-emerald-500 hover:bg-emerald-600 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-40"
             >
               <Download className="w-3.5 h-3.5" />
@@ -347,6 +543,9 @@ export const AdminKategoriLaporanModal: React.FC<AdminKategoriLaporanModalProps>
               </p>
               <p className="text-[10px] text-slate-500 mt-0.5">
                 Dari {summary.uniqueItemCount.toLocaleString('id-ID')} ItemID unik
+                {hasActiveFilters && summary.allRowsCount !== summary.totalRows
+                  ? ` (total ${summary.allRowsCount.toLocaleString('id-ID')})`
+                  : ''}
               </p>
             </div>
 
@@ -433,54 +632,160 @@ export const AdminKategoriLaporanModal: React.FC<AdminKategoriLaporanModalProps>
           )}
 
           {/* Filters */}
-          <div className="bg-white p-3.5 rounded-xl border border-slate-200 shadow-2xs flex flex-col sm:flex-row gap-2.5">
-            <div className="relative flex-1">
-              <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-              <input
-                type="text"
-                value={searchQuery}
-                onChange={e => setSearchQuery(e.target.value)}
-                placeholder="Cari ItemID, UID, keterangan, kategori..."
-                className="w-full pl-9 pr-3 py-2 text-xs rounded-xl border border-slate-200 focus:outline-none focus:border-indigo-500"
-              />
+          <div className="bg-white p-3.5 rounded-xl border border-slate-200 shadow-2xs space-y-2.5">
+            {/* Row 1: Bulan, Tahun, Divisi, SubDivisi */}
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+              <div className="space-y-1">
+                <label
+                  htmlFor="kategori-filter-bulan"
+                  className="text-[10px] font-bold text-slate-500 uppercase tracking-wider block"
+                >
+                  Bulan
+                </label>
+                <select
+                  id="kategori-filter-bulan"
+                  value={monthFilter}
+                  onChange={e => setMonthFilter(e.target.value)}
+                  className="w-full px-3 py-2 text-xs font-medium rounded-xl border border-slate-200 bg-white text-slate-800 focus:outline-none focus:border-indigo-500"
+                >
+                  <option value="ALL">Semua Bulan</option>
+                  {MONTH_OPTIONS.map(m => (
+                    <option key={m.value} value={m.value}>
+                      {m.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="space-y-1">
+                <label
+                  htmlFor="kategori-filter-tahun"
+                  className="text-[10px] font-bold text-slate-500 uppercase tracking-wider block"
+                >
+                  Tahun
+                </label>
+                <select
+                  id="kategori-filter-tahun"
+                  value={yearFilter}
+                  onChange={e => setYearFilter(e.target.value)}
+                  className="w-full px-3 py-2 text-xs font-medium rounded-xl border border-slate-200 bg-white text-slate-800 focus:outline-none focus:border-indigo-500"
+                >
+                  <option value="ALL">Semua Tahun</option>
+                  {availableYears.map(yr => (
+                    <option key={yr} value={yr}>
+                      {yr}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="space-y-1">
+                <label
+                  htmlFor="kategori-filter-divisi"
+                  className="text-[10px] font-bold text-slate-500 uppercase tracking-wider block"
+                >
+                  Divisi
+                </label>
+                <select
+                  id="kategori-filter-divisi"
+                  value={divisiFilter}
+                  onChange={e => setDivisiFilter(e.target.value)}
+                  className="w-full px-3 py-2 text-xs font-medium rounded-xl border border-slate-200 bg-white text-slate-800 focus:outline-none focus:border-indigo-500"
+                >
+                  <option value="ALL">Semua Divisi ({availableDivisions.length})</option>
+                  {availableDivisions.map(div => (
+                    <option key={div} value={div}>
+                      {div}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="space-y-1">
+                <label
+                  htmlFor="kategori-filter-subdivisi"
+                  className="text-[10px] font-bold text-slate-500 uppercase tracking-wider block"
+                >
+                  SubDivisi
+                </label>
+                <select
+                  id="kategori-filter-subdivisi"
+                  value={subDivisiFilter}
+                  onChange={e => setSubDivisiFilter(e.target.value)}
+                  className="w-full px-3 py-2 text-xs font-medium rounded-xl border border-slate-200 bg-white text-slate-800 focus:outline-none focus:border-indigo-500"
+                >
+                  <option value="ALL">Semua SubDivisi ({availableSubDivisions.length})</option>
+                  {availableSubDivisions.map(sd => (
+                    <option key={sd} value={sd}>
+                      {sd}
+                    </option>
+                  ))}
+                </select>
+              </div>
             </div>
 
-            <select
-              value={statusFilter}
-              onChange={e => setStatusFilter(e.target.value)}
-              className="px-3 py-2 text-xs rounded-xl border border-slate-200 bg-white focus:outline-none focus:border-indigo-500"
-            >
-              <option value="ALL">Semua Status</option>
-              <option value="SESUAI">Sesuai</option>
-              <option value="SELISIH">Selisih</option>
-              <option value="PERLU_CEK">Perlu Cek</option>
-            </select>
+            {/* Row 2: Pencarian, Status, Sumber, Kategori, Reset */}
+            <div className="flex flex-col sm:flex-row gap-2.5">
+              <div className="relative flex-1">
+                <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={searchQuery}
+                  onChange={e => setSearchQuery(e.target.value)}
+                  placeholder="Cari ItemID, UID, user, divisi, keterangan, kategori..."
+                  className="w-full pl-9 pr-3 py-2 text-xs rounded-xl border border-slate-200 focus:outline-none focus:border-indigo-500"
+                />
+              </div>
 
-            <select
-              value={sumberFilter}
-              onChange={e => setSumberFilter(e.target.value)}
-              className="px-3 py-2 text-xs rounded-xl border border-slate-200 bg-white focus:outline-none focus:border-indigo-500"
-            >
-              <option value="ALL">Semua Sumber</option>
-              <option value="AI_FOTO">AI Foto</option>
-              <option value="AUTO_BBM">Auto BBM</option>
-              <option value="BELAJAR_MANUAL">Belajar Manual</option>
-              <option value="TEKS_LAPIS_1">Teks Lapis 1</option>
-              <option value="MANUAL">Manual Admin</option>
-            </select>
+              <select
+                value={statusFilter}
+                onChange={e => setStatusFilter(e.target.value)}
+                className="px-3 py-2 text-xs rounded-xl border border-slate-200 bg-white focus:outline-none focus:border-indigo-500"
+              >
+                <option value="ALL">Semua Status</option>
+                <option value="SESUAI">Sesuai</option>
+                <option value="SELISIH">Selisih</option>
+                <option value="PERLU_CEK">Perlu Cek</option>
+              </select>
 
-            <select
-              value={categoryFilter}
-              onChange={e => setCategoryFilter(e.target.value)}
-              className="px-3 py-2 text-xs rounded-xl border border-slate-200 bg-white focus:outline-none focus:border-indigo-500"
-            >
-              <option value="ALL">Semua Kategori</option>
-              {availableCategories.map(cat => (
-                <option key={cat} value={cat}>
-                  {cat}
-                </option>
-              ))}
-            </select>
+              <select
+                value={sumberFilter}
+                onChange={e => setSumberFilter(e.target.value)}
+                className="px-3 py-2 text-xs rounded-xl border border-slate-200 bg-white focus:outline-none focus:border-indigo-500"
+              >
+                <option value="ALL">Semua Sumber</option>
+                <option value="AI_FOTO">AI Foto</option>
+                <option value="AUTO_BBM">Auto BBM</option>
+                <option value="BELAJAR_MANUAL">Belajar Manual</option>
+                <option value="TEKS_LAPIS_1">Teks Lapis 1</option>
+                <option value="MANUAL">Manual Admin</option>
+              </select>
+
+              <select
+                value={categoryFilter}
+                onChange={e => setCategoryFilter(e.target.value)}
+                className="px-3 py-2 text-xs rounded-xl border border-slate-200 bg-white focus:outline-none focus:border-indigo-500"
+              >
+                <option value="ALL">Semua Kategori</option>
+                {availableCategories.map(cat => (
+                  <option key={cat} value={cat}>
+                    {cat}
+                  </option>
+                ))}
+              </select>
+
+              {hasActiveFilters && (
+                <button
+                  type="button"
+                  onClick={handleResetFilters}
+                  className="px-3 py-2 text-xs font-bold rounded-xl border border-slate-200 bg-slate-100 hover:bg-slate-200 text-slate-700 flex items-center justify-center gap-1.5 cursor-pointer shrink-0"
+                  title="Reset semua filter"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  <span>Reset</span>
+                </button>
+              )}
+            </div>
           </div>
 
           {/* Data Table */}
@@ -490,11 +795,17 @@ export const AdminKategoriLaporanModal: React.FC<AdminKategoriLaporanModalProps>
                 <Loader2 className="w-6 h-6 animate-spin text-indigo-600" />
                 <span className="text-xs font-medium">Memuat data dari sheet KategoriLaporan...</span>
               </div>
-            ) : filteredRows.length === 0 ? (
+            ) : filteredEntries.length === 0 ? (
               <div className="p-10 text-center space-y-1.5">
-                <p className="text-sm font-bold text-slate-700">Belum ada data KategoriLaporan</p>
+                <p className="text-sm font-bold text-slate-700">
+                  {hasActiveFilters
+                    ? 'Tidak ada data yang cocok dengan filter'
+                    : 'Belum ada data KategoriLaporan'}
+                </p>
                 <p className="text-xs text-slate-500 max-w-md mx-auto">
-                  Sheet KategoriLaporan otomatis terisi setiap kali ada Item Laporan baru yang disimpan (BBM, Pengajuan/Laporan Non-BBM, atau Dana Talangan baru).
+                  {hasActiveFilters
+                    ? 'Coba ubah pilihan Bulan, Tahun, Divisi, SubDivisi, atau klik tombol Reset untuk melihat semua baris.'
+                    : 'Sheet KategoriLaporan otomatis terisi setiap kali ada Item Laporan baru yang disimpan (BBM, Pengajuan/Laporan Non-BBM, atau Dana Talangan baru).'}
                 </p>
               </div>
             ) : (
@@ -505,6 +816,7 @@ export const AdminKategoriLaporanModal: React.FC<AdminKategoriLaporanModalProps>
                       <tr className="bg-slate-100/80 border-b border-slate-200 text-[10px] font-bold uppercase tracking-wider text-slate-500">
                         <th className="py-2.5 px-3">Tanggal</th>
                         <th className="py-2.5 px-3">UID / ItemID</th>
+                        <th className="py-2.5 px-3">Divisi / SubDivisi</th>
                         <th className="py-2.5 px-3">Keterangan</th>
                         <th className="py-2.5 px-3">Kategori</th>
                         <th className="py-2.5 px-3">Sumber</th>
@@ -514,7 +826,7 @@ export const AdminKategoriLaporanModal: React.FC<AdminKategoriLaporanModalProps>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100">
-                      {pagedRows.map(row => (
+                      {pagedEntries.map(({ row, divisi, subDivisi, userName }) => (
                         <tr key={row.kategoriId} className="hover:bg-slate-50/80">
                           <td className="py-2.5 px-3 whitespace-nowrap text-slate-600 tabular-nums">
                             {row.tanggal || '-'}
@@ -526,6 +838,19 @@ export const AdminKategoriLaporanModal: React.FC<AdminKategoriLaporanModalProps>
                             <div className="font-mono text-[10px] text-slate-400">
                               {row.itemId}
                             </div>
+                          </td>
+                          <td className="py-2.5 px-3 whitespace-nowrap">
+                            <div className="font-semibold text-[11px] text-slate-800">
+                              {divisi || '-'}
+                              {subDivisi ? (
+                                <span className="text-indigo-700 font-bold"> / {subDivisi}</span>
+                              ) : null}
+                            </div>
+                            {userName && (
+                              <div className="text-[10px] text-slate-400 truncate max-w-[150px]" title={userName}>
+                                {userName}
+                              </div>
+                            )}
                           </td>
                           <td className="py-2.5 px-3 max-w-xs">
                             <div className="text-slate-700 line-clamp-2" title={row.keterangan}>
@@ -579,8 +904,8 @@ export const AdminKategoriLaporanModal: React.FC<AdminKategoriLaporanModalProps>
                 <div className="px-4 py-2.5 border-t border-slate-200 bg-slate-50 flex items-center justify-between text-xs text-slate-600">
                   <span>
                     Menampilkan {((safePage - 1) * PAGE_SIZE + 1).toLocaleString('id-ID')}–
-                    {Math.min(safePage * PAGE_SIZE, filteredRows.length).toLocaleString('id-ID')} dari{' '}
-                    {filteredRows.length.toLocaleString('id-ID')} baris
+                    {Math.min(safePage * PAGE_SIZE, filteredEntries.length).toLocaleString('id-ID')} dari{' '}
+                    {filteredEntries.length.toLocaleString('id-ID')} baris
                   </span>
                   <div className="flex items-center gap-1.5">
                     <button

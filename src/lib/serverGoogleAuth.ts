@@ -9,7 +9,25 @@ let cachedAuthClient: any = null;
 let cachedTokenInfo: { token: string; expiresAt: number } | null = null;
 
 let cachedOAuthClient: any = null;
-let cachedOAuthTokenInfo: { token: string; expiresAt: number } | null = null;
+let cachedOAuthTokenInfo: { token: string; expiresAt: number; verifiedEmail?: string | null } | null = null;
+let lastOAuthError: string | null = null;
+
+async function fetchDriveAccountEmail(accessToken: string): Promise<string | null> {
+  try {
+    const driveRes = await fetch('https://www.googleapis.com/drive/v3/about?fields=user', {
+      headers: { Authorization: `Bearer ${accessToken}` },
+      signal: AbortSignal.timeout(5000)
+    });
+    if (driveRes.ok) {
+      const driveData = await driveRes.json();
+      const email = String(driveData?.user?.emailAddress || '').trim().toLowerCase();
+      if (email) return email;
+    }
+  } catch {
+    // Non-blocking
+  }
+  return null;
+}
 
 function cleanEnvVal(val?: string): string {
   if (!val) return '';
@@ -170,25 +188,33 @@ export async function getServerGoogleAuth(): Promise<{ auth: any; type: 'oauth' 
 }
 
 let oauthFailureCooldownUntil = 0;
-const OAUTH_FAILURE_COOLDOWN_MS = 30 * 60 * 1000; // 30 minutes circuit breaker if OAuth Refresh Token fails
+const OAUTH_PERMANENT_COOLDOWN_MS = 10 * 60 * 1000; // 10 minutes circuit breaker for permanent invalid_grant/invalid_client
+const OAUTH_TRANSIENT_COOLDOWN_MS = 30 * 1000; // 30 seconds for transient network/5xx errors
 
 /**
  * Gets a fresh access token using either Server OAuth Refresh Token or Service Account.
  */
 export async function getServerAccessToken(options?: {
   forceRefresh?: boolean;
+  includeVerifiedEmail?: boolean;
 }): Promise<{
   token: string | null;
   type: 'oauth' | 'service_account' | 'none';
   expiresAt?: number;
+  verifiedEmail?: string | null;
+  oauthError?: string | null;
   error?: string;
 }> {
   const now = Date.now();
   const forceRefresh = Boolean(options?.forceRefresh);
+  const includeVerifiedEmail = Boolean(options?.includeVerifiedEmail);
 
   if (forceRefresh) {
+    cachedOAuthClient = null;
     cachedOAuthTokenInfo = null;
     cachedTokenInfo = null;
+    oauthFailureCooldownUntil = 0;
+    lastOAuthError = null;
   }
 
   // 1. Primary: Try OAuth Refresh Token Auto-Renew (unless circuit breaker is active)
@@ -196,10 +222,15 @@ export async function getServerAccessToken(options?: {
     const oauthClient = getServerOAuthClient();
     if (oauthClient) {
       if (!forceRefresh && cachedOAuthTokenInfo && cachedOAuthTokenInfo.expiresAt > now + 120000) {
+        if (includeVerifiedEmail && !cachedOAuthTokenInfo.verifiedEmail) {
+          cachedOAuthTokenInfo.verifiedEmail = await fetchDriveAccountEmail(cachedOAuthTokenInfo.token);
+        }
         return {
           token: cachedOAuthTokenInfo.token,
           type: 'oauth',
-          expiresAt: cachedOAuthTokenInfo.expiresAt
+          expiresAt: cachedOAuthTokenInfo.expiresAt,
+          verifiedEmail: cachedOAuthTokenInfo.verifiedEmail ?? null,
+          oauthError: null
         };
       }
 
@@ -208,19 +239,34 @@ export async function getServerAccessToken(options?: {
         const token = typeof res === 'string' ? res : res?.token;
         if (token) {
           oauthFailureCooldownUntil = 0;
+          lastOAuthError = null;
           const expiresAt = now + 3500 * 1000;
+          const verifiedEmail = includeVerifiedEmail ? await fetchDriveAccountEmail(token) : null;
           cachedOAuthTokenInfo = {
             token,
-            expiresAt
+            expiresAt,
+            verifiedEmail
           };
-          return { token, type: 'oauth', expiresAt };
+          return { token, type: 'oauth', expiresAt, verifiedEmail, oauthError: null };
         }
       } catch (error: any) {
+        const errCode = String(error?.response?.data?.error || '').toLowerCase();
         const errMsg = error?.response?.data?.error_description || error?.message || String(error);
-        console.warn('Google OAuth Refresh Token token fetch failed (activating 30m circuit breaker -> Service Account):', errMsg);
+        const isPermanent =
+          errCode.includes('invalid_grant') ||
+          errCode.includes('invalid_client') ||
+          errCode.includes('unauthorized_client') ||
+          errMsg.toLowerCase().includes('invalid_grant') ||
+          errMsg.toLowerCase().includes('invalid_client');
+        const cooldownMs = isPermanent ? OAUTH_PERMANENT_COOLDOWN_MS : OAUTH_TRANSIENT_COOLDOWN_MS;
+        lastOAuthError = errCode ? `${errCode}: ${errMsg}` : errMsg;
+        console.warn(
+          `Google OAuth Refresh Token fetch failed (cooldown ${Math.round(cooldownMs / 1000)}s -> Service Account):`,
+          lastOAuthError
+        );
         cachedOAuthClient = null;
         cachedOAuthTokenInfo = null;
-        oauthFailureCooldownUntil = now + OAUTH_FAILURE_COOLDOWN_MS;
+        oauthFailureCooldownUntil = now + cooldownMs;
       }
     }
   }
@@ -228,16 +274,20 @@ export async function getServerAccessToken(options?: {
   // 2. Secondary: Try Service Account
   const saToken = await getServiceAccountAccessToken(forceRefresh);
   if (saToken) {
+    const saEmail = parseServiceAccountCredentials()?.client_email || null;
     return {
       token: saToken,
       type: 'service_account',
-      expiresAt: cachedTokenInfo?.expiresAt
+      expiresAt: cachedTokenInfo?.expiresAt,
+      verifiedEmail: saEmail,
+      oauthError: lastOAuthError
     };
   }
 
   return {
     token: null,
     type: 'none',
+    oauthError: lastOAuthError,
     error: 'GOOGLE_REFRESH_TOKEN tidak valid atau telah kedaluwarsa (invalid_grant). Pastikan OAuth Client ID, Client Secret, dan Refresh Token yang dimasukkan dari Google OAuth Playground sudah cocok.'
   };
 }

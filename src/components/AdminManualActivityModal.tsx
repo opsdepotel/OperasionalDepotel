@@ -1,11 +1,13 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { createPortal } from 'react-dom';
-import { UserProfile, SiteInfo, Role } from '../types';
+import { UserProfile, SiteInfo, Role, UserActivity } from '../types';
 import { useBackHandler } from '../hooks/useBackHandler';
 import { formatDivisiSubDivisi } from '../lib/googleApi';
 import { resolveStrictDepotelToken, verifyTokenAccountEmail } from '../lib/photoMigration';
 import { requestGoogleAccessTokenClientSide } from '../lib/googleClientAuth';
 import { googleSignIn } from '../lib/firebase';
+import { isValidIndonesianPlatNomor, sanitizePlatNomor } from '../lib/platNomorUtils';
+import { PlatNomorSmartInput } from './PlatNomorSmartInput';
 import {
   X,
   Calendar,
@@ -48,6 +50,7 @@ interface AdminManualActivityModalProps {
   onClose: () => void;
   profiles: UserProfile[];
   sites: SiteInfo[];
+  activities?: UserActivity[];
   currentAdminEmail: string;
   onSubmitManualActivity: (data: ManualActivitySubmitData, photoFile: File) => Promise<void>;
 }
@@ -57,6 +60,7 @@ export const AdminManualActivityModal: React.FC<AdminManualActivityModalProps> =
   onClose,
   profiles,
   sites,
+  activities = [],
   currentAdminEmail,
   onSubmitManualActivity
 }) => {
@@ -93,7 +97,6 @@ export const AdminManualActivityModal: React.FC<AdminManualActivityModalProps> =
   const [alasanCategory, setAlasanCategory] = useState<string>('Lupa input pada saat kegiatan');
   const [alasanDetail, setAlasanDetail] = useState<string>('');
 
-  const sanitizePlatNomor = (val: string) => val.toUpperCase().replace(/[^A-Z0-9]/g, '');
   const isPlatNomorRequired = jenisKendaraan === 'Mobil' || jenisKendaraan === 'Sepeda Motor';
   
   // File & Watermark State
@@ -111,18 +114,24 @@ export const AdminManualActivityModal: React.FC<AdminManualActivityModalProps> =
   const [isCheckingTokenOwner, setIsCheckingTokenOwner] = useState<boolean>(false);
   const [driveTokenEmail, setDriveTokenEmail] = useState<string | null>(null);
   const [isDriveTokenDepotel, setIsDriveTokenDepotel] = useState<boolean | null>(null);
+  const [driveTokenSource, setDriveTokenSource] = useState<'server' | 'browser' | null>(null);
+  const [driveOAuthError, setDriveOAuthError] = useState<string | null>(null);
   const [isConnectingDepotel, setIsConnectingDepotel] = useState<boolean>(false);
   const [showManualTokenBox, setShowManualTokenBox] = useState<boolean>(false);
   const [manualTokenInput, setManualTokenInput] = useState<string>('');
 
-  const checkDriveOwnershipToken = async () => {
+  const checkDriveOwnershipToken = async (forceServerRefresh = false) => {
     setIsCheckingTokenOwner(true);
     try {
-      const res = await resolveStrictDepotelToken();
+      const res = await resolveStrictDepotelToken(undefined, undefined, forceServerRefresh);
       setDriveTokenEmail(res.email);
       setIsDriveTokenDepotel(res.isDepotel);
+      setDriveTokenSource(res.source ?? null);
+      setDriveOAuthError(res.oauthError ?? null);
     } catch {
       setIsDriveTokenDepotel(false);
+      setDriveTokenSource(null);
+      setDriveOAuthError(null);
     } finally {
       setIsCheckingTokenOwner(false);
     }
@@ -171,6 +180,7 @@ export const AdminManualActivityModal: React.FC<AdminManualActivityModalProps> =
         const isDep = email === 'tjatur.sadono@gmail.com';
         setDriveTokenEmail(email || null);
         setIsDriveTokenDepotel(isDep);
+        setDriveTokenSource(isDep ? 'browser' : null);
         if (isDep) {
           try {
             localStorage.setItem('g_user_oauth_token', res.accessToken);
@@ -215,11 +225,13 @@ export const AdminManualActivityModal: React.FC<AdminManualActivityModalProps> =
         );
         setDriveTokenEmail(info.email);
         setIsDriveTokenDepotel(true);
+        setDriveTokenSource('browser');
         setShowManualTokenBox(false);
         setManualTokenInput('');
       } else {
         setDriveTokenEmail(info?.email || null);
         setIsDriveTokenDepotel(false);
+        setDriveTokenSource(null);
         setErrorMsg(
           info?.email
             ? `Token tersebut milik '${info.email}', bukan 'tjatur.sadono@gmail.com'.`
@@ -558,6 +570,12 @@ export const AdminManualActivityModal: React.FC<AdminManualActivityModalProps> =
       setErrorMsg('Plat Nomor Kendaraan wajib diisi untuk jenis kendaraan Mobil atau Sepeda Motor.');
       return;
     }
+    if (cleanPlatNomor && !isValidIndonesianPlatNomor(cleanPlatNomor)) {
+      setErrorMsg(
+        'Format Plat Nomor Kendaraan belum valid. Gunakan format plat Indonesia (1–2 huruf depan + 1–4 angka + 1–3 huruf belakang tanpa spasi, contoh: B1234XYZ / AB123CD) atau pilih dari daftar riwayat.'
+      );
+      return;
+    }
     if (showJenisKegiatanMbp && !jenisKegiatanMbp) {
       setErrorMsg('Wajib memilih Jenis Kegiatan (Backup Power atau Non Backup Power) terlebih dahulu.');
       return;
@@ -579,6 +597,7 @@ export const AdminManualActivityModal: React.FC<AdminManualActivityModalProps> =
       const ownerCheck = await resolveStrictDepotelToken();
       setDriveTokenEmail(ownerCheck.email);
       setIsDriveTokenDepotel(ownerCheck.isDepotel);
+      setDriveTokenSource(ownerCheck.source ?? null);
       if (!ownerCheck.isDepotel) {
         setErrorMsg(
           `Pengaman Kepemilikan Drive: Sesi token saat ini terhubung ke '${ownerCheck.email || 'akun lain'}' (bukan 'tjatur.sadono@gmail.com'). Silakan klik tombol 'Hubungkan Sesi tjatur.sadono@gmail.com' di bagian atas form ini agar foto tercatat milik tjatur.sadono@gmail.com.`
@@ -704,19 +723,24 @@ export const AdminManualActivityModal: React.FC<AdminManualActivityModalProps> =
                   <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
                   <span>Owner Google Drive Terverifikasi: <strong>tjatur.sadono@gmail.com</strong></span>
                 </span>
-                <span className="text-[10px] font-bold bg-emerald-100 text-emerald-800 px-2 py-0.5 rounded-full border border-emerald-300/60">
-                  100% Aman
+                <span className="text-[10px] font-bold bg-emerald-100 text-emerald-800 px-2 py-0.5 rounded-full border border-emerald-300/60 shrink-0">
+                  {driveTokenSource === 'server' ? 'Otomatis Server • 100% Aman' : 'Sesi Browser • 100% Aman'}
                 </span>
               </div>
             ) : (
               <div className="bg-amber-50 border border-amber-300 rounded-xl p-3 space-y-2">
                 <div className="flex items-start justify-between gap-2">
-                  <div className="text-[11px] text-amber-900 leading-relaxed">
+                  <div className="text-[11px] text-amber-900 leading-relaxed space-y-1">
                     <span className="font-bold block text-amber-950">
-                      ⚠️ Token Drive Saat Ini: {driveTokenEmail || 'akun lain'} (Bukan tjatur.sadono@gmail.com)
+                      ⚠️ Token Drive Server Saat Ini: {driveTokenEmail || 'akun lain'} (Bukan tjatur.sadono@gmail.com)
                     </span>
-                    <span>
-                      Agar file foto bukti kegiatan tercatat sebagai milik <strong>tjatur.sadono@gmail.com</strong>{driveTokenEmail ? ` (bukan ${driveTokenEmail})` : ''}, hubungkan sesi <strong>tjatur.sadono@gmail.com</strong> terlebih dahulu:
+                    {driveOAuthError && (
+                      <span className="block text-[10px] font-mono bg-amber-100/90 border border-amber-300/80 text-amber-950 rounded-md px-2 py-1">
+                        Detail Server OAuth: {driveOAuthError}
+                      </span>
+                    )}
+                    <span className="block">
+                      Agar file foto bukti kegiatan tercatat sebagai milik <strong>tjatur.sadono@gmail.com</strong>{driveTokenEmail ? ` (bukan ${driveTokenEmail})` : ''}, hubungkan sesi <strong>tjatur.sadono@gmail.com</strong> untuk sementara, atau perbarui <code className="px-1 py-0.5 rounded bg-amber-100/80 font-mono text-[10px]">GOOGLE_REFRESH_TOKEN</code> di server dengan Refresh Token <strong>tjatur.sadono@gmail.com</strong> agar otomatis permanen tanpa pilih akun ulang.
                     </span>
                   </div>
                 </div>
@@ -733,6 +757,14 @@ export const AdminManualActivityModal: React.FC<AdminManualActivityModalProps> =
                       <LogIn className="w-3.5 h-3.5" />
                     )}
                     <span>Hubungkan Sesi tjatur.sadono@gmail.com</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void checkDriveOwnershipToken(true)}
+                    disabled={isCheckingTokenOwner}
+                    className="bg-white hover:bg-amber-100/60 text-amber-950 border border-amber-300 font-semibold text-[11px] px-2.5 py-1.5 rounded-lg cursor-pointer disabled:opacity-50 transition-colors"
+                  >
+                    Cek Ulang Server
                   </button>
                   <button
                     type="button"
@@ -1056,7 +1088,7 @@ export const AdminManualActivityModal: React.FC<AdminManualActivityModalProps> =
               <span>Kendaraan Operasional</span>
             </span>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div className="space-y-3">
               {/* Jenis Kendaraan Dropdown */}
               <div className="space-y-1.5">
                 <label
@@ -1087,59 +1119,44 @@ export const AdminManualActivityModal: React.FC<AdminManualActivityModalProps> =
                 </select>
               </div>
 
-              {/* Plat Nomor Kendaraan */}
-              <div className="space-y-1.5">
-                <div className="flex items-center justify-between gap-2">
-                  <label
-                    htmlFor="manual-plat-nomor-input"
-                    className="text-[10px] font-bold text-slate-500 uppercase tracking-wider block"
-                  >
-                    PLAT NOMOR KENDARAAN {isPlatNomorRequired && <span className="text-rose-500">*</span>}
-                  </label>
-                  {jenisKendaraan && (
-                    <span
-                      className={`text-[9px] font-bold px-1.5 py-0.5 rounded ${
-                        isPlatNomorRequired
-                          ? 'bg-amber-50 text-amber-700 border border-amber-200'
-                          : 'bg-slate-100 text-slate-500 border border-slate-200'
-                      }`}
-                    >
-                      {isPlatNomorRequired ? 'Wajib diisi' : 'Opsional'}
-                    </span>
-                  )}
-                </div>
-                <input
-                  id="manual-plat-nomor-input"
-                  type="text"
-                  value={platNomor}
-                  onChange={(e) => {
-                    setPlatNomor(sanitizePlatNomor(e.target.value));
-                    if (errorMsg) setErrorMsg(null);
-                  }}
-                  onBeforeInput={(e: React.FormEvent<HTMLInputElement>) => {
-                    const nativeEvent = e.nativeEvent as InputEvent;
-                    if (nativeEvent?.data && /[^a-zA-Z0-9]/.test(nativeEvent.data)) {
-                      e.preventDefault();
-                    }
-                  }}
-                  required={isPlatNomorRequired}
-                  pattern={isPlatNomorRequired ? '[A-Z0-9]+' : '[A-Z0-9]*'}
-                  title="Hanya huruf A-Z dan angka 0-9 tanpa spasi atau simbol"
-                  autoCapitalize="characters"
-                  autoCorrect="off"
-                  spellCheck={false}
-                  placeholder={
-                    !isPlatNomorRequired && jenisKendaraan
-                      ? 'Opsional (boleh dikosongkan)'
-                      : 'Contoh: B1234XYZ'
+              {/* Plat Nomor Kendaraan (Pilihan Riwayat Activity + Auto-fill 4 Angka + Validasi Plat Indonesia) */}
+              <PlatNomorSmartInput
+                id="manual-plat-nomor-input"
+                label="PLAT NOMOR KENDARAAN"
+                value={platNomor}
+                onChange={(nextVal) => setPlatNomor(nextVal)}
+                activities={activities}
+                currentUserEmail={selectedUserEmail || undefined}
+                selectedVehicleType={jenisKendaraan}
+                onSelectVehicleType={(nextVehicle) => {
+                  setJenisKendaraan(nextVehicle);
+                  if (nextVehicle !== 'Mobil') {
+                    setJenisKegiatanMbp('');
                   }
-                  className="w-full px-3.5 py-2 border border-slate-200 rounded-xl text-xs font-mono font-bold uppercase tracking-wider bg-white text-slate-800 focus:outline-none focus:ring-2 focus:ring-indigo-500 transition-all"
-                />
-              </div>
+                  if (errorMsg) setErrorMsg(null);
+                }}
+                required={isPlatNomorRequired}
+                requiredMarkClassName="text-rose-500"
+                showRequirementBadge={Boolean(jenisKendaraan)}
+                requirementBadgeText={isPlatNomorRequired ? 'Wajib diisi' : 'Opsional'}
+                placeholder={
+                  !isPlatNomorRequired && jenisKendaraan
+                    ? 'Opsional (boleh dikosongkan)'
+                    : 'Contoh: B1234XYZ / AB123CD atau ketik angka dari riwayat'
+                }
+                showFormatHint={false}
+                shortFormatWarning={true}
+                validationMode="indonesian-flexible"
+                showHistoryPicker={jenisKendaraan !== 'Kegiatan Non Kendaraan'}
+                userHistoryBadgeText={selectedUserEmail ? 'Riwayat Staf' : 'Riwayat User'}
+                onClearParentError={() => {
+                  if (errorMsg) setErrorMsg(null);
+                }}
+              />
             </div>
 
             <p className="text-[10px] text-slate-400 font-medium">
-              Hanya huruf <strong className="text-slate-500">A–Z</strong> dan angka <strong className="text-slate-500">0–9</strong> tanpa spasi atau simbol.
+              Pilih dari riwayat Activity staf terkait, ketik 4 angka untuk auto-fill, atau masukkan format plat Indonesia (<strong className="text-slate-500 font-mono">B1234XYZ</strong> / <strong className="text-slate-500 font-mono">AB123CD</strong>) tanpa spasi.
             </p>
           </div>
 

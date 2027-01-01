@@ -396,6 +396,7 @@ export interface OrphanCleanupOptions {
   cleanKategoriLaporanOrphans: boolean;
   compactEmptyRows: boolean;
   cleanExactDuplicates: boolean;
+  trimTrailingEmptyRows: boolean;
 }
 
 export interface OrphanLaporanSample {
@@ -430,6 +431,11 @@ export interface OrphanTabCleanupSummary {
   orphanBalanceImpactingRows: number;
   orphanBalanceImpactingNominal: number;
   partialWarningRows: number;
+  gridRowCountBefore: number;
+  gridColumnCount: number;
+  trailingEmptyRowsExcess: number;
+  trailingEmptyRowsToTrim: number;
+  estimatedCellsFreed: number;
   rowsToRemoveWithCurrentOptions: number;
   rowsRemainingAfter: number;
   estimatedWriteRequests: number;
@@ -452,6 +458,9 @@ export interface OrphanCleanupPreviewResult {
     itemReviewHistoryOrphans: number;
     kategoriLaporanOrphans: number;
     partialWarningRows: number;
+    trailingEmptyRowsExcess: number;
+    trailingEmptyRowsToTrim: number;
+    estimatedCellsFreed: number;
     totalRowsToRemove: number;
     tabsToModify: number;
     estimatedWriteRequests: number;
@@ -473,6 +482,8 @@ export interface OrphanCleanupExecuteTabResult {
   removedOrphans: number;
   removedEmptyRows: number;
   removedExactDuplicates: number;
+  trimmedTrailingEmptyRows: number;
+  freedCells: number;
   remainingDataRows: number;
   writeRequestsUsed: number;
   strategy: 'NONE' | 'DELETE_DIMENSION' | 'CHUNKED_REWRITE';
@@ -487,6 +498,8 @@ export interface OrphanCleanupExecuteResult {
   totalOrphansRemoved: number;
   totalEmptyRowsRemoved: number;
   totalExactDuplicatesRemoved: number;
+  totalTrailingEmptyRowsTrimmed: number;
+  totalCellsFreed: number;
   totalRowsRemoved: number;
   totalWriteRequestsUsed: number;
   modifiedTabCount: number;

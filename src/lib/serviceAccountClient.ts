@@ -12,12 +12,23 @@ export interface ServiceAccountStatus {
   serviceAccountEmail: string | null;
 }
 
+export interface ServerTokenResult {
+  token: string;
+  email: string;
+  verifiedAccountEmail?: string | null;
+  authMode?: 'oauth' | 'service_account' | 'none';
+  oauthError?: string | null;
+}
+
 const SESSION_SA_TOKEN_KEY = 'op_sa_token_session_v1';
 
 let cachedServiceToken: string | null = null;
 let cachedTokenExpiry = 0;
 let cachedServiceEmail = '';
-let inFlightTokenPromise: Promise<{ token: string; email: string } | null> | null = null;
+let cachedVerifiedAccountEmail: string | null = null;
+let cachedAuthMode: 'oauth' | 'service_account' | 'none' | undefined = undefined;
+let cachedOAuthError: string | null = null;
+let inFlightTokenPromise: Promise<ServerTokenResult | null> | null = null;
 
 function hydrateTokenFromSessionStorage(): void {
   if (cachedServiceToken && cachedTokenExpiry > Date.now() + 120000) return;
@@ -36,6 +47,9 @@ function hydrateTokenFromSessionStorage(): void {
       cachedServiceToken = parsed.token;
       cachedTokenExpiry = parsed.expiresAt;
       cachedServiceEmail = typeof parsed.email === 'string' ? parsed.email : '';
+      cachedVerifiedAccountEmail = typeof parsed.verifiedAccountEmail === 'string' ? parsed.verifiedAccountEmail : null;
+      cachedAuthMode = parsed.authMode === 'oauth' || parsed.authMode === 'service_account' ? parsed.authMode : undefined;
+      cachedOAuthError = typeof parsed.oauthError === 'string' ? parsed.oauthError : null;
     } else {
       sessionStorage.removeItem(SESSION_SA_TOKEN_KEY);
     }
@@ -49,6 +63,9 @@ export function invalidateServiceAccountToken(): void {
   cachedServiceToken = null;
   cachedTokenExpiry = 0;
   cachedServiceEmail = '';
+  cachedVerifiedAccountEmail = null;
+  cachedAuthMode = undefined;
+  cachedOAuthError = null;
   try {
     if (typeof sessionStorage !== 'undefined') {
       sessionStorage.removeItem(SESSION_SA_TOKEN_KEY);
@@ -79,7 +96,7 @@ export function isServiceAccountTokenStale(): boolean {
  * /api/google/token and Google Token Service API calls (automatically cleared when tab/browser closes).
  * Deduplicates simultaneous calls to prevent duplicate token requests.
  */
-export async function fetchServiceAccountToken(forceRefresh = false): Promise<{ token: string; email: string } | null> {
+export async function fetchServiceAccountToken(forceRefresh = false): Promise<ServerTokenResult | null> {
   const now = Date.now();
   if (forceRefresh) {
     invalidateServiceAccountToken();
@@ -90,7 +107,13 @@ export async function fetchServiceAccountToken(forceRefresh = false): Promise<{ 
         cachedServiceEmail ||
         (typeof localStorage !== 'undefined' ? localStorage.getItem('op_service_account_email') : '') ||
         'service-account@google.iam.gserviceaccount.com';
-      return { token: cachedServiceToken, email };
+      return {
+        token: cachedServiceToken,
+        email,
+        verifiedAccountEmail: cachedVerifiedAccountEmail,
+        authMode: cachedAuthMode,
+        oauthError: cachedOAuthError
+      };
     }
   }
 
@@ -106,6 +129,14 @@ export async function fetchServiceAccountToken(forceRefresh = false): Promise<{ 
       const validToken = data.accessToken || data.token;
       if (res.ok && data.success && validToken) {
         const resolvedEmail = data.serviceAccountEmail || 'service-account@google.iam.gserviceaccount.com';
+        const verifiedAccountEmail =
+          typeof data.verifiedAccountEmail === 'string' && data.verifiedAccountEmail.trim()
+            ? data.verifiedAccountEmail.trim().toLowerCase()
+            : null;
+        const authMode: 'oauth' | 'service_account' | 'none' | undefined =
+          data.authMode === 'oauth' || data.authMode === 'service_account' ? data.authMode : undefined;
+        const oauthError = typeof data.oauthError === 'string' && data.oauthError.trim() ? data.oauthError.trim() : null;
+
         const serverExpiresInSec =
           typeof data.expiresIn === 'number' && Number.isFinite(data.expiresIn) && data.expiresIn > 60
             ? Math.min(3500, Math.floor(data.expiresIn))
@@ -118,6 +149,9 @@ export async function fetchServiceAccountToken(forceRefresh = false): Promise<{ 
         cachedServiceToken = validToken;
         cachedTokenExpiry = Date.now() + effectiveLifetimeMs;
         cachedServiceEmail = resolvedEmail;
+        cachedVerifiedAccountEmail = verifiedAccountEmail;
+        cachedAuthMode = authMode;
+        cachedOAuthError = oauthError;
         try {
           if (typeof sessionStorage !== 'undefined') {
             sessionStorage.setItem(
@@ -125,7 +159,10 @@ export async function fetchServiceAccountToken(forceRefresh = false): Promise<{ 
               JSON.stringify({
                 token: validToken,
                 expiresAt: cachedTokenExpiry,
-                email: resolvedEmail
+                email: resolvedEmail,
+                verifiedAccountEmail,
+                authMode,
+                oauthError
               })
             );
           }
@@ -148,7 +185,10 @@ export async function fetchServiceAccountToken(forceRefresh = false): Promise<{ 
         }
         return {
           token: validToken,
-          email: resolvedEmail
+          email: resolvedEmail,
+          verifiedAccountEmail,
+          authMode,
+          oauthError
         };
       } else {
         const errMsg = data.error || `Server API /api/google/token mengembalikan HTTP ${res.status}`;

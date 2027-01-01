@@ -492,9 +492,13 @@ googleAuthRouter.get('/status', async (req, res) => {
   try {
     const status = getGoogleAuthStatus();
     let verifiedAccount: { email?: string; displayName?: string; photoLink?: string } | null = null;
+    let oauthError: string | null = null;
+    let activeAuthMode: string = status.authMode;
 
     try {
-      const tokenResult = await getServerAccessToken();
+      const tokenResult = await getServerAccessToken({ includeVerifiedEmail: true });
+      activeAuthMode = tokenResult.type;
+      oauthError = tokenResult.oauthError || null;
       if (tokenResult.token) {
         const driveRes = await fetch('https://www.googleapis.com/drive/v3/about?fields=user', {
           headers: { Authorization: `Bearer ${tokenResult.token}` },
@@ -518,6 +522,8 @@ googleAuthRouter.get('/status', async (req, res) => {
     res.json({
       success: true,
       ...status,
+      activeAuthMode,
+      oauthError,
       verifiedAccountEmail: verifiedAccount?.email || status.serviceAccountEmail || null,
       verifiedAccountName: verifiedAccount?.displayName || null,
       verifiedAccountPhoto: verifiedAccount?.photoLink || null
@@ -536,12 +542,13 @@ googleAuthRouter.get('/status', async (req, res) => {
 googleAuthRouter.get('/token', async (req, res) => {
   try {
     const forceRefresh = req.query.forceRefresh === 'true';
-    const tokenResult = await getServerAccessToken({ forceRefresh });
+    const tokenResult = await getServerAccessToken({ forceRefresh, includeVerifiedEmail: true });
     if (!tokenResult.token) {
       return res.status(503).json({
         success: false,
         isConfigured: false,
-        error: 'Google Auth (Refresh Token / Service Account) belum dikonfigurasi di server environment variables.'
+        oauthError: tokenResult.oauthError || null,
+        error: tokenResult.error || 'Google Auth (Refresh Token / Service Account) belum dikonfigurasi di server environment variables.'
       });
     }
 
@@ -556,6 +563,8 @@ googleAuthRouter.get('/token', async (req, res) => {
       expiresAt,
       expiresIn,
       authMode: tokenResult.type,
+      verifiedAccountEmail: tokenResult.verifiedEmail || null,
+      oauthError: tokenResult.oauthError || null,
       serviceAccountEmail: status.serviceAccountEmail
     });
   } catch (error: any) {
@@ -616,13 +625,18 @@ googleAuthRouter.get('/oauth-auth-url', (req, res) => {
     }
 
     const host = req.get('host') || 'localhost:3000';
-    const protocol = req.protocol || 'http';
+    const forwardedProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim();
+    const protocol = forwardedProto || req.protocol || 'http';
     const redirectUri = `${protocol}://${host}/api/google/oauth-callback`;
+    const loginHint = typeof req.query.login_hint === 'string' && req.query.login_hint.trim()
+      ? req.query.login_hint.trim()
+      : 'tjatur.sadono@gmail.com';
 
     const oauth2Client = new OAuth2Client(clientId, clientSecret, redirectUri);
     const authUrl = oauth2Client.generateAuthUrl({
       access_type: 'offline',
       prompt: 'consent',
+      login_hint: loginHint,
       scope: [
         'https://www.googleapis.com/auth/drive',
         'https://www.googleapis.com/auth/drive.file',
@@ -633,7 +647,8 @@ googleAuthRouter.get('/oauth-auth-url', (req, res) => {
     res.json({
       success: true,
       authUrl,
-      redirectUri
+      redirectUri,
+      loginHint
     });
   } catch (err: any) {
     res.status(500).json({
@@ -657,13 +672,24 @@ googleAuthRouter.get('/oauth-callback', async (req, res) => {
     const clientSecret = process.env.GOOGLE_CLIENT_SECRET || process.env.GOOGLE_OAUTH_CLIENT_SECRET;
 
     const host = req.get('host') || 'localhost:3000';
-    const protocol = req.protocol || 'http';
+    const forwardedProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim();
+    const protocol = forwardedProto || req.protocol || 'http';
     const redirectUri = `${protocol}://${host}/api/google/oauth-callback`;
 
     const oauth2Client = new OAuth2Client(clientId, clientSecret, redirectUri);
     const { tokens } = await oauth2Client.getToken(code);
 
-    const refreshToken = tokens.refresh_token;
+    const refreshToken = tokens.refresh_token || '';
+    const safeDisplayToken = (refreshToken || tokens.access_token || 'Refresh Token tidak terbit (Coba hapus akses aplikasi di myaccount.google.com/permissions lalu coba lagi).')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+    const safeRefreshOnly = refreshToken
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
 
     res.send(`
       <!DOCTYPE html>
@@ -683,22 +709,22 @@ googleAuthRouter.get('/oauth-callback', async (req, res) => {
       <body>
         <div class="card">
           <h2>✅ Refresh Token Berhasil Dihasilkan!</h2>
-          <p>Salin <strong>GOOGLE_REFRESH_TOKEN</strong> di bawah ini dan tambahkan ke Environment Variable (di Vercel / .env file):</p>
-          <div class="code-box" id="tokenBox">${refreshToken || tokens.access_token || 'Refresh Token tidak terbit (Coba hapus akses aplikasi di myaccount.google.com/permissions lalu coba lagi).'}</div>
-          <button class="btn" onclick="navigator.clipboard.writeText(document.getElementById('tokenBox').innerText); alert('Refresh Token telah disalin!');">Salin Refresh Token</button>
+          <p>Salin <strong>GOOGLE_REFRESH_TOKEN</strong> di bawah ini dan tambahkan ke Environment Variable (di Vercel / Secrets / .env):</p>
+          <div class="code-box" id="tokenBox">${safeDisplayToken}</div>
+          <button class="btn" id="copyBtn" onclick="navigator.clipboard.writeText(document.getElementById('tokenBox').innerText).then(function(){ document.getElementById('copyBtn').innerText = 'Tersalin!'; });">Salin Refresh Token</button>
           
           <div class="note">
             <strong>Langkah Selanjutnya:</strong><br>
-            1. Buka Vercel Settings -> Environment Variables (atau file <code>.env</code>).<br>
-            2. Set <code>GOOGLE_REFRESH_TOKEN=${refreshToken || ''}</code><br>
-            3. Pengunggahan foto ke Google Drive akan berjalan otomatis permanen tanpa 60 menit expired.
+            1. Buka Vercel Settings -&gt; Environment Variables (atau AI Studio Secrets / file <code>.env</code>).<br>
+            2. Set <code>GOOGLE_REFRESH_TOKEN=${safeRefreshOnly}</code><br>
+            3. Redeploy / restart server agar seluruh upload foto langsung tercatat atas nama akun ini secara otomatis tanpa batas 60 menit.
           </div>
         </div>
       </body>
       </html>
     `);
   } catch (err: any) {
-    res.status(500).send(`<h3>Gagal menukar kode otorisasi Google: ${err.message || err}</h3>`);
+    res.status(500).send(`<h3>Gagal menukar kode otorisasi Google.</h3>`);
   }
 });
 

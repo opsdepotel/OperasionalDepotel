@@ -35,7 +35,8 @@ const DEFAULT_OPTIONS: OrphanCleanupOptions = {
   cleanItemReviewHistoryOrphans: true,
   cleanKategoriLaporanOrphans: true,
   compactEmptyRows: true,
-  cleanExactDuplicates: true
+  cleanExactDuplicates: true,
+  trimTrailingEmptyRows: true
 };
 
 export const AdminOrphanCleanupModal: React.FC<AdminOrphanCleanupModalProps> = ({
@@ -92,8 +93,12 @@ export const AdminOrphanCleanupModal: React.FC<AdminOrphanCleanupModalProps> = (
     void runPreviewScan(next);
   };
 
+  const hasChangesToExecute = Boolean(
+    preview && (preview.totals.totalRowsToRemove > 0 || (preview.totals.trailingEmptyRowsToTrim || 0) > 0)
+  );
+
   const handleExecute = async () => {
-    if (!preview || preview.totals.totalRowsToRemove <= 0 || !confirmChecked) return;
+    if (!hasChangesToExecute || !confirmChecked) return;
     setIsExecuting(true);
     setErrorMsg(null);
     try {
@@ -144,7 +149,7 @@ export const AdminOrphanCleanupModal: React.FC<AdminOrphanCleanupModalProps> = (
                 </span>
               </h3>
               <p className="text-[11px] text-slate-300 mt-0.5 truncate">
-                Verifikasi berantai Pengajuan &rarr; Laporan &rarr; History &amp; Kategori, duplikat identik, serta pemadatan baris kosong.
+                Verifikasi berantai Pengajuan &rarr; Laporan &rarr; History &amp; Kategori, duplikat identik, pemadatan baris kosong di tengah, &amp; pangkas baris kosong di bawah.
               </p>
             </div>
           </div>
@@ -184,10 +189,20 @@ export const AdminOrphanCleanupModal: React.FC<AdminOrphanCleanupModalProps> = (
                     Pembersihan &amp; Pemadatan Selesai Aman
                   </h4>
                   <p className="text-xs text-emerald-800 mt-0.5 leading-relaxed">
-                    Berhasil membersihkan <span className="font-bold">{executeResult.totalOrphansRemoved}</span> baris orphan,{' '}
-                    <span className="font-bold">{executeResult.totalEmptyRowsRemoved}</span> baris kosong, dan{' '}
-                    <span className="font-bold">{executeResult.totalExactDuplicatesRemoved}</span> baris duplikat identik pada{' '}
-                    <span className="font-bold">{executeResult.modifiedTabCount}</span> tab ({executeResult.totalWriteRequestsUsed} write request API · {executeResult.executedAt}).
+                    Berhasil membersihkan <span className="font-bold">{executeResult.totalOrphansRemoved.toLocaleString('id-ID')}</span> baris orphan,{' '}
+                    <span className="font-bold">{executeResult.totalEmptyRowsRemoved.toLocaleString('id-ID')}</span> baris kosong di tengah,{' '}
+                    <span className="font-bold">{executeResult.totalExactDuplicatesRemoved.toLocaleString('id-ID')}</span> duplikat identik
+                    {(executeResult.totalTrailingEmptyRowsTrimmed || 0) > 0 && (
+                      <>
+                        , serta memangkas{' '}
+                        <span className="font-bold">
+                          {executeResult.totalTrailingEmptyRowsTrimmed.toLocaleString('id-ID')}
+                        </span>{' '}
+                        baris kosong di bawah (hemat &plusmn;
+                        <span className="font-bold">{(executeResult.totalCellsFreed || 0).toLocaleString('id-ID')}</span> sel)
+                      </>
+                    )}{' '}
+                    pada <span className="font-bold">{executeResult.modifiedTabCount}</span> tab ({executeResult.totalWriteRequestsUsed} write request API · {executeResult.executedAt}).
                     Cache server telah disegarkan otomatis.
                   </p>
                 </div>
@@ -204,8 +219,9 @@ export const AdminOrphanCleanupModal: React.FC<AdminOrphanCleanupModalProps> = (
                       <tr className="bg-slate-50/70 text-[10px] uppercase tracking-wider text-slate-500 border-b border-slate-200">
                         <th className="px-3.5 py-2 font-bold">Tab Sheet</th>
                         <th className="px-2.5 py-2 font-bold text-right">Orphan</th>
-                        <th className="px-2.5 py-2 font-bold text-right">Kosong</th>
+                        <th className="px-2.5 py-2 font-bold text-right">Kosong Tengah</th>
                         <th className="px-2.5 py-2 font-bold text-right">Duplikat</th>
+                        <th className="px-2.5 py-2 font-bold text-right">Pangkas Bawah</th>
                         <th className="px-2.5 py-2 font-bold text-right">Sisa Data</th>
                         <th className="px-3.5 py-2 font-bold text-center">Status</th>
                       </tr>
@@ -214,9 +230,18 @@ export const AdminOrphanCleanupModal: React.FC<AdminOrphanCleanupModalProps> = (
                       {executeResult.tabs.map((t) => (
                         <tr key={t.key} className="hover:bg-slate-50/80">
                           <td className="px-3.5 py-2 font-mono font-semibold text-slate-800">{t.tabTitle}</td>
-                          <td className="px-2.5 py-2 text-right font-semibold text-rose-600">{t.removedOrphans}</td>
-                          <td className="px-2.5 py-2 text-right font-semibold text-indigo-600">{t.removedEmptyRows}</td>
-                          <td className="px-2.5 py-2 text-right font-semibold text-amber-600">{t.removedExactDuplicates}</td>
+                          <td className="px-2.5 py-2 text-right font-semibold text-rose-600">
+                            {t.removedOrphans.toLocaleString('id-ID')}
+                          </td>
+                          <td className="px-2.5 py-2 text-right font-semibold text-indigo-600">
+                            {t.removedEmptyRows.toLocaleString('id-ID')}
+                          </td>
+                          <td className="px-2.5 py-2 text-right font-semibold text-amber-600">
+                            {t.removedExactDuplicates.toLocaleString('id-ID')}
+                          </td>
+                          <td className="px-2.5 py-2 text-right font-semibold text-teal-700">
+                            {(t.trimmedTrailingEmptyRows || 0).toLocaleString('id-ID')}
+                          </td>
                           <td className="px-2.5 py-2 text-right font-semibold text-slate-700">
                             {t.remainingDataRows.toLocaleString('id-ID')}
                           </td>
@@ -244,7 +269,7 @@ export const AdminOrphanCleanupModal: React.FC<AdminOrphanCleanupModalProps> = (
               <div className="text-center">
                 <p className="text-sm font-bold text-slate-800">Memindai Data Live Google Sheets...</p>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  Memeriksa referensi Pengajuan, Laporan, ItemReviewHistory, KategoriLaporan, duplikat identik, dan baris kosong lintas 7 tab.
+                  Memeriksa referensi Pengajuan, Laporan, ItemReviewHistory, KategoriLaporan, duplikat identik, baris kosong di tengah, dan baris kosong berlebih di bawah 6 tab operasional.
                 </p>
               </div>
             </div>
@@ -279,7 +304,7 @@ export const AdminOrphanCleanupModal: React.FC<AdminOrphanCleanupModalProps> = (
               </div>
 
               {/* KPI Summary Cards */}
-              <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5">
+              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5">
                 <div className="bg-white rounded-2xl border border-slate-200 p-3.5">
                   <p className="text-[10px] font-bold uppercase tracking-wider text-slate-400">Laporan Orphan (Aman)</p>
                   <p className="text-xl font-display font-extrabold text-slate-900 mt-1">
@@ -319,12 +344,30 @@ export const AdminOrphanCleanupModal: React.FC<AdminOrphanCleanupModalProps> = (
                 </div>
 
                 <div className="bg-white rounded-2xl border border-slate-200 p-3.5">
-                  <p className="text-[10px] font-bold uppercase tracking-wider text-slate-400">Kosong &amp; Duplikat</p>
+                  <p className="text-[10px] font-bold uppercase tracking-wider text-slate-400">Kosong Tengah &amp; Duplikat</p>
                   <p className="text-xl font-display font-extrabold text-indigo-700 mt-1">
                     {(preview.totals.emptyMiddleRows + preview.totals.exactDuplicateRows).toLocaleString('id-ID')}
                   </p>
                   <p className="text-[10px] text-slate-500 mt-0.5">
                     Kosong: {preview.totals.emptyMiddleRows} &middot; Duplikat: {preview.totals.exactDuplicateRows}
+                  </p>
+                </div>
+
+                <div
+                  className={`rounded-2xl border p-3.5 col-span-2 sm:col-span-1 ${
+                    (preview.totals.trailingEmptyRowsExcess || 0) > 0
+                      ? 'bg-teal-50/70 border-teal-200'
+                      : 'bg-white border-slate-200'
+                  }`}
+                >
+                  <p className="text-[10px] font-bold uppercase tracking-wider text-teal-700">Kosong di Bawah (Trim)</p>
+                  <p className="text-xl font-display font-extrabold text-teal-900 mt-1">
+                    {(preview.totals.trailingEmptyRowsExcess || 0).toLocaleString('id-ID')}
+                  </p>
+                  <p className="text-[10px] text-teal-800 mt-0.5 truncate">
+                    {(preview.totals.trailingEmptyRowsExcess || 0) > 0
+                      ? `Hemat ±${(preview.totals.estimatedCellsFreed || 0).toLocaleString('id-ID')} sel · buffer 200`
+                      : 'Grid bawah sudah ramping'}
                   </p>
                 </div>
               </div>
@@ -479,15 +522,15 @@ export const AdminOrphanCleanupModal: React.FC<AdminOrphanCleanupModalProps> = (
                     />
                     <div className="text-xs">
                       <span className="font-bold text-slate-800 block">
-                        Padatkan Baris Kosong di Tengah ({preview.totals.emptyMiddleRows})
+                        Padatkan Baris Kosong di Tengah ({preview.totals.emptyMiddleRows.toLocaleString('id-ID')})
                       </span>
                       <span className="text-[11px] text-slate-500">
-                        Hanya menghapus baris yang 100% kosong di semua kolom (lintas 7 tab).
+                        Hanya menghapus baris yang 100% kosong di semua kolom (lintas 6 tab operasional).
                       </span>
                     </div>
                   </label>
 
-                  <label className="flex items-start gap-2.5 p-2.5 rounded-xl border border-slate-200 hover:bg-slate-50 cursor-pointer select-none sm:col-span-2">
+                  <label className="flex items-start gap-2.5 p-2.5 rounded-xl border border-slate-200 hover:bg-slate-50 cursor-pointer select-none">
                     <input
                       type="checkbox"
                       checked={options.cleanExactDuplicates}
@@ -497,10 +540,29 @@ export const AdminOrphanCleanupModal: React.FC<AdminOrphanCleanupModalProps> = (
                     />
                     <div className="text-xs">
                       <span className="font-bold text-slate-800 block">
-                        Bersihkan Baris Duplikat 100% Identik ({preview.totals.exactDuplicateRows})
+                        Bersihkan Baris Duplikat 100% Identik ({preview.totals.exactDuplicateRows.toLocaleString('id-ID')})
                       </span>
                       <span className="text-[11px] text-slate-500">
-                        Menghapus salinan ganda yang ID utama dan seluruh isi kolomnya persis sama dengan baris sebelumnya (mempertahankan 1 baris asli).
+                        Menghapus salinan ganda yang ID utama dan seluruh isi kolomnya persis sama (mempertahankan 1 baris asli).
+                      </span>
+                    </div>
+                  </label>
+
+                  <label className="flex items-start gap-2.5 p-2.5 rounded-xl border border-teal-200 bg-teal-50/40 hover:bg-teal-50/80 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={options.trimTrailingEmptyRows}
+                      onChange={(e) => handleToggleOption('trimTrailingEmptyRows', e.target.checked)}
+                      disabled={isScanning || isExecuting}
+                      className="mt-0.5 rounded border-teal-400 text-teal-600 focus:ring-teal-500"
+                    />
+                    <div className="text-xs">
+                      <span className="font-bold text-teal-950 block">
+                        Pangkas Baris Kosong di Bawah ({(preview.totals.trailingEmptyRowsExcess || 0).toLocaleString('id-ID')})
+                      </span>
+                      <span className="text-[11px] text-teal-800">
+                        Menghapus kerangka baris kosong berlebih di bawah data (sisakan 200 baris buffer aman/tab &middot; hemat &plusmn;
+                        {(preview.totals.estimatedCellsFreed || 0).toLocaleString('id-ID')} sel).
                       </span>
                     </div>
                   </label>
@@ -522,16 +584,19 @@ export const AdminOrphanCleanupModal: React.FC<AdminOrphanCleanupModalProps> = (
                         <th className="px-3.5 py-2 font-bold">Tab Sheet</th>
                         <th className="px-2 py-2 font-bold text-right">Data Valid</th>
                         <th className="px-2 py-2 font-bold text-right">Orphan</th>
-                        <th className="px-2 py-2 font-bold text-right">Kosong</th>
+                        <th className="px-2 py-2 font-bold text-right">Kosong Tengah</th>
                         <th className="px-2 py-2 font-bold text-right">Duplikat</th>
                         <th className="px-2 py-2 font-bold text-right">Parsial</th>
+                        <th className="px-2 py-2 font-bold text-right">Kosong Bawah</th>
                         <th className="px-2 py-2 font-bold text-right">Dihapus</th>
-                        <th className="px-3.5 py-2 font-bold text-right">Sisa</th>
+                        <th className="px-3.5 py-2 font-bold text-right">Sisa Data</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100">
                       {preview.tabs.map((tab) => {
                         const totalOrphanInTab = tab.orphanSafeRows + tab.orphanBalanceImpactingRows;
+                        const trimExcess = tab.trailingEmptyRowsExcess || 0;
+                        const trimPlanned = tab.trailingEmptyRowsToTrim || 0;
                         return (
                           <tr key={tab.key} className={!tab.exists ? 'opacity-50' : 'hover:bg-slate-50/80'}>
                             <td className="px-3.5 py-2 font-mono font-semibold text-slate-800">
@@ -578,6 +643,22 @@ export const AdminOrphanCleanupModal: React.FC<AdminOrphanCleanupModalProps> = (
                               >
                                 {tab.partialWarningRows.toLocaleString('id-ID')}
                               </span>
+                            </td>
+                            <td className="px-2 py-2 text-right">
+                              {trimExcess > 0 ? (
+                                <span
+                                  className={
+                                    trimPlanned > 0
+                                      ? 'inline-flex items-center px-2 py-0.5 rounded-md bg-teal-100 text-teal-800 font-bold text-[11px]'
+                                      : 'font-semibold text-teal-600'
+                                  }
+                                  title={`Grid saat ini: ${(tab.gridRowCountBefore || 0).toLocaleString('id-ID')} baris × ${tab.gridColumnCount || 0} kolom`}
+                                >
+                                  {trimPlanned > 0 ? `-${trimPlanned.toLocaleString('id-ID')}` : trimExcess.toLocaleString('id-ID')}
+                                </span>
+                              ) : (
+                                <span className="text-slate-400">0</span>
+                              )}
                             </td>
                             <td className="px-2 py-2 text-right">
                               {tab.rowsToRemoveWithCurrentOptions > 0 ? (
@@ -739,13 +820,13 @@ export const AdminOrphanCleanupModal: React.FC<AdminOrphanCleanupModalProps> = (
               )}
 
               {/* Clean State or Final Confirmation */}
-              {preview.totals.totalRowsToRemove === 0 ? (
+              {!hasChangesToExecute ? (
                 <div className="p-4 rounded-2xl bg-emerald-50 border border-emerald-200 flex items-center gap-3 text-emerald-800 text-xs">
                   <Sparkles className="w-5 h-5 text-emerald-600 shrink-0" />
                   <div>
-                    <p className="font-bold">Database Sudah Bersih!</p>
+                    <p className="font-bold">Database Sudah Bersih &amp; Ramping!</p>
                     <p className="text-emerald-700 mt-0.5">
-                      Tidak ditemukan orphan data, duplikat identik, atau baris kosong di tengah sheet sesuai opsi yang dipilih.
+                      Tidak ditemukan orphan data, duplikat identik, baris kosong di tengah, maupun baris kosong berlebih di bawah sheet sesuai opsi yang dipilih.
                     </p>
                   </div>
                 </div>
@@ -759,9 +840,21 @@ export const AdminOrphanCleanupModal: React.FC<AdminOrphanCleanupModalProps> = (
                     className="mt-0.5 rounded border-rose-400 text-rose-600 focus:ring-rose-500"
                   />
                   <span className="text-xs text-rose-950 leading-relaxed">
-                    Saya telah memeriksa rincian di atas dan menyetujui pembersihan{' '}
-                    <strong>{preview.totals.totalRowsToRemove.toLocaleString('id-ID')} baris</strong> pada{' '}
-                    <strong>{preview.totals.tabsToModify} tab</strong> secara langsung di Google Sheets (estimasi{' '}
+                    Saya telah memeriksa rincian di atas dan menyetujui{' '}
+                    {preview.totals.totalRowsToRemove > 0 && (
+                      <>
+                        pembersihan <strong>{preview.totals.totalRowsToRemove.toLocaleString('id-ID')} baris data/tengah</strong>
+                      </>
+                    )}
+                    {preview.totals.totalRowsToRemove > 0 && (preview.totals.trailingEmptyRowsToTrim || 0) > 0 && ' serta '}
+                    {(preview.totals.trailingEmptyRowsToTrim || 0) > 0 && (
+                      <>
+                        pemangkasan{' '}
+                        <strong>{(preview.totals.trailingEmptyRowsToTrim || 0).toLocaleString('id-ID')} baris kosong di bawah</strong>{' '}
+                        (sisakan 200 baris buffer/tab, hemat &plusmn;{(preview.totals.estimatedCellsFreed || 0).toLocaleString('id-ID')} sel)
+                      </>
+                    )}{' '}
+                    pada <strong>{preview.totals.tabsToModify} tab</strong> secara langsung di Google Sheets (estimasi{' '}
                     <strong>{preview.totals.estimatedWriteRequests} write API</strong> atomik tanpa menimpa baris valid).
                   </span>
                 </label>
@@ -776,7 +869,14 @@ export const AdminOrphanCleanupModal: React.FC<AdminOrphanCleanupModalProps> = (
             {executeResult
               ? 'Anda dapat menutup modal ini atau memindai ulang.'
               : preview
-              ? `Total baris dibersihkan: ${preview.totals.totalRowsToRemove.toLocaleString('id-ID')}`
+              ? [
+                  `Baris data/tengah: ${preview.totals.totalRowsToRemove.toLocaleString('id-ID')}`,
+                  (preview.totals.trailingEmptyRowsToTrim || 0) > 0
+                    ? `Pangkas bawah: ${(preview.totals.trailingEmptyRowsToTrim || 0).toLocaleString('id-ID')} baris`
+                    : null
+                ]
+                  .filter(Boolean)
+                  .join(' · ')
               : 'Menunggu hasil pemindaian...'}
           </div>
           <div className="flex items-center gap-2">
@@ -816,8 +916,7 @@ export const AdminOrphanCleanupModal: React.FC<AdminOrphanCleanupModalProps> = (
                   disabled={
                     isScanning ||
                     isExecuting ||
-                    !preview ||
-                    preview.totals.totalRowsToRemove <= 0 ||
+                    !hasChangesToExecute ||
                     !confirmChecked
                   }
                   className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed shadow-sm"

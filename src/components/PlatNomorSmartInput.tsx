@@ -43,6 +43,8 @@ export interface PlatNomorSmartInputProps {
   validationMode?: 'standard' | 'indonesian-flexible';
   /** Menampilkan pilihan plat nomor dari riwayat Activity (termasuk saat kosong atau baru 1-3 karakter) */
   showHistoryPicker?: boolean;
+  /** Label opsional untuk penanda plat dari riwayat pengguna terkait (default: 'Riwayat Anda') */
+  userHistoryBadgeText?: string;
   onClearParentError?: () => void;
 }
 
@@ -90,6 +92,7 @@ export const PlatNomorSmartInput: React.FC<PlatNomorSmartInputProps> = ({
   shortFormatWarning = false,
   validationMode = 'standard',
   showHistoryPicker = false,
+  userHistoryBadgeText = 'Riwayat Anda',
   onClearParentError
 }) => {
   const inputRef = useRef<HTMLInputElement | null>(null);
@@ -435,7 +438,7 @@ export const PlatNomorSmartInput: React.FC<PlatNomorSmartInputProps> = ({
                 <span className="font-mono">{rec.plat}</span>
                 <VehicleBadge vehicleType={rec.vehicleType} />
                 {rec.userCount > 0 && (
-                  <span className="text-[9px] font-semibold text-emerald-700">Riwayat Anda</span>
+                  <span className="text-[9px] font-semibold text-emerald-700">{userHistoryBadgeText}</span>
                 )}
               </button>
             ))}
@@ -473,7 +476,7 @@ export const PlatNomorSmartInput: React.FC<PlatNomorSmartInputProps> = ({
                   <span className="font-mono">{rec.plat}</span>
                   <VehicleBadge vehicleType={rec.vehicleType} />
                   {rec.userCount > 0 && (
-                    <span className="text-[9px] font-semibold text-emerald-700">Riwayat Anda</span>
+                    <span className="text-[9px] font-semibold text-emerald-700">{userHistoryBadgeText}</span>
                   )}
                   {isDifferentVehicle && onSelectVehicleType && (
                     <span className="text-[9px] font-semibold text-amber-700">(Beda jenis)</span>
@@ -514,7 +517,7 @@ export const PlatNomorSmartInput: React.FC<PlatNomorSmartInputProps> = ({
                   <span className="font-mono">{rec.plat}</span>
                   <VehicleBadge vehicleType={rec.vehicleType} />
                   {rec.userCount > 0 && (
-                    <span className="text-[9px] font-semibold text-emerald-700">Riwayat Anda</span>
+                    <span className="text-[9px] font-semibold text-emerald-700">{userHistoryBadgeText}</span>
                   )}
                 </button>
               ))}

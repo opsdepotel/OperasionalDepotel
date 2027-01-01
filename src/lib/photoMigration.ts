@@ -77,26 +77,42 @@ export interface ArchiveOrphanedResult {
   error?: string;
 }
 
+const VERIFIED_TOKEN_CACHE_TTL_MS = 5 * 60 * 1000;
+const verifiedTokenEmailCache = new Map<string, { email: string; verifiedAt: number }>();
+
 /**
  * Verifies the Google account associated with the given OAuth access token.
  * Checks Drive v3 /about?fields=user first (works for all Drive-scoped tokens even without userinfo.email scope),
  * then falls back to oauth2/v1/tokeninfo.
- * Returns the email and whether it strictly matches expectedEmail (default: ops.depotel@gmail.com).
+ * Caches positive verification in memory for 5 minutes per token to avoid redundant Google API calls.
+ * Returns the email and whether it strictly matches expectedEmail (default: tjatur.sadono@gmail.com).
  */
 export async function verifyTokenAccountEmail(
   token: string,
   expectedEmail: string = PRIMARY_DRIVE_OWNER_EMAIL
 ): Promise<{ email: string; isDepotel: boolean } | null> {
   if (!token || token === 'mock_demo_token') return null;
+  const cleanToken = token.trim();
   const targetEmail = expectedEmail.trim().toLowerCase();
+
+  const cached = verifiedTokenEmailCache.get(cleanToken);
+  if (cached && Date.now() - cached.verifiedAt < VERIFIED_TOKEN_CACHE_TTL_MS) {
+    return {
+      email: cached.email,
+      isDepotel: cached.email === targetEmail
+    };
+  }
+
   try {
     const driveRes = await fetch('https://www.googleapis.com/drive/v3/about?fields=user', {
-      headers: { Authorization: `Bearer ${token}` }
+      headers: { Authorization: `Bearer ${cleanToken}` }
     });
     if (driveRes.ok) {
       const driveData = await driveRes.json();
       const driveEmail = String(driveData?.user?.emailAddress || '').trim().toLowerCase();
       if (driveEmail) {
+        if (verifiedTokenEmailCache.size > 20) verifiedTokenEmailCache.clear();
+        verifiedTokenEmailCache.set(cleanToken, { email: driveEmail, verifiedAt: Date.now() });
         return {
           email: driveEmail,
           isDepotel: driveEmail === targetEmail
@@ -108,11 +124,13 @@ export async function verifyTokenAccountEmail(
   }
 
   try {
-    const res = await fetch(`https://www.googleapis.com/oauth2/v1/tokeninfo?access_token=${encodeURIComponent(token)}`);
+    const res = await fetch(`https://www.googleapis.com/oauth2/v1/tokeninfo?access_token=${encodeURIComponent(cleanToken)}`);
     if (!res.ok) return null;
     const data = await res.json();
     const email = String(data.email || '').trim().toLowerCase();
     if (!email) return null;
+    if (verifiedTokenEmailCache.size > 20) verifiedTokenEmailCache.clear();
+    verifiedTokenEmailCache.set(cleanToken, { email, verifiedAt: Date.now() });
     return {
       email,
       isDepotel: email === targetEmail
@@ -123,63 +141,103 @@ export async function verifyTokenAccountEmail(
 }
 
 /**
- * Resolves a verified OAuth access token strictly owned by expectedEmail (default: ops.depotel@gmail.com).
- * Checks browser-connected g_user_oauth_token first, then active app token, then server token.
+ * Resolves a verified OAuth access token strictly owned by expectedEmail (default: tjatur.sadono@gmail.com).
+ * Priority:
+ * 1. Auto-renewing Server OAuth token (GOOGLE_REFRESH_TOKEN) — permanent, zero 60-minute expiry, zero popup clicks.
+ * 2. Browser-connected g_user_oauth_token (fallback if server refresh token has not yet been switched).
+ * 3. Provided fallbackToken.
+ * 4. One forced server refresh if none matched.
  */
 export async function resolveStrictDepotelToken(
   fallbackToken?: string | null,
-  expectedEmail: string = PRIMARY_DRIVE_OWNER_EMAIL
-): Promise<{ token: string | null; email: string | null; isDepotel: boolean }> {
-  const candidates: string[] = [];
+  expectedEmail: string = PRIMARY_DRIVE_OWNER_EMAIL,
+  forceServerRefresh = false
+): Promise<{
+  token: string | null;
+  email: string | null;
+  isDepotel: boolean;
+  source?: 'server' | 'browser' | null;
+  oauthError?: string | null;
+}> {
+  const targetEmail = expectedEmail.trim().toLowerCase();
+  const checkedTokens = new Set<string>();
+  let lastDetectedEmail: string | null = null;
+  let lastServerOAuthError: string | null = null;
+
+  const inspectServerToken = async (saData: Awaited<ReturnType<typeof fetchServiceAccountToken>>) => {
+    if (!saData) return null;
+    if (saData.oauthError) lastServerOAuthError = saData.oauthError;
+    const serverTok = saData.token?.trim();
+    if (!serverTok || serverTok === 'mock_demo_token' || checkedTokens.has(serverTok)) return null;
+    checkedTokens.add(serverTok);
+
+    const serverVerifiedEmail = saData.verifiedAccountEmail?.trim().toLowerCase() || null;
+    if (serverVerifiedEmail) {
+      lastDetectedEmail = serverVerifiedEmail;
+      if (verifiedTokenEmailCache.size > 20) verifiedTokenEmailCache.clear();
+      verifiedTokenEmailCache.set(serverTok, { email: serverVerifiedEmail, verifiedAt: Date.now() });
+      if (serverVerifiedEmail === targetEmail) {
+        return { token: serverTok, email: serverVerifiedEmail, isDepotel: true, source: 'server' as const, oauthError: null };
+      }
+      return null;
+    }
+
+    const info = await verifyTokenAccountEmail(serverTok, expectedEmail);
+    if (info) {
+      lastDetectedEmail = info.email;
+      if (info.isDepotel) {
+        return { token: serverTok, email: info.email, isDepotel: true, source: 'server' as const, oauthError: null };
+      }
+    }
+    return null;
+  };
+
+  // 1. Primary: Auto-renewing Server OAuth token (GOOGLE_REFRESH_TOKEN)
   try {
-    const storedUserTok = localStorage.getItem('g_user_oauth_token');
-    if (storedUserTok && storedUserTok.trim() && storedUserTok !== 'mock_demo_token') {
-      candidates.push(storedUserTok.trim());
+    const saData = await fetchServiceAccountToken(forceServerRefresh);
+    const matched = await inspectServerToken(saData);
+    if (matched) return matched;
+  } catch {}
+
+  // 2. Secondary: Browser-connected OAuth token & explicit fallbackToken
+  const browserCandidates: string[] = [];
+  try {
+    const storedUserTok = localStorage.getItem('g_user_oauth_token')?.trim();
+    if (storedUserTok && storedUserTok !== 'mock_demo_token' && !checkedTokens.has(storedUserTok)) {
+      browserCandidates.push(storedUserTok);
     }
   } catch {}
 
-  if (fallbackToken && fallbackToken.trim() && fallbackToken !== 'mock_demo_token' && !candidates.includes(fallbackToken.trim())) {
-    candidates.push(fallbackToken.trim());
+  const cleanFallback = fallbackToken?.trim();
+  if (cleanFallback && cleanFallback !== 'mock_demo_token' && !checkedTokens.has(cleanFallback) && !browserCandidates.includes(cleanFallback)) {
+    browserCandidates.push(cleanFallback);
   }
 
-  try {
-    const saData = await fetchServiceAccountToken(false);
-    if (saData?.token && !candidates.includes(saData.token)) {
-      candidates.push(saData.token);
-    }
-  } catch {}
-
-  let lastDetectedEmail: string | null = null;
-
-  for (const cand of candidates) {
+  for (const cand of browserCandidates) {
+    checkedTokens.add(cand);
     const info = await verifyTokenAccountEmail(cand, expectedEmail);
     if (info) {
       lastDetectedEmail = info.email;
       if (info.isDepotel) {
-        return { token: cand, email: info.email, isDepotel: true };
+        return { token: cand, email: info.email, isDepotel: true, source: 'browser', oauthError: lastServerOAuthError };
       }
     }
   }
 
-  // Try one forced refresh from server in case server token was recently updated
-  try {
-    const freshSa = await fetchServiceAccountToken(true);
-    if (freshSa?.token && !candidates.includes(freshSa.token)) {
-      const info = await verifyTokenAccountEmail(freshSa.token, expectedEmail);
-      if (info) {
-        lastDetectedEmail = info.email;
-        if (info.isDepotel) {
-          return { token: freshSa.token, email: info.email, isDepotel: true };
-        }
-      }
-    }
-  } catch {}
+  // 3. Final attempt: Forced server refresh (in case GOOGLE_REFRESH_TOKEN was just updated or circuit breaker cleared)
+  if (!forceServerRefresh) {
+    try {
+      const freshSa = await fetchServiceAccountToken(true);
+      const matched = await inspectServerToken(freshSa);
+      if (matched) return matched;
+    } catch {}
+  }
 
-  return { token: null, email: lastDetectedEmail, isDepotel: false };
+  return { token: null, email: lastDetectedEmail, isDepotel: false, source: null, oauthError: lastServerOAuthError };
 }
 
 /**
- * Uploads a photo file directly to Google Drive strictly using a verified expectedEmail (default: ops.depotel@gmail.com) token.
+ * Uploads a photo file directly to Google Drive strictly using a verified expectedEmail (default: tjatur.sadono@gmail.com) token.
  * Never falls back to a non-matching server account, guaranteeing ownership stays on the configured account.
  */
 export async function uploadReceiptFileStrictDepotel(
