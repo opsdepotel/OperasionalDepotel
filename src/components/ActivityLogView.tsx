@@ -3,10 +3,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { useBackHandler } from '../hooks/useBackHandler';
 import { UserProfile, SiteInfo, UserActivity, Role, ArchiveRollupSummary, ArchivedActivityRecord } from '../types';
-import { fetchArchivedActivities } from '../lib/archiveClient';
+import {
+  fetchArchivedActivities,
+  getCachedArchiveSummarySync,
+  getLatestNonFinancialArchiveCutoffYmd,
+  hasNonFinancialArchivesCached
+} from '../lib/archiveClient';
 import { safeSetJson } from '../lib/storage';
 import {
   saveOfflineActivityLog,
@@ -15,7 +20,7 @@ import {
   dataURLtoFile,
   OfflineActivityItem
 } from '../lib/offlineReportStorage';
-import { Calendar, MapPin, Camera, ChevronLeft, Plus, Image as ImageIcon, Loader2, RefreshCw, Compass, ExternalLink, AlertTriangle, AlertCircle, AlertOctagon, User, Filter, Building2, Search, X, Sparkles, ShieldCheck, ShieldAlert, Monitor, ZoomIn, ZoomOut, RotateCcw, UploadCloud, Smartphone, Wifi, WifiOff, CloudOff, Send, Trash2, CheckCircle2, HardDrive, Car, Bike, Zap, Archive } from 'lucide-react';
+import { Calendar, MapPin, Camera, ChevronLeft, ChevronRight, Plus, Image as ImageIcon, Loader2, RefreshCw, Compass, ExternalLink, AlertTriangle, AlertCircle, AlertOctagon, User, Filter, Building2, Search, X, Sparkles, ShieldCheck, ShieldAlert, Monitor, ZoomIn, ZoomOut, RotateCcw, UploadCloud, Smartphone, Wifi, WifiOff, CloudOff, Send, Trash2, CheckCircle2, HardDrive, Car, Bike, Zap, Archive } from 'lucide-react';
 
 
 import { detectFakeGps, recordGpsFixSample, PreviousActivityReference } from '../lib/fakeGpsDetector';
@@ -108,42 +113,6 @@ export const ActivityLogView: React.FC<ActivityLogViewProps> = ({
 }) => {
   const currentRole = role || userProfile?.role || Role.USER;
   const isUserRole = currentRole === Role.USER;
-
-  // View-Only Non-Financial Archive (>60 Hari) state
-  const [activityDataSource, setActivityDataSource] = useState<'ACTIVE' | 'ARCHIVE'>('ACTIVE');
-  const [archivedActivities, setArchivedActivities] = useState<ArchivedActivityRecord[]>([]);
-  const [isLoadingArchivedActivities, setIsLoadingArchivedActivities] = useState(false);
-  const [archiveActivityError, setArchiveActivityError] = useState<string | null>(null);
-  const [hasLoadedArchivedActivities, setHasLoadedArchivedActivities] = useState(false);
-
-  const loadArchivedActivities = async (force = false) => {
-    if (isLoadingArchivedActivities) return;
-    if (!force && hasLoadedArchivedActivities) return;
-    setIsLoadingArchivedActivities(true);
-    setArchiveActivityError(null);
-    try {
-      const res = await fetchArchivedActivities({
-        spreadsheetId: spreadsheetId || undefined,
-        limit: 1500
-      });
-      setArchivedActivities(res.data || []);
-      setHasLoadedArchivedActivities(true);
-    } catch (err: any) {
-      setArchiveActivityError(err?.message || 'Gagal memuat data arsip kegiatan harian.');
-    } finally {
-      setIsLoadingArchivedActivities(false);
-    }
-  };
-
-  const handleSwitchActivitySource = (source: 'ACTIVE' | 'ARCHIVE') => {
-    setActivityDataSource(source);
-    if (source === 'ARCHIVE') {
-      setDateFilter('');
-      if (!hasLoadedArchivedActivities) {
-        loadArchivedActivities(false);
-      }
-    }
-  };
   const normalizedUserSubDivisi = (userProfile?.subDivisi || '').trim().toUpperCase();
   const isMbpUser = isUserRole && normalizedUserSubDivisi === 'MBP';
   const isMobileUser = userProfile?.mobile === true ||
@@ -160,6 +129,15 @@ export const ActivityLogView: React.FC<ActivityLogViewProps> = ({
     const month = String(d.getMonth() + 1).padStart(2, '0');
     const day = String(d.getDate()).padStart(2, '0');
     return `${year}-${month}-${day}`;
+  };
+
+  const shiftDateYmd = (ymd: string, deltaDays: number): string => {
+    const today = getTodayStr();
+    const base = /^\d{4}-\d{2}-\d{2}$/.test(ymd) ? ymd : today;
+    const [y, m, d] = base.split('-').map(Number);
+    const dt = new Date(Date.UTC(y, m - 1, d + deltaDays));
+    const shifted = `${dt.getUTCFullYear()}-${String(dt.getUTCMonth() + 1).padStart(2, '0')}-${String(dt.getUTCDate()).padStart(2, '0')}`;
+    return shifted > today ? today : shifted;
   };
 
   const isValidGpsCoordinates = (coord: string | null | undefined): boolean => {
@@ -188,12 +166,130 @@ export const ActivityLogView: React.FC<ActivityLogViewProps> = ({
   };
 
   const [dateFilter, setDateFilter] = useState<string>(getTodayStr());
+  const [dateMergedArchivedActivities, setDateMergedArchivedActivities] = useState<ArchivedActivityRecord[]>([]);
+  const [isLoadingDateArchive, setIsLoadingDateArchive] = useState(false);
+  const [dateArchiveError, setDateArchiveError] = useState<string | null>(null);
   const [divisiFilter, setDivisiFilter] = useState<string>('ALL');
   const [selectedUserFilter, setSelectedUserFilter] = useState<string>('');
   const [showAddForm, setShowAddForm] = useState(false);
   const [showMapContainer, setShowMapContainer] = useState<boolean>(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  // Smart Cutoff Gate for auto-merging archived activities on selected date (0 API/CPU cost for active dates)
+  const { hasAnyNonFinancialArchive, latestNonFinancialCutoffYmd } = useMemo(() => {
+    const effectiveSummary = archiveSummary || getCachedArchiveSummarySync(spreadsheetId);
+    let latestCutoff = '';
+    let hasArchive: boolean | null = null;
+
+    if (effectiveSummary) {
+      const batches = Array.isArray(effectiveSummary.batches) ? effectiveSummary.batches : [];
+      const nonFinBatches = batches.filter(
+        (b) => b.type === 'NON_FINANCIAL' && (!b.status || b.status === 'COMPLETED')
+      );
+      for (const b of nonFinBatches) {
+        const m = String(b.cutoffDate || '').trim().match(/^(\d{4}-\d{2}-\d{2})/);
+        if (m && m[1] > latestCutoff) {
+          latestCutoff = m[1];
+        }
+      }
+      if (
+        (Number(effectiveSummary.nonFinancialBatchCount) || 0) > 0 ||
+        (Number(effectiveSummary.archivedActivityCount) || 0) > 0 ||
+        (Number(effectiveSummary.totalArchivedNonFinancialRows) || 0) > 0 ||
+        nonFinBatches.length > 0
+      ) {
+        hasArchive = true;
+      } else if (archiveSummary) {
+        hasArchive = false;
+      }
+    }
+
+    if (!latestCutoff) {
+      latestCutoff = getLatestNonFinancialArchiveCutoffYmd(spreadsheetId);
+    }
+    if (hasArchive === null) {
+      hasArchive = hasNonFinancialArchivesCached(spreadsheetId);
+    }
+
+    return {
+      hasAnyNonFinancialArchive: hasArchive,
+      latestNonFinancialCutoffYmd: latestCutoff
+    };
+  }, [archiveSummary, spreadsheetId]);
+
+  useEffect(() => {
+    const rawDate = (dateFilter || '').trim();
+    const isoMatch = rawDate.match(/^(\d{4})-(\d{2})-(\d{2})/);
+    const targetYmd = isoMatch ? `${isoMatch[1]}-${isoMatch[2]}-${isoMatch[3]}` : '';
+
+    // When "Tampilkan Semua Tanggal" is chosen, stay strictly on active data to avoid heavy archive scans
+    if (!targetYmd) {
+      setDateMergedArchivedActivities([]);
+      setIsLoadingDateArchive(false);
+      setDateArchiveError(null);
+      return;
+    }
+
+    // Smart Cutoff Gate: 0 server calls when confirmed no archives or date is strictly after latest archive cutoff
+    if (hasAnyNonFinancialArchive === false) {
+      setDateMergedArchivedActivities([]);
+      setIsLoadingDateArchive(false);
+      setDateArchiveError(null);
+      return;
+    }
+    if (latestNonFinancialCutoffYmd && targetYmd > latestNonFinancialCutoffYmd) {
+      setDateMergedArchivedActivities([]);
+      setIsLoadingDateArchive(false);
+      setDateArchiveError(null);
+      return;
+    }
+    // Never trigger a speculative archive check on Today while archiveSummary is still hydrating
+    if (hasAnyNonFinancialArchive === null && targetYmd >= getTodayStr()) {
+      setDateMergedArchivedActivities([]);
+      setIsLoadingDateArchive(false);
+      setDateArchiveError(null);
+      return;
+    }
+
+    let cancelled = false;
+    setDateArchiveError(null);
+    setIsLoadingDateArchive(true);
+
+    const debounceTimer = window.setTimeout(async () => {
+      try {
+        const res = await fetchArchivedActivities({
+          spreadsheetId: spreadsheetId || undefined,
+          startDate: targetYmd,
+          endDate: targetYmd,
+          userEmail: currentRole === Role.USER ? userEmail : undefined,
+          limit: 1500
+        });
+        if (cancelled) return;
+        setDateMergedArchivedActivities(Array.isArray(res.data) ? res.data : []);
+      } catch (err: any) {
+        if (cancelled) return;
+        setDateMergedArchivedActivities([]);
+        setDateArchiveError(err?.message || 'Sebagian data arsip untuk tanggal ini belum dapat dimuat.');
+      } finally {
+        if (!cancelled) {
+          setIsLoadingDateArchive(false);
+        }
+      }
+    }, 300);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(debounceTimer);
+    };
+  }, [
+    dateFilter,
+    spreadsheetId,
+    hasAnyNonFinancialArchive,
+    latestNonFinancialCutoffYmd,
+    currentRole,
+    userEmail
+  ]);
 
   // Network connection status
   const [isOnline, setIsOnline] = useState<boolean>(() => typeof navigator !== 'undefined' ? navigator.onLine : true);
@@ -2057,14 +2153,28 @@ export const ActivityLogView: React.FC<ActivityLogViewProps> = ({
     offlineId: q.id
   }));
 
-  const allCombinedActivities = activityDataSource === 'ARCHIVE'
-    ? (archivedActivities as any[])
-    : [...offlineMappedActivities, ...activities];
+  const allCombinedActivities = useMemo(() => {
+    const baseActive: any[] = [...offlineMappedActivities, ...activities];
+    if (dateMergedArchivedActivities.length === 0) {
+      return baseActive;
+    }
+    const seenIds = new Set<string>(
+      baseActive.map((a) => String(a?.id || '').trim().toUpperCase()).filter(Boolean)
+    );
+    const merged: any[] = [...baseActive];
+    for (const archAct of dateMergedArchivedActivities) {
+      const idUp = String(archAct?.id || '').trim().toUpperCase();
+      if (idUp && seenIds.has(idUp)) continue;
+      if (idUp) seenIds.add(idUp);
+      merged.push({ ...archAct, isArchived: true });
+    }
+    return merged;
+  }, [offlineMappedActivities, activities, dateMergedArchivedActivities]);
 
   // Filter activities based on Role & Filter selections and sort newest first
   const filteredActivities = allCombinedActivities
     .filter(act => {
-      const actEmail = act.userEmail.toLowerCase();
+      const actEmail = String(act.userEmail || '').toLowerCase();
       const actProf = profiles.find(p => p.email.toLowerCase() === actEmail);
 
       // 1. Role Scoping
@@ -2077,28 +2187,28 @@ export const ActivityLogView: React.FC<ActivityLogViewProps> = ({
       }
       // DIREKTUR, FINANCE, ADMINISTRATOR see all users' activities
 
-      // 2. Filter Divisi (For DIREKTUR, FINANCE, ADMINISTRATOR)
+      // 2. Filter Tanggal Activity (applied across both active & date-merged archive records)
+      if (dateFilter) {
+        const actYmd = normalizeToYmd(act.tanggal);
+        const filterYmd = normalizeToYmd(dateFilter) || dateFilter;
+        if (actYmd !== filterYmd && act.tanggal !== dateFilter) return false;
+      }
+
+      // 3. Filter Divisi (For DIREKTUR, FINANCE, ADMINISTRATOR)
       if ((currentRole === Role.DIREKTUR || currentRole === Role.FINANCE || currentRole === Role.ADMINISTRATOR) && divisiFilter !== 'ALL') {
         const userDivisi = (actProf?.divisi?.trim() || '').toLowerCase();
         if (userDivisi !== divisiFilter.trim().toLowerCase()) return false;
       }
 
-      // 3. Filter Nama User
+      // 4. Filter Nama User (searched within selected Tanggal Activity or active dates)
       if (selectedUserFilter.trim()) {
         const q = selectedUserFilter.trim().toLowerCase();
-        const userName = (actProf?.nama || act.userName || '').toLowerCase();
+        const profName = (actProf?.nama || '').toLowerCase();
+        const recordName = String(act.userName || '').toLowerCase();
         const userId = (actProf?.userId || '').toLowerCase();
-        const userEmail = actEmail.toLowerCase();
-        if (!userName.includes(q) && !userId.includes(q) && !userEmail.includes(q)) {
+        if (!profName.includes(q) && !recordName.includes(q) && !userId.includes(q) && !actEmail.includes(q)) {
           return false;
         }
-      }
-
-      // 4. Filter Tanggal Activity
-      if (dateFilter) {
-        const actYmd = normalizeToYmd(act.tanggal);
-        const filterYmd = normalizeToYmd(dateFilter) || dateFilter;
-        if (actYmd !== filterYmd && act.tanggal !== dateFilter) return false;
       }
 
       return true;
@@ -2862,76 +2972,61 @@ export const ActivityLogView: React.FC<ActivityLogViewProps> = ({
               <Filter className="w-4 h-4 text-indigo-600" />
               <h2 className="font-display font-bold text-slate-800 text-xs tracking-wider uppercase">Filter Activity User</h2>
             </div>
-            <div className="flex items-center gap-2 flex-wrap">
-              <div className="inline-flex items-center rounded-xl bg-slate-100 p-0.5 border border-slate-200">
-                <button
-                  type="button"
-                  onClick={() => handleSwitchActivitySource('ACTIVE')}
-                  className={`px-2.5 py-1 rounded-lg text-[10px] font-bold transition-all cursor-pointer ${
-                    activityDataSource === 'ACTIVE'
-                      ? 'bg-white text-indigo-700 shadow-2xs'
-                      : 'text-slate-500 hover:text-slate-700'
-                  }`}
-                >
-                  Data Aktif
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleSwitchActivitySource('ARCHIVE')}
-                  className={`px-2.5 py-1 rounded-lg text-[10px] font-bold transition-all cursor-pointer inline-flex items-center gap-1 ${
-                    activityDataSource === 'ARCHIVE'
-                      ? 'bg-amber-600 text-white shadow-2xs'
-                      : 'text-slate-600 hover:text-slate-800'
-                  }`}
-                >
-                  <Archive className="w-3 h-3" />
-                  <span>Arsip (&gt;60 Hari)</span>
-                  {(archiveSummary?.totalArchivedNonFinancialRows || 0) > 0 && (
-                    <span className={`px-1 rounded text-[9px] font-mono ${
-                      activityDataSource === 'ARCHIVE' ? 'bg-amber-700/80 text-amber-100' : 'bg-amber-100 text-amber-800'
-                    }`}>
-                      {archiveSummary?.nonFinancialBatchCount || 0}
-                    </span>
-                  )}
-                </button>
-              </div>
-              <span className="text-[10px] font-bold text-indigo-700 bg-indigo-50 px-2 py-0.5 rounded-md uppercase">
-                Role: {currentRole}
-              </span>
-            </div>
+            <span className="text-[10px] font-bold text-indigo-700 bg-indigo-50 px-2 py-0.5 rounded-md uppercase">
+              Role: {currentRole}
+            </span>
           </div>
 
-          {activityDataSource === 'ARCHIVE' && (
-            <div className="rounded-xl border border-amber-200 bg-amber-50/80 p-3 flex items-start justify-between gap-2 text-amber-900">
-              <div className="flex items-start gap-2 min-w-0">
-                <Archive className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
-                <div className="text-[11px] leading-relaxed">
-                  <p className="font-bold text-amber-950">Mode Lihat Arsip Non-Finansial (View Only)</p>
-                  <p className="text-amber-800">
-                    Menampilkan riwayat kegiatan harian yang telah diarsipkan (&gt;60 hari). Data hanya-baca dan foto bukti tetap dapat diperbesar.
-                  </p>
-                  {archiveActivityError && (
-                    <p className="text-rose-700 font-semibold mt-1">{archiveActivityError}</p>
-                  )}
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => loadArchivedActivities(true)}
-                disabled={isLoadingArchivedActivities}
-                className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white hover:bg-amber-100 border border-amber-300 text-amber-900 text-[10px] font-bold cursor-pointer disabled:opacity-50"
-              >
-                {isLoadingArchivedActivities ? (
-                  <Loader2 className="w-3 h-3 animate-spin" />
-                ) : (
-                  <RefreshCw className="w-3 h-3" />
-                )}
-                <span>Muat Ulang</span>
-              </button>
-            </div>
-          )}
-
           <div className="grid grid-cols-1 gap-3">
+            {/* Tanggal Activity Filter */}
+            <div className="space-y-1">
+              <div className="flex items-center justify-between">
+                <label className="text-[10px] font-bold text-slate-500 uppercase tracking-wider block">Tanggal Activity</label>
+                {dateFilter !== getTodayStr() && (
+                  <button
+                    type="button"
+                    onClick={() => setDateFilter(getTodayStr())}
+                    className="text-[10px] font-bold text-indigo-600 hover:text-indigo-800 cursor-pointer"
+                  >
+                    Hari Ini
+                  </button>
+                )}
+              </div>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setDateFilter((prev) => shiftDateYmd(prev, -1))}
+                  className="shrink-0 w-9 h-9 flex items-center justify-center rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-600 hover:text-indigo-700 transition-colors cursor-pointer"
+                  title="Hari Sebelumnya"
+                  aria-label="Hari Sebelumnya"
+                >
+                  <ChevronLeft className="w-4 h-4" />
+                </button>
+                <div className="relative flex items-center flex-1 min-w-0">
+                  <Calendar className="w-4 h-4 text-indigo-500 absolute left-3 pointer-events-none" />
+                  <input
+                    type="date"
+                    required
+                    max={getTodayStr()}
+                    value={dateFilter || getTodayStr()}
+                    onChange={(e) => setDateFilter(e.target.value || getTodayStr())}
+                    className="w-full pl-9 pr-3 py-2 text-xs font-semibold border border-slate-200 rounded-xl bg-slate-50 text-slate-800 focus:outline-none focus:ring-1 focus:ring-indigo-500"
+                    id="activity-date-filter"
+                  />
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setDateFilter((prev) => shiftDateYmd(prev, 1))}
+                  disabled={(dateFilter || getTodayStr()) >= getTodayStr()}
+                  className="shrink-0 w-9 h-9 flex items-center justify-center rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-600 hover:text-indigo-700 transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-slate-50 disabled:hover:text-slate-600"
+                  title="Hari Berikutnya"
+                  aria-label="Hari Berikutnya"
+                >
+                  <ChevronRight className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+
             {/* Divisi Filter - For DIREKTUR, FINANCE, ADMINISTRATOR */}
             {(currentRole === Role.DIREKTUR || currentRole === Role.FINANCE || currentRole === Role.ADMINISTRATOR) && (
               <div className="space-y-1">
@@ -2961,7 +3056,7 @@ export const ActivityLogView: React.FC<ActivityLogViewProps> = ({
                   <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-2.5" />
                   <input
                     type="text"
-                    placeholder="Ketik nama / email user..."
+                    placeholder="Ketik nama / email user pada tanggal dipilih..."
                     value={selectedUserFilter}
                     onChange={(e) => setSelectedUserFilter(e.target.value)}
                     className="w-full pl-8 pr-8 py-1.5 text-xs font-semibold border border-slate-200 rounded-xl bg-slate-50 text-slate-800 focus:outline-none focus:ring-1 focus:ring-indigo-500 focus:bg-white transition-all"
@@ -2980,47 +3075,40 @@ export const ActivityLogView: React.FC<ActivityLogViewProps> = ({
                 </div>
               </div>
             )}
-
-            {/* Tanggal Activity Filter */}
-            <div className="space-y-1">
-              <div className="flex items-center justify-between">
-                <label className="text-[10px] font-bold text-slate-500 uppercase tracking-wider block">Tanggal Activity</label>
-                {dateFilter ? (
-                  <button
-                    type="button"
-                    onClick={() => setDateFilter('')}
-                    className="text-[10px] font-bold text-indigo-600 hover:text-indigo-800"
-                  >
-                    Tampilkan Semua Tanggal
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={() => setDateFilter(getTodayStr())}
-                    className="text-[10px] font-bold text-indigo-600 hover:text-indigo-800"
-                  >
-                    Filter Hari Ini
-                  </button>
-                )}
-              </div>
-              <div className="relative flex items-center">
-                <Calendar className="w-4 h-4 text-indigo-500 absolute left-3 pointer-events-none" />
-                <input
-                  type="date"
-                  value={dateFilter}
-                  onChange={(e) => setDateFilter(e.target.value)}
-                  className="w-full pl-9 pr-3 py-2 text-xs font-semibold border border-slate-200 rounded-xl bg-slate-50 text-slate-800 focus:outline-none focus:ring-1 focus:ring-indigo-500"
-                  id="activity-date-filter"
-                />
-              </div>
-            </div>
           </div>
 
-          <div className="bg-indigo-50/70 rounded-xl p-3 flex items-center justify-between border border-indigo-100">
-            <span className="text-xs text-slate-700 font-medium">
-              Total Kegiatan {dateFilter ? `pada ${new Date(dateFilter).toLocaleDateString('id-ID', { day: 'numeric', month: 'long', year: 'numeric' })}` : '(Semua Tanggal)'}:
-            </span>
-            <span className="font-display font-bold text-indigo-700 text-lg">{filteredActivities.length}</span>
+          <div className="bg-indigo-50/70 rounded-xl p-3 flex flex-col gap-1.5 border border-indigo-100">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs text-slate-700 font-medium">
+                Total Kegiatan pada{' '}
+                {new Date(`${dateFilter || getTodayStr()}T00:00:00`).toLocaleDateString('id-ID', {
+                  day: 'numeric',
+                  month: 'long',
+                  year: 'numeric'
+                })}
+                :
+              </span>
+              <span className="font-display font-bold text-indigo-700 text-lg">{filteredActivities.length}</span>
+            </div>
+            {isLoadingDateArchive && (
+              <div className="flex items-center gap-1.5 text-[10px] font-semibold text-amber-700">
+                <Loader2 className="w-3 h-3 animate-spin shrink-0" />
+                <span>Memeriksa data kegiatan di arsip untuk tanggal ini...</span>
+              </div>
+            )}
+            {!isLoadingDateArchive && filteredActivities.some((a) => Boolean((a as any).isArchived)) && (
+              <div className="flex items-center gap-1.5 text-[10px] font-semibold text-amber-800 bg-amber-50 border border-amber-200/80 rounded-lg px-2 py-1">
+                <Archive className="w-3 h-3 text-amber-600 shrink-0" />
+                <span>
+                  Menampilkan gabungan sheet aktif &amp; arsip ({filteredActivities.filter((a) => Boolean((a as any).isArchived)).length} dari Arsip).
+                </span>
+              </div>
+            )}
+            {dateArchiveError && (
+              <p className="text-[10px] font-semibold text-amber-800">
+                {dateArchiveError}
+              </p>
+            )}
           </div>
 
           {/* Tombol Lihat Peta Kegiatan (Khusus Role ADMINISTRATOR) di dalam kontainer FILTER ACTIVITY USER */}
@@ -3039,27 +3127,28 @@ export const ActivityLogView: React.FC<ActivityLogViewProps> = ({
         {/* List of Activities */}
         <div className="space-y-3">
           <h3 className="font-display font-bold text-slate-800 text-xs tracking-wider uppercase px-1">
-            {activityDataSource === 'ARCHIVE' ? 'Daftar Kegiatan Arsip (View Only)' : 'Daftar Kegiatan'}
+            Daftar Kegiatan
           </h3>
-          {activityDataSource === 'ARCHIVE' && isLoadingArchivedActivities ? (
+          {isLoadingDateArchive && filteredActivities.length === 0 ? (
             <div className="bg-white rounded-2xl border border-amber-200 p-8 text-center shadow-sm space-y-2">
               <Loader2 className="w-6 h-6 text-amber-600 animate-spin mx-auto" />
-              <p className="text-xs text-slate-600 font-semibold">Memuat data kegiatan dari arsip...</p>
+              <p className="text-xs text-slate-600 font-semibold">
+                Memeriksa kegiatan dari sheet aktif &amp; arsip...
+              </p>
             </div>
           ) : filteredActivities.length === 0 ? (
             <div className="bg-white rounded-2xl border border-slate-200 p-8 text-center shadow-sm">
               <ImageIcon className="w-8 h-8 text-slate-300 mx-auto mb-2" />
               <p className="text-xs text-slate-500 font-medium">
-                {activityDataSource === 'ARCHIVE'
-                  ? 'Belum ada data kegiatan arsip yang cocok dengan filter ini.'
-                  : 'Belum ada kegiatan yang dicatat untuk kriteria filter ini.'}
+                Belum ada kegiatan yang dicatat untuk kriteria filter ini.
               </p>
             </div>
           ) : (
             <div className="space-y-4">
               {filteredActivities.map((act) => {
-                const actProf = profiles.find(p => p.email.toLowerCase() === act.userEmail.toLowerCase());
-                const userName = actProf?.nama || actProf?.userId || act.userEmail;
+                const actEmailLower = String(act.userEmail || '').toLowerCase();
+                const actProf = profiles.find(p => p.email.toLowerCase() === actEmailLower);
+                const userName = actProf?.nama || actProf?.userId || act.userName || act.userEmail;
                 const formattedDivisi = formatDivisiSubDivisi(actProf?.divisi, actProf?.subDivisi);
                 const isArchivedAct = Boolean((act as any).isArchived);
 

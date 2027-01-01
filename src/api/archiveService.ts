@@ -3323,6 +3323,57 @@ function getUniqueBatchesByArchiveFile(batches: ArchiveBatchMeta[], type: Archiv
   return out;
 }
 
+export function extractYearFromArchiveFileName(fileName?: string | null): number | null {
+  const raw = String(fileName || '').trim();
+  if (!raw) return null;
+  const match = raw.match(/(?:^|[_-])((?:19|20)\d{2})(?:$|[^0-9])/);
+  if (!match) return null;
+  const yr = Number(match[1]);
+  return Number.isFinite(yr) && yr >= 1990 && yr <= 2100 ? yr : null;
+}
+
+/**
+ * Deduplicates completed archive batches by spreadsheet ID and prunes files that cannot
+ * possibly contain rows within [startMs, endMs] using:
+ * 1) Maximum `cutoffDate` across all completed batches sharing the same spreadsheet ID.
+ * 2) Explicit 4-digit year encoded in `archiveFileName` (e.g. DIOMS_ARSIP_NON_FINANSIAL_2026).
+ */
+export function filterRelevantArchiveBatchesByDateRange(
+  batches: ArchiveBatchMeta[],
+  type: ArchiveCategoryType,
+  startMs: number | null,
+  endMs: number | null
+): ArchiveBatchMeta[] {
+  const byFileId = new Map<string, { rep: ArchiveBatchMeta; maxCutoffMs: number | null }>();
+  for (const b of batches) {
+    if (b.status !== 'COMPLETED' || b.type !== type || !b.archiveSpreadsheetId) continue;
+    const cutoffMs = b.cutoffDate ? parseAnyDateToUtcDayMs(b.cutoffDate) : null;
+    const existing = byFileId.get(b.archiveSpreadsheetId);
+    if (!existing) {
+      byFileId.set(b.archiveSpreadsheetId, { rep: b, maxCutoffMs: cutoffMs });
+    } else if (cutoffMs !== null && (existing.maxCutoffMs === null || cutoffMs > existing.maxCutoffMs)) {
+      existing.maxCutoffMs = cutoffMs;
+    }
+  }
+
+  const startYear = startMs !== null ? new Date(startMs).getUTCFullYear() : null;
+  const endYear = endMs !== null ? new Date(endMs).getUTCFullYear() : null;
+
+  const relevant: ArchiveBatchMeta[] = [];
+  for (const { rep, maxCutoffMs } of byFileId.values()) {
+    if (startMs !== null && maxCutoffMs !== null && startMs > maxCutoffMs) {
+      continue;
+    }
+    const fileYear = extractYearFromArchiveFileName(rep.archiveFileName);
+    if (fileYear !== null) {
+      if (startYear !== null && fileYear < startYear) continue;
+      if (endYear !== null && fileYear > endYear) continue;
+    }
+    relevant.push(rep);
+  }
+  return relevant;
+}
+
 export async function searchArchivedFinancialRequests(params: {
   spreadsheetId?: string;
   actorEmail: string;
@@ -3500,8 +3551,15 @@ export async function searchArchivedActivities(params: {
 }): Promise<{ data: ArchivedActivityRecord[]; totalMatched: number; archiveFileCount: number }> {
   const sid = (params.spreadsheetId || readServerConfig().spreadsheetId || '').trim();
   const summary = await getArchiveSummary(sid, false);
-  const uniqueBatches = getUniqueBatchesByArchiveFile(summary.batches, 'NON_FINANCIAL');
-  if (uniqueBatches.length === 0) {
+  const startMs = params.startDate ? parseAnyDateToUtcDayMs(params.startDate) : null;
+  const endMs = params.endDate ? parseAnyDateToUtcDayMs(params.endDate) : null;
+  const relevantBatches = filterRelevantArchiveBatchesByDateRange(
+    summary.batches,
+    'NON_FINANCIAL',
+    startMs,
+    endMs
+  );
+  if (relevantBatches.length === 0) {
     return { data: [], totalMatched: 0, archiveFileCount: 0 };
   }
 
@@ -3517,8 +3575,6 @@ export async function searchArchivedActivities(params: {
     allowedEmailsForManager = new Set<string>([actorLower, ...subs]);
   }
 
-  const startMs = params.startDate ? parseAnyDateToUtcDayMs(params.startDate) : null;
-  const endMs = params.endDate ? parseAnyDateToUtcDayMs(params.endDate) : null;
   const userEmailFilter = String(params.userEmail || '').trim().toLowerCase();
   const divisiFilter = String(params.divisi || '').trim().toLowerCase();
   const platFilter = normalizePlatForArchive(params.platNomor);
@@ -3529,7 +3585,7 @@ export async function searchArchivedActivities(params: {
   const matched: ArchivedActivityRecord[] = [];
   const seenIds = new Set<string>();
 
-  for (const batch of uniqueBatches) {
+  for (const batch of relevantBatches) {
     const activities = await loadActivityArchiveSpreadsheet(token, batch);
     for (const act of activities) {
       const idUp = act.id.toUpperCase();
@@ -3577,6 +3633,6 @@ export async function searchArchivedActivities(params: {
   return {
     data: matched.slice(0, maxLimit),
     totalMatched: matched.length,
-    archiveFileCount: uniqueBatches.length
+    archiveFileCount: relevantBatches.length
   };
 }
