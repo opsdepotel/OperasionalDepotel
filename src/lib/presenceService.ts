@@ -5,21 +5,21 @@
 
 import { useEffect, useRef, useState } from 'react';
 import { onAuthStateChanged, User } from 'firebase/auth';
-import {
-  collection,
-  doc,
-  getDoc,
-  limit,
-  onSnapshot,
-  orderBy,
-  query,
-  serverTimestamp,
-  setDoc,
-  Timestamp,
-  updateDoc,
-} from 'firebase/firestore';
-import { auth, db, ensureFirebaseAnonymousSession } from './firebase';
+import { auth, getFirestoreDb, ensureFirebaseAnonymousSession } from './firebase';
 import { Role, UserProfile } from '../types';
+
+type FirestoreModule = typeof import('firebase/firestore');
+let cachedFirestoreModPromise: Promise<FirestoreModule> | null = null;
+
+function loadFirestoreMod(): Promise<FirestoreModule> {
+  if (!cachedFirestoreModPromise) {
+    cachedFirestoreModPromise = import('firebase/firestore').catch((err) => {
+      cachedFirestoreModPromise = null;
+      throw err;
+    });
+  }
+  return cachedFirestoreModPromise;
+}
 
 export enum OperationType {
   CREATE = 'create',
@@ -122,7 +122,6 @@ function detectDeviceType(): PresenceDeviceType {
 
 function toEpochMs(ts: unknown): number {
   if (!ts) return 0;
-  if (ts instanceof Timestamp) return ts.toMillis();
   if (typeof (ts as { toMillis?: () => number }).toMillis === 'function') {
     return (ts as { toMillis: () => number }).toMillis();
   }
@@ -190,12 +189,18 @@ export async function upsertUserPresence(
   status: PresenceStatus = 'online'
 ): Promise<boolean> {
   const fbUser: User | null = auth?.currentUser || null;
-  if (!db || !fbUser || !fbUser.uid) {
+  if (!fbUser || !fbUser.uid) {
     return false;
   }
   if (!VALID_ID_REGEX.test(fbUser.uid) || fbUser.uid.length > 128) {
     return false;
   }
+
+  const [db, fsMod] = await Promise.all([getFirestoreDb(), loadFirestoreMod()]);
+  if (!db) {
+    return false;
+  }
+  const { doc, getDoc, serverTimestamp, setDoc, updateDoc } = fsMod;
 
   const fields = buildSanitizedPresenceFields(fbUser, profile, activeRole, activeView, status);
   const docPath = `user_presence/${fields.uid}`;
@@ -303,49 +308,75 @@ export function subscribeToOnlineUsers(
   onError: (err: Error) => void
 ): () => void {
   const fbUser: User | null = auth?.currentUser || null;
-  if (!db || !fbUser || !fbUser.uid || fbUser.isAnonymous || fbUser.emailVerified !== true) {
+  if (!fbUser || !fbUser.uid || fbUser.isAnonymous || fbUser.emailVerified !== true) {
     onData([]);
     return () => {};
   }
 
+  let cancelled = false;
+  let unsubscribeSnapshot: (() => void) | null = null;
   const collectionPath = 'user_presence';
-  const q = query(
-    collection(db, collectionPath),
-    orderBy('lastSeenAt', 'desc'),
-    limit(200)
-  );
 
-  return onSnapshot(
-    q,
-    (snapshot) => {
-      const list: UserPresenceRecord[] = [];
-      snapshot.forEach((docSnap) => {
-        const data = docSnap.data({ serverTimestamps: 'estimate' });
-        list.push({
-          uid: String(data.uid || docSnap.id),
-          email: String(data.email || ''),
-          userId: String(data.userId || ''),
-          nama: String(data.nama || 'Pengguna'),
-          role: normalizeRole(data.role),
-          divisi: String(data.divisi || ''),
-          subDivisi: String(data.subDivisi || ''),
-          status: VALID_STATUSES.has(data.status) ? data.status : 'offline',
-          deviceType: data.deviceType === 'mobile' ? 'mobile' : 'desktop',
-          activeView: String(data.activeView || 'dashboard'),
-          createdAtMs: toEpochMs(data.createdAt),
-          lastSeenAtMs: toEpochMs(data.lastSeenAt),
-        });
-      });
-      onData(list);
-    },
-    (error) => {
-      try {
-        handleFirestoreError(error, OperationType.LIST, collectionPath);
-      } catch (wrapped) {
-        onError(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
+  void Promise.all([getFirestoreDb(), loadFirestoreMod()])
+    .then(([db, fsMod]) => {
+      if (cancelled) return;
+      if (!db) {
+        onData([]);
+        return;
       }
+      const { collection, limit, onSnapshot, orderBy, query } = fsMod;
+      const q = query(
+        collection(db, collectionPath),
+        orderBy('lastSeenAt', 'desc'),
+        limit(200)
+      );
+
+      unsubscribeSnapshot = onSnapshot(
+        q,
+        (snapshot) => {
+          if (cancelled) return;
+          const list: UserPresenceRecord[] = [];
+          snapshot.forEach((docSnap) => {
+            const data = docSnap.data({ serverTimestamps: 'estimate' });
+            list.push({
+              uid: String(data.uid || docSnap.id),
+              email: String(data.email || ''),
+              userId: String(data.userId || ''),
+              nama: String(data.nama || 'Pengguna'),
+              role: normalizeRole(data.role),
+              divisi: String(data.divisi || ''),
+              subDivisi: String(data.subDivisi || ''),
+              status: VALID_STATUSES.has(data.status) ? data.status : 'offline',
+              deviceType: data.deviceType === 'mobile' ? 'mobile' : 'desktop',
+              activeView: String(data.activeView || 'dashboard'),
+              createdAtMs: toEpochMs(data.createdAt),
+              lastSeenAtMs: toEpochMs(data.lastSeenAt),
+            });
+          });
+          onData(list);
+        },
+        (error) => {
+          if (cancelled) return;
+          try {
+            handleFirestoreError(error, OperationType.LIST, collectionPath);
+          } catch (wrapped) {
+            onError(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
+          }
+        }
+      );
+    })
+    .catch((err) => {
+      if (cancelled) return;
+      onError(err instanceof Error ? err : new Error(String(err)));
+    });
+
+  return () => {
+    cancelled = true;
+    if (unsubscribeSnapshot) {
+      unsubscribeSnapshot();
+      unsubscribeSnapshot = null;
     }
-  );
+  };
 }
 
 /**

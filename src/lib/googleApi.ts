@@ -2358,13 +2358,6 @@ async function resolveClientGoogleToken(token?: string): Promise<string> {
   return '';
 }
 
-export function notifyServerHistoryCacheInvalidated(): void {
-  // History reads are served directly from Browser -> Google Sheets (0 ms Vercel Fluid Active CPU).
-  // No routine /api/history/invalidate call needed.
-  lastHistoryCacheVersionTs = Date.now();
-  allHistoriesSeededMeta = null;
-}
-
 export function notifyServerHistoryCachePatched(_payload: {
   spreadsheetId?: string;
   action: 'upsert_request' | 'delete_request' | 'append_histories';

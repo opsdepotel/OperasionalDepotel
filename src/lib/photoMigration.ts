@@ -391,7 +391,7 @@ export async function scanPhotoMigration(userToken?: string | null): Promise<Mig
  * Direct multipart upload fallback:
  * Downloads the source image binary via the server (which has access as file owner),
  * and uploads it directly to Google Drive using the active user's OAuth token.
- * This guarantees ops.depotel@gmail.com becomes the 100% genuine Owner of the file,
+ * This guarantees tjatur.sadono@gmail.com becomes the 100% genuine Owner of the file,
  * completely overcoming any cross-domain, orphaned, or drive.file permission boundaries.
  */
 async function uploadFileBinaryDirectly(
@@ -471,7 +471,7 @@ async function uploadFileBinaryDirectly(
 
 /**
  * 2. Copies a single file directly from the browser using the active user's Google token.
- * This guarantees Google Drive marks ops.depotel@gmail.com as the true 100% Owner.
+ * This guarantees Google Drive marks tjatur.sadono@gmail.com as the true 100% Owner.
  * Automatically handles 401 Unauthorized token expiry with seamless auto-renew.
  */
 export async function copyDriveFileInBrowser(

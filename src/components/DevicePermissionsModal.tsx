@@ -124,7 +124,7 @@ export const DevicePermissionsModal: React.FC<DevicePermissionsModalProps> = ({
       await refreshStatus();
       if (perm === 'granted') {
         const targetUser = userProfile || {
-          email: 'depotel@vgd4.my.id',
+          email: 'tjatur.sadono@gmail.com',
           name: 'User DIOMS',
         };
         subscribeToPushNotifications(targetUser).catch((err) => {
@@ -141,7 +141,7 @@ export const DevicePermissionsModal: React.FC<DevicePermissionsModalProps> = ({
     setTestPushStatus(null);
     try {
       const targetUser = userProfile || {
-        email: 'depotel@vgd4.my.id',
+        email: 'tjatur.sadono@gmail.com',
         name: 'User DIOMS',
       };
       // Ensure subscribed

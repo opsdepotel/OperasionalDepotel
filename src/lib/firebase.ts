@@ -5,37 +5,48 @@
 
 import { initializeApp } from 'firebase/app';
 import { getAuth, signInWithPopup, signInWithCredential, signInAnonymously, GoogleAuthProvider, onAuthStateChanged, User } from 'firebase/auth';
-import { getFirestore, doc, getDocFromServer, Firestore } from 'firebase/firestore';
+import type { Firestore } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 import { fetchServiceAccountToken } from './serviceAccountClient';
 import { requestGoogleAccessTokenClientSide, requestBasicGoogleAccessTokenForFirebase } from './googleClientAuth';
 
 let app: any = null;
 let auth: any = null;
-let db: Firestore | null = null;
+let cachedDb: Firestore | null = null;
+let pendingDbPromise: Promise<Firestore | null> | null = null;
 
 try {
   app = initializeApp(firebaseConfig);
   auth = getAuth(app);
-  const firestoreDatabaseId = (firebaseConfig as { firestoreDatabaseId?: string }).firestoreDatabaseId;
-  db = firestoreDatabaseId ? getFirestore(app, firestoreDatabaseId) : getFirestore(app);
 } catch (e) {
   console.error('Firebase initialization error:', e);
 }
 
-async function testConnection() {
-  if (!db) return;
-  try {
-    await getDocFromServer(doc(db, 'test', 'connection'));
-  } catch (error) {
-    if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.error('Please check your Firebase configuration.');
-    }
+/**
+ * Lazily loads the Firebase Firestore SDK and initializes the database instance
+ * on first actual use (e.g. after login for user presence), keeping ~450 KB of
+ * Firestore code out of the initial pre-login mobile bundle.
+ */
+export async function getFirestoreDb(): Promise<Firestore | null> {
+  if (cachedDb) return cachedDb;
+  if (!app) return null;
+  if (!pendingDbPromise) {
+    pendingDbPromise = import('firebase/firestore')
+      .then(({ getFirestore }) => {
+        const firestoreDatabaseId = (firebaseConfig as { firestoreDatabaseId?: string }).firestoreDatabaseId;
+        cachedDb = firestoreDatabaseId ? getFirestore(app, firestoreDatabaseId) : getFirestore(app);
+        return cachedDb;
+      })
+      .catch((err) => {
+        pendingDbPromise = null;
+        console.error('Lazy Firestore initialization error:', err);
+        return null;
+      });
   }
+  return pendingDbPromise;
 }
-void testConnection();
 
-export { auth, db };
+export { auth };
 
 export const basicGoogleProvider = new GoogleAuthProvider();
 basicGoogleProvider.setCustomParameters({ prompt: 'select_account' });
@@ -132,7 +143,7 @@ export const initAuth = async (
       cachedAccessToken = saData.token;
       cachedTokenTimestamp = Date.now();
 
-      // Clean up legacy localStorage tokens (preserve g_user_oauth_token for verified depotel@vgd4.my.id session)
+      // Clean up legacy localStorage tokens (preserve g_user_oauth_token for verified tjatur.sadono@gmail.com session)
       try {
         localStorage.removeItem('g_access_token');
         localStorage.removeItem('g_token_timestamp');
